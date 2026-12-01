@@ -29,14 +29,19 @@ documentation = "https://docs.rs/rustfs-ecstore/latest/rustfs_ecstore/"
 [lints]
 workspace = true
 
+[[example]]
+name = "internode_rpc_bench"
+test = true
+
 [features]
+internode-transport = []
 default = []
 fips = ["rustfs-s3-client/fips", "rustfs-utils/fips", "rustfs-tls-runtime/fips"]
 diagnostic-read-version-caller = ["rustfs-io-metrics/diagnostic-read-version-caller"]
 # Sampled wall/CPU diagnostics only; does not change the read backend.
 diagnostic-local-batch = ["rustix/time"]
 gcs = ["dep:google-cloud-storage", "dep:google-cloud-auth"]
-rio-v2 = ["dep:rustfs-rio-v2"]
+m-compatible = ["dep:rustfs-rio-v2", "rustfs-replication/m-compatible", "rustfs-utils/m-compatible"]
 hotpath = [
     "hotpath/hotpath",
     "hotpath/tokio",
@@ -117,16 +122,24 @@ hotpath-cpu = [
 # injection, xl.meta transition assertions) via `api::tier::test_util`.
 # Enable only from `[dev-dependencies]` (rustfs/backlog#1148 ilm-6).
 test-util = []
+# Deterministic Simulation Testing backend (`DstSimDisk` over `SimDiskIo`).
+# Off by default so production builds carry zero extra dependencies or branches.
+dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]
+# Exposes internal bitrot/shard framing types to `fuzz/` targets only.
+fuzzing = []
 # Observes real startup CAS only in the dedicated E2E binary.
 e2e-test-hooks = []
 
 [dependencies]
+slab.workspace = true
 hashbrown.workspace = true
 hotpath.workspace = true
 rustfs-filemeta.workspace = true
 rustfs-utils = { workspace = true, features = ["full"] }
 rustfs-rio.workspace = true
 rustfs-rio-v2 = { workspace = true, optional = true }
+rustfs-dst-runtime = { workspace = true, optional = true }
+rustfs-dst-faults = { workspace = true, optional = true }
 rustfs-storage-api.workspace = true
 rustfs-config = { workspace = true, features = ["notify", "audit", "server-config-model"] }
 rustfs-concurrency.workspace = true
@@ -148,7 +161,6 @@ arc-swap.workspace = true
 async-trait.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 byteorder = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 flatbuffers.workspace = true
@@ -178,7 +190,6 @@ rmp.workspace = true
 rmp-serde.workspace = true
 tokio-util = { workspace = true, features = ["io", "compat", "rt"] }
 tokio-stream = { workspace = true, features = ["sync"] }
-hmac = { workspace = true }
 sha2 = { workspace = true }
 hex-simd = { workspace = true }
 tempfile.workspace = true
@@ -253,7 +264,6 @@ windows-sys = { workspace = true, features = [
 windows-sys = { workspace = true, features = ["Win32_System_Ioctl"] }
 
 [dev-dependencies]
-s3s = { workspace = true, features = ["minio"] }
 aws-smithy-async.workspace = true
 rustfs-s3-ops.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "fs"] }

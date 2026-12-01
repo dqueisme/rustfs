@@ -66,6 +66,12 @@ pub const LEGACY_DATA_USAGE_OBJECT_NAME: &str = ".usage.json";
 /// stale tier names from growing persisted per-tier maps without bound.
 pub const UNKNOWN_TIER: &str = "UNKNOWN_TIER";
 
+/// Whether a remote tier name can be represented in scanner accounting.
+/// Local storage classes are checked separately by the configuration owner.
+pub fn is_scannable_tier_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !name.bytes().any(|byte| byte.is_ascii_control()) && name != UNKNOWN_TIER
+}
+
 /// Returns true when `existing_last_update` is ahead of `now` by more than
 /// [`USAGE_LAST_UPDATE_FUTURE_TOLERANCE`], i.e. the persisted timestamp cannot be
 /// trusted for staleness comparisons and a fresh snapshot save must be allowed.
@@ -335,6 +341,7 @@ impl UnknownTierStats {
             self.diagnostics_at = None;
         }
         if !other.diagnostics_at.is_some_and(|at| diagnostics_expired(at, now)) {
+            let mut current_bytes: usize = self.diagnostics.iter().map(String::len).sum();
             for diagnostic in &other.diagnostics {
                 if !is_redacted_tier_diagnostic(diagnostic) {
                     self.diagnostics_dropped = checked_saturating_add(1, self.diagnostics_dropped, &mut self.counter_overflowed);
@@ -343,13 +350,13 @@ impl UnknownTierStats {
                 if self.diagnostics.iter().any(|entry| entry == diagnostic) {
                     continue;
                 }
-                let current_bytes: usize = self.diagnostics.iter().map(String::len).sum();
                 if self.diagnostics.len() >= UNKNOWN_TIER_DIAGNOSTIC_ENTRY_CAP
                     || current_bytes.saturating_add(diagnostic.len()) > UNKNOWN_TIER_DIAGNOSTIC_BYTE_CAP
                 {
                     self.diagnostics_dropped = checked_saturating_add(1, self.diagnostics_dropped, &mut self.counter_overflowed);
                     continue;
                 }
+                current_bytes = current_bytes.saturating_add(diagnostic.len());
                 self.diagnostics.push(clone_cache_value(diagnostic));
             }
         }
@@ -415,8 +422,11 @@ impl AllTierStats {
             if st.is_empty() {
                 continue;
             }
-            let entry = self.tiers.entry(clone_cache_value(tier)).or_default();
-            *entry = entry.add(st);
+            if let Some(entry) = self.tiers.get_mut(tier.as_str()) {
+                *entry = entry.add(st);
+            } else {
+                self.tiers.insert(clone_cache_value(tier), *st);
+            }
         }
     }
 
@@ -439,19 +449,18 @@ impl AllTierStats {
     where
         I: IntoIterator<Item = &'a str>,
     {
+        if self.tiers.is_empty() {
+            return;
+        }
         let known: HashSet<&str> = known_tiers.into_iter().collect();
         let mut unknown = self.tiers.remove(UNKNOWN_TIER).unwrap_or_default();
-        let retired_tiers: Vec<String> = self
-            .tiers
-            .keys()
-            .filter(|tier| tier.as_str() != "STANDARD" && tier.as_str() != "REDUCED_REDUNDANCY" && !known.contains(tier.as_str()))
-            .map(clone_cache_value)
-            .collect();
-        for tier in retired_tiers {
-            if let Some(stats) = self.tiers.remove(&tier) {
-                unknown = unknown.add(&stats);
+        self.tiers.retain(|tier, stats| {
+            let keep = tier.as_str() == "STANDARD" || tier.as_str() == "REDUCED_REDUNDANCY" || known.contains(tier.as_str());
+            if !keep {
+                unknown = unknown.add(stats);
             }
-        }
+            keep
+        });
         if !unknown.is_empty() {
             self.tiers.insert(UNKNOWN_TIER.to_string(), unknown);
         }
@@ -474,6 +483,12 @@ pub struct BucketTargetUsageInfo {
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BucketUsageInfo {
     pub size: u64,
+    /// Provenance of this value. Missing and unknown states remain unproven.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_value_state: Option<crate::BucketUsageValueState>,
+    /// Certification of this exact value, independent of aggregation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_certification: Option<crate::BucketUsageCertification>,
     /// Bucket identity certified by every set contributing to this snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_incarnation: Option<String>,
@@ -580,6 +595,18 @@ pub struct DataUsageInfo {
     /// which last-known-good generation contributed to the view.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_snapshot_set_states: Vec<DataUsageSnapshotSetState>,
+    /// Complete mixed observations for admin display only. Legacy bucket maps
+    /// and quota consumers continue to use the canonical values above.
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "crate::usage_observation::deserialize_bucket_observations"
+    )]
+    pub usage_snapshot_bucket_observations: HashMap<String, crate::DataUsageBucketObservation>,
+    /// Response-only marker: a projected admin view must never be persisted or
+    /// admitted as a quota/cache baseline, including after serialization.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_snapshot_admin_projection: bool,
     /// Buckets whose dirty-usage generation moved while this complete
     /// snapshot was being walked. Their `buckets_usage` values are the walk
     /// result, which the cycle could not certify as current; the next cycle
@@ -709,7 +736,8 @@ pub fn observed_data_usage_is_newer(observed: &DataUsageInfo, authoritative: &Da
 /// This applies the structural, exact-baseline, and generation checks of
 /// [`observed_data_usage_is_newer`] without retaining the baseline's bucket maps.
 pub fn observed_data_usage_is_newer_than_identity(observed: &DataUsageInfo, authoritative: DataUsageSnapshotIdentity) -> bool {
-    observed.usage_snapshot_converged == Some(false)
+    !observed.usage_snapshot_admin_projection
+        && observed.usage_snapshot_converged == Some(false)
         && (observed.is_complete_bucket_usage_snapshot() || observed.is_valid_partial_snapshot())
         && observed.usage_snapshot_authoritative_baseline == Some(authoritative)
         && data_usage_identity_is_newer(observed.snapshot_identity(), authoritative)
@@ -1005,7 +1033,7 @@ impl SizeHistogram {
             .map(|((count, _), _)| *count)
             .fold(0, u64::saturating_add);
 
-        let mut res = HashMap::new();
+        let mut res = HashMap::with_capacity(SIZE_HISTOGRAM_LEN);
         for (count, name) in self.0.iter().zip(names.iter()) {
             if name == &"BETWEEN_1024B_AND_1_MB" {
                 res.insert(name.to_string(), compat_rollup);
@@ -1086,7 +1114,7 @@ impl VersionsHistogram {
             "GREATER_THAN_10000",
         ];
 
-        let mut res = HashMap::new();
+        let mut res = HashMap::with_capacity(VERSIONS_HISTOGRAM_LEN);
         for (count, name) in self.0.iter().zip(names.iter()) {
             res.insert(name.to_string(), *count);
         }
@@ -1210,23 +1238,66 @@ impl Serialize for DataUsageEntry {
     where
         S: serde::Serializer,
     {
+        self.serialize_fields(serializer, &self.children, &self.replication_stats, &self.all_tier_stats)
+    }
+}
+
+struct OrderedUsageEntry<'a>(&'a DataUsageEntry);
+
+impl Serialize for OrderedUsageEntry<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut children: Vec<_> = self.0.children.iter().collect();
+        children.sort_unstable();
+        // MessagePack decoders accept struct fields as positional sequences.
+        // Include the nested target and tier maps in stable order as well.
+        let replication = self.0.replication_stats.as_ref().map(|stats| {
+            let ReplicationAllStats {
+                targets,
+                replica_size,
+                replica_count,
+            } = stats;
+            let targets: std::collections::BTreeMap<_, _> = targets.iter().collect();
+            (targets, replica_size, replica_count)
+        });
+        let tiers = self.0.all_tier_stats.as_ref().map(|stats| {
+            let AllTierStats { tiers } = stats;
+            let tiers: std::collections::BTreeMap<_, _> = tiers.iter().collect();
+            (tiers,)
+        });
+        self.0.serialize_fields(serializer, &children, &replication, &tiers)
+    }
+}
+
+impl DataUsageEntry {
+    /// Stable MessagePack encoding for independently reusable scanner checkpoint pages.
+    pub fn ordered_encoding(&self) -> impl Serialize + '_ {
+        OrderedUsageEntry(self)
+    }
+
+    fn serialize_fields<S: serde::Serializer, C: Serialize, R: Serialize, T: Serialize>(
+        &self,
+        serializer: S,
+        children: &C,
+        replication: &R,
+        tiers: &T,
+    ) -> Result<S::Ok, S::Error> {
         // Keep entries map-encoded so older readers can ignore fields appended
         // by newer scanner versions during rolling upgrades. The derived
         // (array) encoding made any appended field a decode error for them.
         let mut state = serializer.serialize_map(Some(
             11 + usize::from(self.unknown_tier_stats.is_some()) + usize::from(self.tier_accounting_proof.is_some()),
         ))?;
-        state.serialize_entry("children", &self.children)?;
+        state.serialize_entry("children", children)?;
         state.serialize_entry("size", &self.size)?;
         state.serialize_entry("objects", &self.objects)?;
         state.serialize_entry("versions", &self.versions)?;
         state.serialize_entry("delete_markers", &self.delete_markers)?;
         state.serialize_entry("obj_sizes", &self.obj_sizes)?;
         state.serialize_entry("obj_versions", &self.obj_versions)?;
-        state.serialize_entry("replication_stats", &self.replication_stats)?;
+        state.serialize_entry("replication_stats", replication)?;
         state.serialize_entry("compacted", &self.compacted)?;
         state.serialize_entry("failed_objects", &self.failed_objects)?;
-        state.serialize_entry("all_tier_stats", &self.all_tier_stats)?;
+        state.serialize_entry("all_tier_stats", tiers)?;
         // Keep the legacy no-unknown shape byte-for-byte stable. Once unknown
         // accounting exists, append its map field before the optional proof.
         if let Some(unknown_tier_stats) = self.unknown_tier_stats.as_ref() {
@@ -1257,10 +1328,9 @@ impl DataUsageEntry {
     }
 
     pub fn add_child(&mut self, hash: &DataUsageHash) {
-        if self.children.contains(&clone_cache_value(&hash.0)) {
-            return;
+        if !self.children.contains(hash.0.as_str()) {
+            self.children.insert(clone_cache_value(&hash.0));
         }
-        self.children.insert(clone_cache_value(&hash.0));
     }
 
     pub fn merge(&mut self, other: &DataUsageEntry) {
@@ -1277,7 +1347,11 @@ impl DataUsageEntry {
             s_rep.replica_size += o_rep.replica_size;
             s_rep.replica_count += o_rep.replica_count;
             for (arn, stat) in o_rep.targets.iter() {
-                let st = s_rep.targets.entry(clone_cache_value(arn)).or_default();
+                let st = if let Some(existing) = s_rep.targets.get_mut(arn.as_str()) {
+                    existing
+                } else {
+                    s_rep.targets.entry(clone_cache_value(arn)).or_default()
+                };
                 st.pending_size += stat.pending_size;
                 st.replicated_size += stat.replicated_size;
                 st.failed_size += stat.failed_size;
@@ -1471,9 +1545,9 @@ pub fn prefix_usage_in_cache(
     } else {
         format!("{bucket}/{prefix}")
     };
-    let entry = clone_cache_value(cache.get(&clone_cache_value(&hash_path(&root).0))?);
+    let entry = cache.get(&hash_path(&root).0)?;
 
-    let usage = PrefixUsageSummary::from_entry(&flatten_entry(cache, &entry, 0)?);
+    let usage = PrefixUsageSummary::from_entry(&flatten_entry(cache, entry, 0)?);
 
     let child_prefix = format!("{root}/");
     let mut sub_prefixes: Vec<PrefixUsageEntry> = entry
@@ -1614,56 +1688,100 @@ pub struct DataUsageCache {
 impl DataUsageCache {
     pub fn replace(&mut self, path: &str, parent: &str, e: DataUsageEntry) {
         let hash = hash_path(path);
-        self.cache.insert(clone_cache_value(&hash.0), e);
         if !parent.is_empty() {
             let phash = hash_path(parent);
-            let p = {
-                let p = self.cache.entry(clone_cache_value(&phash.0)).or_default();
+            if let Some(p) = self.cache.get_mut(phash.0.as_str()) {
                 p.add_child(&hash);
-                clone_cache_value(p)
-            };
-            self.cache.insert(clone_cache_value(&phash.0), p);
+            } else {
+                self.cache.entry(phash.0).or_default().add_child(&hash);
+            }
         }
+        self.cache.insert(hash.0, e);
     }
 
     pub fn replace_hashed(&mut self, hash: &DataUsageHash, parent: &Option<DataUsageHash>, e: &DataUsageEntry) {
         self.cache.insert(clone_cache_value(&hash.0), clone_cache_value(e));
         if let Some(parent) = parent {
-            self.cache.entry(clone_cache_value(&parent.0)).or_default().add_child(hash);
+            if let Some(p) = self.cache.get_mut(parent.0.as_str()) {
+                p.add_child(hash);
+            } else {
+                self.cache.entry(clone_cache_value(&parent.0)).or_default().add_child(hash);
+            }
         }
     }
 
     pub fn find(&self, path: &str) -> Option<DataUsageEntry> {
-        self.cache.get(&clone_cache_value(&hash_path(path).0)).map(clone_cache_value)
+        self.cache.get(&hash_path(path).0).map(clone_cache_value)
     }
 
     pub fn find_children_copy(&mut self, h: DataUsageHash) -> DataUsageHashMap {
-        clone_cache_value(&self.cache.entry(clone_cache_value(&h.0)).or_default().children)
+        clone_cache_value(&self.cache.entry(h.0).or_default().children)
     }
 
     pub fn flatten(&self, root: &DataUsageEntry) -> DataUsageEntry {
-        let mut root = clone_cache_value(root);
-        for id in clone_cache_value(&root.children).iter() {
-            if let Some(e) = self.cache.get(id) {
-                let mut e = clone_cache_value(e);
-                if !e.children.is_empty() {
-                    e = self.flatten(&e);
+        let mut aggregate = clone_cache_value(root);
+        aggregate.children = HashSet::new();
+        let mut current = (aggregate, root.children.iter());
+        let mut ancestors = Vec::new();
+        let mut visited = HashSet::new();
+        loop {
+            if let Some(id) = current.1.next() {
+                if !visited.insert(id.as_str()) {
+                    continue;
                 }
-                root.merge(&e);
+                let Some(child) = self.cache.get(id).filter(|child| !std::ptr::eq(*child, root)) else {
+                    continue;
+                };
+                if child.children.is_empty() {
+                    current.0.merge(child);
+                } else {
+                    let mut aggregate = clone_cache_value(child);
+                    aggregate.children = HashSet::new();
+                    ancestors.push(std::mem::replace(&mut current, (aggregate, child.children.iter())));
+                }
+            } else if let Some(mut parent) = ancestors.pop() {
+                // Preserve subtree grouping for tier accounting proofs.
+                parent.0.merge(&current.0);
+                current = parent;
+            } else {
+                return current.0;
             }
         }
-        root.children.clear();
-        root
     }
 
     pub fn copy_with_children(&mut self, src: &DataUsageCache, hash: &DataUsageHash, parent: &Option<DataUsageHash>) {
-        if let Some(e) = src.cache.get(&clone_cache_value(&hash.0)) {
-            self.cache.insert(clone_cache_value(&hash.0), clone_cache_value(e));
+        let mut visited = HashSet::new();
+        self.copy_with_children_guard(src, hash, parent, &mut visited, 0);
+    }
+
+    fn copy_with_children_guard(
+        &mut self,
+        src: &DataUsageCache,
+        hash: &DataUsageHash,
+        parent: &Option<DataUsageHash>,
+        visited: &mut HashSet<String>,
+        depth: usize,
+    ) {
+        if depth > PREFIX_USAGE_MAX_DEPTH {
+            return;
+        }
+        let key = clone_cache_value(&hash.0);
+        if !visited.insert(key.clone()) {
+            return;
+        }
+        if let Some(e) = src.cache.get(&key) {
+            self.cache.insert(key.clone(), clone_cache_value(e));
             for ch in e.children.iter() {
-                if *ch == clone_cache_value(&hash.0) {
+                if *ch == key {
                     return;
                 }
-                self.copy_with_children(src, &DataUsageHash(clone_cache_value(ch)), &Some(clone_cache_value(hash)));
+                self.copy_with_children_guard(
+                    src,
+                    &DataUsageHash(clone_cache_value(ch)),
+                    &Some(clone_cache_value(hash)),
+                    visited,
+                    depth + 1,
+                );
             }
             if let Some(parent) = parent {
                 let p = self.cache.entry(clone_cache_value(&parent.0)).or_default();
@@ -1673,46 +1791,57 @@ impl DataUsageCache {
     }
 
     pub fn delete_recursive(&mut self, hash: &DataUsageHash) {
+        let mut visited = HashSet::new();
+        self.delete_recursive_guard(&hash.0, &mut visited, 0);
+    }
+
+    fn delete_recursive_guard(&mut self, path: &str, visited: &mut HashSet<String>, depth: usize) {
+        if depth > PREFIX_USAGE_MAX_DEPTH {
+            return;
+        }
+        let key = clone_cache_value(path);
+        if !visited.insert(key.clone()) {
+            return;
+        }
         let mut need_remove = Vec::new();
-        if let Some(v) = self.cache.get(&clone_cache_value(&hash.0)) {
+        if let Some(v) = self.cache.get(&key) {
             for child in v.children.iter() {
                 need_remove.push(clone_cache_value(child));
             }
         }
-        self.cache.remove(&clone_cache_value(&hash.0));
+        self.cache.remove(&key);
         need_remove.iter().for_each(|child| {
-            self.delete_recursive(&DataUsageHash(clone_cache_value(child)));
+            self.delete_recursive_guard(child, visited, depth + 1);
         });
     }
 
     pub fn size_recursive(&self, path: &str) -> Option<DataUsageEntry> {
-        match self.find(path) {
-            Some(root) => {
-                if root.children.is_empty() {
-                    return Some(root);
-                }
-                let mut flat = self.flatten(&root);
-                if flat.replication_stats.as_ref().is_some_and(ReplicationAllStats::is_empty) {
-                    flat.replication_stats = None;
-                }
-                Some(flat)
-            }
-            None => None,
+        let root = self.cache.get(&hash_path(path).0)?;
+        if root.children.is_empty() {
+            return Some(clone_cache_value(root));
         }
+        let mut flat = self.flatten(root);
+        if flat.replication_stats.as_ref().is_some_and(ReplicationAllStats::is_empty) {
+            flat.replication_stats = None;
+        }
+        Some(flat)
     }
 
     pub fn search_parent(&self, hash: &DataUsageHash) -> Option<DataUsageHash> {
-        let want = clone_cache_value(&hash.0);
-        if let Some(last_index) = want.rfind('/')
-            && let Some(v) = self.find(&want[0..last_index])
-            && v.children.contains(&want)
-        {
-            let found = hash_path(&want[0..last_index]);
-            return Some(found);
+        let want = hash.0.as_str();
+        if let Some(last_index) = want.rfind('/') {
+            let parent_hash = hash_path(&want[0..last_index]);
+            if self
+                .cache
+                .get(parent_hash.0.as_str())
+                .is_some_and(|v| v.children.contains(want))
+            {
+                return Some(parent_hash);
+            }
         }
 
         for (k, v) in self.cache.iter() {
-            if v.children.contains(&want) {
+            if v.children.contains(want) {
                 let found = DataUsageHash(clone_cache_value(k));
                 return Some(found);
             }
@@ -1721,10 +1850,7 @@ impl DataUsageCache {
     }
 
     pub fn is_compacted(&self, hash: &DataUsageHash) -> bool {
-        match self.cache.get(&clone_cache_value(&hash.0)) {
-            Some(due) => due.compacted,
-            None => false,
-        }
+        self.cache.get(hash.0.as_str()).is_some_and(|due| due.compacted)
     }
 
     /// Prefix-level usage for one bucket subtree, plus the one-level
@@ -1764,16 +1890,11 @@ impl DataUsageCache {
         let mut found = HashSet::new();
         found.insert(top);
         mark(self, &top_e, &mut found);
-        self.cache.retain(|k, _| {
-            if !found.contains(k) {
-                return false;
-            }
-            true
-        });
+        self.cache.retain(|k, _| found.contains(k));
     }
 
     pub fn reduce_children_of(&mut self, path: &DataUsageHash, limit: usize, compact_self: bool) {
-        let e = match self.cache.get(&clone_cache_value(&path.0)) {
+        let e = match self.cache.get(path.0.as_str()) {
             Some(e) => e,
             None => return,
         };
@@ -1783,13 +1904,13 @@ impl DataUsageCache {
         }
 
         if e.children.len() > limit && compact_self {
-            let mut flat = self.size_recursive(&clone_cache_value(&path.0)).unwrap_or_default();
+            let mut flat = self.size_recursive(&path.0).unwrap_or_default();
             flat.compacted = true;
             self.delete_recursive(path);
             self.replace_hashed(path, &None, &flat);
             return;
         }
-        let total = self.total_children_rec(&clone_cache_value(&path.0));
+        let total = self.total_children_rec(&path.0);
         if total < limit {
             return;
         }
@@ -1806,8 +1927,8 @@ impl DataUsageCache {
             if candidate == *path && !compact_self {
                 break;
             }
-            let removing = self.total_children_rec(&clone_cache_value(&candidate.0));
-            let mut flat = match self.size_recursive(&clone_cache_value(&candidate.0)) {
+            let removing = self.total_children_rec(&candidate.0);
+            let mut flat = match self.size_recursive(&candidate.0) {
                 Some(flat) => flat,
                 None => {
                     candidate_index += 1;
@@ -1825,7 +1946,18 @@ impl DataUsageCache {
     }
 
     pub fn total_children_rec(&self, path: &str) -> usize {
-        let Some(root) = self.find(path) else {
+        let mut visited = HashSet::new();
+        self.total_children_rec_guard(path, &mut visited, 0)
+    }
+
+    fn total_children_rec_guard(&self, path: &str, visited: &mut HashSet<String>, depth: usize) -> usize {
+        if depth > PREFIX_USAGE_MAX_DEPTH {
+            return 0;
+        }
+        if !visited.insert(clone_cache_value(path)) {
+            return 0;
+        }
+        let Some(root) = self.cache.get(&hash_path(path).0) else {
             return 0;
         };
         if root.children.is_empty() {
@@ -1834,7 +1966,7 @@ impl DataUsageCache {
 
         let mut n = root.children.len();
         for ch in root.children.iter() {
-            n += self.total_children_rec(ch);
+            n += self.total_children_rec_guard(ch, visited, depth + 1);
         }
         n
     }
@@ -1884,19 +2016,17 @@ impl DataUsageCache {
 
     /// Convert cache to DataUsageInfo for a specific path
     pub fn dui(&self, path: &str, buckets: &[String]) -> DataUsageInfo {
-        let e = match self.find(path) {
-            Some(e) => e,
-            None => return DataUsageInfo::default(),
+        let Some(e) = self.cache.get(&hash_path(path).0) else {
+            return DataUsageInfo::default();
         };
-        let flat = self.flatten(&e);
+        let flat = self.flatten(e);
 
         let mut buckets_usage = HashMap::new();
         for bucket_name in buckets.iter() {
-            let e = match self.find(bucket_name) {
-                Some(e) => e,
-                None => continue,
+            let Some(e) = self.cache.get(&hash_path(bucket_name).0) else {
+                continue;
             };
-            let flat = self.flatten(&e);
+            let flat = self.flatten(e);
             let mut bui = BucketUsageInfo {
                 size: flat.size as u64,
                 versions_count: flat.versions as u64,
@@ -1958,7 +2088,7 @@ struct Inner {
 }
 
 fn add(data_usage_cache: &DataUsageCache, path: &DataUsageHash, candidates: &mut Vec<Inner>) -> usize {
-    let e = match data_usage_cache.cache.get(&clone_cache_value(&path.0)) {
+    let e = match data_usage_cache.cache.get(path.0.as_str()) {
         Some(e) => e,
         None => return 0,
     };
@@ -1986,7 +2116,27 @@ fn mark(duc: &DataUsageCache, entry: &DataUsageEntry, found: &mut HashSet<String
     }
 }
 
+fn is_already_clean_data_usage_path(data: &str) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    if data == "/" {
+        return true;
+    }
+    if data.ends_with('/') || data.contains("//") {
+        return false;
+    }
+    if !data.contains('.') {
+        return true;
+    }
+    !data.split('/').any(|part| part == "." || part == "..")
+}
+
 fn clean_data_usage_path(data: &str) -> String {
+    if is_already_clean_data_usage_path(data) {
+        return data.to_string();
+    }
+
     let rooted = data.starts_with('/');
     let mut parts = Vec::new();
 
@@ -2029,7 +2179,8 @@ impl DataUsageInfo {
 
     /// Whether this snapshot authoritatively covers every reported bucket.
     pub fn is_complete_bucket_usage_snapshot(&self) -> bool {
-        !self.usage_snapshot_bootstrap_pending
+        !self.usage_snapshot_admin_projection
+            && !self.usage_snapshot_bootstrap_pending
             && self.usage_snapshot_complete
             && self.last_update.is_some()
             && u64::try_from(self.buckets_usage.len()).ok() == Some(self.buckets_count)
@@ -2039,7 +2190,8 @@ impl DataUsageInfo {
     /// admin display. Partial data is accepted only with unique set states,
     /// a plan digest for every state, and at least one usable generation.
     pub fn is_valid_partial_snapshot(&self) -> bool {
-        if self.usage_snapshot_bootstrap_pending
+        if self.usage_snapshot_admin_projection
+            || self.usage_snapshot_bootstrap_pending
             || !self.usage_snapshot_partial
             || self.usage_snapshot_converged != Some(false)
             || self.last_update.is_none()
@@ -2077,9 +2229,11 @@ impl DataUsageInfo {
             Ok(name) => name,
             Err(_) => return,
         };
+        self.usage_snapshot_bucket_observations.remove(&bucket_name);
 
         // Update bucket statistics
         if let Some(bucket_usage) = self.buckets_usage.get_mut(&bucket_name) {
+            bucket_usage.mark_observed();
             bucket_usage.size += meta_object.size as u64;
             bucket_usage.objects_count += 1;
             bucket_usage.versions_count += 1; // Simplified: assume 1 version per object
@@ -2132,6 +2286,7 @@ impl DataUsageInfo {
             Ok(name) => name,
             Err(_) => return,
         };
+        self.usage_snapshot_bucket_observations.remove(&bucket_name);
 
         // Calculate accurate statistics from all versions
         let mut total_size = 0u64;
@@ -2160,6 +2315,7 @@ impl DataUsageInfo {
 
         // Update bucket statistics
         if let Some(bucket_usage) = self.buckets_usage.get_mut(&bucket_name) {
+            bucket_usage.mark_observed();
             bucket_usage.size += total_size;
             bucket_usage.objects_count += 1;
             bucket_usage.versions_count += versions_count;
@@ -2340,6 +2496,9 @@ impl BucketUsageInfo {
     /// Add size summary to this bucket usage
     /// Merge another BucketUsageInfo into this one
     pub fn merge(&mut self, other: &BucketUsageInfo) {
+        // Adding contributions produces a new value, not either input's
+        // whole-bucket certificate. The scanner may certify the final sum.
+        self.mark_observed();
         if self.bucket_incarnation != other.bucket_incarnation {
             self.bucket_incarnation = None;
         }
@@ -2503,6 +2662,32 @@ mod tests {
         let mut entry = DataUsageEntry::default();
         entry.add_tier_sizes(&HashMap::from([(tier.to_string(), stats)]));
         entry
+    }
+
+    #[test]
+    fn ordered_checkpoint_entry_round_trips_and_stays_identical_after_reload() {
+        let mut entry = DataUsageEntry::default();
+        let mut replication = ReplicationAllStats {
+            replica_size: 998,
+            replica_count: 3,
+            ..Default::default()
+        };
+        let mut tiers = AllTierStats::default();
+        for index in 1..=32 {
+            let key = format!("source-{index}");
+            entry.children.insert(key.clone());
+            replication.targets.insert(key.clone(), ReplicationTargetUsage::default());
+            tiers.tiers.insert(key, TierStats::default());
+        }
+        entry.replication_stats = Some(replication);
+        entry.all_tier_stats = Some(tiers);
+        let bytes = rmp_serde::to_vec(&entry.ordered_encoding()).expect("encode ordered checkpoint");
+        let reloaded: DataUsageEntry = rmp_serde::from_slice(&bytes).expect("read with the existing codec");
+        assert_eq!(reloaded.children, entry.children);
+        let replicas = reloaded.replication_stats.as_ref().expect("replication stats");
+        assert_eq!((replicas.targets.len(), replicas.replica_size, replicas.replica_count), (32, 998, 3));
+        assert_eq!(reloaded.all_tier_stats.as_ref().expect("tier stats").tiers.len(), 32);
+        assert_eq!(rmp_serde::to_vec(&reloaded.ordered_encoding()).expect("encode reloaded entry"), bytes);
     }
 
     #[test]
@@ -4013,6 +4198,17 @@ mod tests {
             },
         );
         (cache, root)
+    }
+
+    #[test]
+    fn test_flatten_aggregates_nested_siblings() {
+        let (cache, root) = build_test_tree();
+        let root_entry = cache.cache.get(&root.0).expect("usage root");
+        let flattened = cache.flatten(root_entry);
+        assert!(flattened.children.is_empty());
+        assert_eq!(flattened.objects, 6);
+        assert_eq!(flattened.size, 60);
+        assert_eq!(root_entry.children.len(), 2);
     }
 
     #[test]

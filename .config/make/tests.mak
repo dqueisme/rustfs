@@ -38,7 +38,13 @@ script-tests: ## Run shell script tests
 	./scripts/test_entrypoint_credentials.sh
 	./scripts/test_entrypoint_directories.sh
 	./scripts/test_internode_grpc_ab_bench.sh
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_internode_grpc_window.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_internode_rpc_timeout_boundary.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_internode_msgpack_peer_canary.py
+	./scripts/test_internode_msgpack_peer_canary_runner.sh
 	./scripts/test_object_batch_bench_enhanced.sh
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_warp_raw_quality.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_inline_docker_lab.py
 	./scripts/test_package_service_scripts.sh
 	./scripts/test_hotpath_warp_ab_gate.sh
 	./scripts/test_hotpath_warp_abba.sh
@@ -57,8 +63,11 @@ script-tests: ## Run shell script tests
 	./scripts/test_pinned_paired_abba_bench.sh
 	./scripts/test_manual_transition_runbooks.sh
 	./scripts/test_fuzz_runner.sh
+	$(RUSTFS_PYTHON_BIN) ./scripts/fuzz/select_targets.py --self-test
+	$(RUSTFS_PYTHON_BIN) ./scripts/security/check_rejection_mutants.py --self-test
 	./scripts/test_python_bin.sh
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_check_doc_paths.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_check_kms_format_versions.py
 	./scripts/check_embedded_secrets.sh --self-test
 	./scripts/check_s3s_footprint.sh --self-test
 	./scripts/test_check_test_count_ratchet.sh
@@ -67,9 +76,12 @@ script-tests: ## Run shell script tests
 	$(RUSTFS_PYTHON_BIN) ./scripts/check_test_wiring.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/codemods/s3_error_to_s3_types.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/codemods/split_bucket_usecase.py --self-test
+	$(RUSTFS_PYTHON_BIN) ./scripts/codemods/split_ecfs_legacy_edge.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/codemods/split_lifecycle_transition_api_test.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/check_test_seams.py --self-test
+	$(RUSTFS_PYTHON_BIN) ./scripts/check_test_retirements.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_e2e_binary.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_e2e_catalog_worker.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_download_release_asset.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_reference_binary.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_inspect_btf_prototypes.py
@@ -81,10 +93,12 @@ script-tests: ## Run shell script tests
 	$(RUSTFS_PYTHON_BIN) ./scripts/ci_gate.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/check_connect_release_boundary.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_ci_test_artifact.py
-	$(RUSTFS_PYTHON_BIN) ./scripts/test_ci_test_shards.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_ci_merge_group_proof.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_ci_merge_queue.py
 	$(RUSTFS_PYTHON_BIN) -m unittest discover -s scripts/ci -p 'test_*.py'
+	$(RUSTFS_PYTHON_BIN) ./scripts/coverage_per_crate.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/check_security_coverage.py --self-test
+	$(RUSTFS_PYTHON_BIN) ./scripts/security/check_advisories.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/check_scheduled_validation_freshness.py --self-test
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_security_workflow.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_nightly_candidate.py
@@ -96,6 +110,12 @@ script-tests: ## Run shell script tests
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_retain_validation_evidence.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_ci_timing_report.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/test_junit_diff.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_mint_stack_diff.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/check_conformance_rulings.py --self-test
+	$(RUSTFS_PYTHON_BIN) ./scripts/compat_matrix_report.py --self-test
+	$(RUSTFS_PYTHON_BIN) ./scripts/check_gateway_admin_census.py --self-test
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_gateway_corpus_capture.py
+	$(RUSTFS_PYTHON_BIN) ./scripts/test_gateway_wire_replay.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/s3-tests/test_report_compat.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/s3-tests/test_runner_tools.py
 	$(RUSTFS_PYTHON_BIN) ./scripts/s3-tests/test_api_coverage.py

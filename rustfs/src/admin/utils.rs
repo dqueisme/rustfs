@@ -21,6 +21,7 @@ use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Serialize;
 use std::collections::HashMap;
 use tokio::sync::Semaphore;
+use url::form_urlencoded;
 
 // Each compatible request can run two 64 MiB derivations. Keep both CPU and
 // memory bounded without occupying runtime workers or queueing unbounded jobs.
@@ -48,8 +49,7 @@ pub(crate) async fn read_compatible_admin_body(
     path: &str,
     secret_key: &str,
 ) -> S3Result<Vec<u8>> {
-    // Legacy handlers still hand over the s3s body; owned handlers pass the
-    // RustFS body. Both read through the owned type so one limit applies.
+    // Callers pass an owned body. One length limit applies to every read.
     let mut input: rustfs_s3_types::Body = input.into();
     let body = input.store_all_limited(max_len).await.map_err(|e| {
         if e.is::<rustfs_s3_types::BodyTooLarge>() {
@@ -133,6 +133,33 @@ pub(crate) fn extract_query_params(uri: &Uri) -> HashMap<String, String> {
     params
 }
 
+/// Every query pair of `uri`, decoded and in request order; repeated keys are kept.
+pub(crate) fn parse_query_pairs(uri: &Uri) -> Vec<(String, String)> {
+    uri.query()
+        .map(|query| {
+            form_urlencoded::parse(query.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The first value of `key`, decoded; `Some("")` for a key written without a value.
+pub(crate) fn query_value_exact(uri: &Uri, key: &str) -> Option<String> {
+    let query = uri.query()?;
+    form_urlencoded::parse(query.as_bytes()).find_map(|(k, v)| (k.as_ref() == key).then(|| v.into_owned()))
+}
+
+/// Every value of `key`, decoded and in request order.
+pub(crate) fn query_values_exact(uri: &Uri, key: &str) -> Vec<String> {
+    let Some(query) = uri.query() else {
+        return Vec::new();
+    };
+    form_urlencoded::parse(query.as_bytes())
+        .filter_map(|(k, v)| (k.as_ref() == key).then(|| v.into_owned()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,9 +215,10 @@ mod tests {
         let payload = b"{\"ok\":true}".to_vec();
         let encrypted = encrypt_data(b"secret", &payload).expect("encrypt payload");
 
-        let decoded = read_compatible_admin_body(s3s::Body::from(encrypted), 1024, "/minio/admin/v3/list-users", "secret")
-            .await
-            .expect("decode payload");
+        let decoded =
+            read_compatible_admin_body(rustfs_s3_types::Body::from(encrypted), 1024, "/minio/admin/v3/list-users", "secret")
+                .await
+                .expect("decode payload");
 
         assert_eq!(decoded, payload);
     }
@@ -213,13 +241,6 @@ mod tests {
 
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
         assert_eq!(err.message(), Some("failed to read request body: length limit exceeded"));
-
-        let legacy_body = s3s::Body::http_body(http_body_util::Full::new(bytes::Bytes::from_static(b"nine bytes!")));
-        let legacy_err = read_compatible_admin_body(legacy_body, 8, "/rustfs/admin/v3/list-users", "secret")
-            .await
-            .expect_err("legacy streaming bodies retain the same limit error");
-        assert_eq!(legacy_err.code(), err.code());
-        assert_eq!(legacy_err.message(), err.message());
 
         let exact =
             read_compatible_admin_body(rustfs_s3_types::Body::from("12345678"), 8, "/rustfs/admin/v3/list-users", "secret")
@@ -387,5 +408,17 @@ mod tests {
 
         let bare: Uri = "/rustfs/admin/v3/kms/keys".parse().expect("uri should parse");
         assert!(extract_query_params(&bare).is_empty());
+        assert_eq!(query_value_exact(&bare, "key"), None);
+        assert!(query_values_exact(&bare, "key").is_empty());
+
+        let multi: Uri = "/rustfs/admin/v3/kms/keys?other=1&tag=a%2Fb&tag=&tag=c+d"
+            .parse()
+            .expect("uri should parse");
+        assert_eq!(query_value_exact(&multi, "tag").as_deref(), Some("a/b"));
+        assert_eq!(query_value_exact(&multi, "missing"), None);
+        assert_eq!(
+            query_values_exact(&multi, "tag"),
+            vec!["a/b".to_string(), String::new(), "c d".to_string()]
+        );
     }
 }

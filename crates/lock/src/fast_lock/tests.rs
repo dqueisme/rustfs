@@ -123,12 +123,16 @@ mod fast_lock_tests {
             .acquire_read_lock(key.clone(), Arc::<str>::from("second-holder"))
             .await
             .expect("second read holder");
+        let unrelated = manager
+            .acquire_write_lock(ObjectKey::new("other-bucket", "contended-object"), "unrelated")
+            .await
+            .expect("an unrelated bucket can hold a lock");
 
         let waiter_manager = manager.clone();
         let waiter = tokio::spawn(async move { waiter_manager.acquire_write_lock(key, Arc::<str>::from("waiter")).await });
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if manager.current_lock_counts() == (2, 1) {
+                if manager.current_lock_counts_for_bucket("test-bucket") == (2, 1) {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -136,12 +140,16 @@ mod fast_lock_tests {
         })
         .await
         .expect("writer waiter should be observed");
+        assert_eq!(manager.current_lock_counts(), (3, 1));
 
         drop(holder);
         drop(second_holder);
         let acquired = waiter.await.expect("waiter task").expect("waiting writer should acquire");
-        assert_eq!(manager.current_lock_counts(), (1, 0));
+        assert_eq!(manager.current_lock_counts_for_bucket("test-bucket"), (1, 0));
         drop(acquired);
+        assert_eq!(manager.current_lock_counts_for_bucket("test-bucket"), (0, 0));
+        assert_eq!(manager.current_lock_counts_for_bucket("other-bucket"), (1, 0));
+        drop(unrelated);
         assert_eq!(manager.current_lock_counts(), (0, 0));
     }
 
@@ -487,7 +495,7 @@ mod fast_lock_tests {
             // Waiter: starts a touch later so the holder wins the lock first, then
             // must survive the whole hold and acquire promptly after the release.
             let waiter_mgr = manager.clone();
-            let waiter_key = key.clone();
+            let waiter_key = key;
             handles.push(tokio::spawn(async move {
                 sleep(Duration::from_millis(10)).await;
                 let request = ObjectLockRequest::new_write(waiter_key, "waiter").with_acquire_timeout(Duration::from_secs(5));

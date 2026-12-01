@@ -29,7 +29,9 @@ use crate::shared_types::ReadinessDegradedReason;
 use crate::storage_api::server::layer::apply_cors_headers;
 #[cfg(feature = "diagnostic-local-batch")]
 use crate::storage_api::server::layer::batch_diagnostic;
-use crate::storage_api::server::layer::request_context::{RequestContext, extract_request_id_from_headers, spawn_traced};
+use crate::storage_api::server::layer::request_context::{
+    RequestContext, extract_request_id_from_headers, in_propagated_request_id, spawn_traced,
+};
 use bytes::Bytes;
 use futures::future::{BoxFuture, Either};
 use http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, Response, StatusCode, Uri};
@@ -48,7 +50,6 @@ use rustfs_io_metrics::s3_http_metrics::S3HttpRequestGuard;
 use rustfs_obs::HTTP_SERVER_LOG_TARGET;
 #[cfg(feature = "swift")]
 use rustfs_protocols::swift::SwiftRouter;
-use rustfs_trusted_proxies::ClientInfo;
 use rustfs_utils::get_env_opt_str;
 use rustfs_utils::http::headers::{AMZ_REQUEST_ID, REQUEST_ID_HEADER};
 use std::cell::Cell;
@@ -194,9 +195,6 @@ fn uses_server_owned_s3_request_id<B>(req: &HttpRequest<B>, console_redirect_ena
 
     let path = req.uri().path();
     let method = req.method();
-    let is_admin_health_request =
-        (method == Method::GET || method == Method::HEAD) && matches!(path, HEALTH_PREFIX | HEALTH_READY_PATH);
-    let is_profile_request = method == Method::GET && matches!(path, PROFILE_CPU_PATH | PROFILE_MEMORY_PATH);
     let is_public_health_alias_request = (method == Method::GET || method == Method::HEAD)
         && matches!(
             path,
@@ -208,11 +206,7 @@ fn uses_server_owned_s3_request_id<B>(req: &HttpRequest<B>, console_redirect_ena
         )
         && is_public_health_endpoint_request(method, path);
 
-    !(is_admin_path(path)
-        || is_console_path(path)
-        || is_admin_health_request
-        || is_profile_request
-        || is_public_health_alias_request)
+    !(is_control_plane_route(method, req.uri(), req.headers()) || is_public_health_alias_request)
 }
 
 /// Creates a server-owned context and response ID for S3 requests while
@@ -290,6 +284,8 @@ where
         } else {
             req.headers().get(REQUEST_ID_HEADER).cloned()
         };
+        let propagated_request_id: Option<Arc<str>> =
+            (!request_context.request_id.is_empty()).then(|| Arc::from(request_context.request_id.as_str()));
         #[cfg(feature = "diagnostic-local-batch")]
         let diagnostic_request = is_s3
             .then(|| batch_diagnostic::request_context(&request_context.request_id))
@@ -312,20 +308,23 @@ where
         let head_request = req.method() == Method::HEAD;
         let mut metrics = is_s3.then(|| s3_http_request_guard(req.method().as_str()));
         #[cfg(feature = "diagnostic-local-batch")]
-        let inner = batch_diagnostic::in_request_context(diagnostic_request.as_ref(), || match metrics.as_mut() {
+        let inner = in_propagated_request_id(propagated_request_id.as_ref(), || {
+            batch_diagnostic::in_request_context(diagnostic_request.as_ref(), || match metrics.as_mut() {
+                Some(metrics) => metrics.in_scope(|| self.inner.call(req)),
+                None => self.inner.call(req),
+            })
+        });
+        #[cfg(not(feature = "diagnostic-local-batch"))]
+        let inner = in_propagated_request_id(propagated_request_id.as_ref(), || match metrics.as_mut() {
             Some(metrics) => metrics.in_scope(|| self.inner.call(req)),
             None => self.inner.call(req),
         });
-        #[cfg(not(feature = "diagnostic-local-batch"))]
-        let inner = match metrics.as_mut() {
-            Some(metrics) => metrics.in_scope(|| self.inner.call(req)),
-            None => self.inner.call(req),
-        };
         if let Some(feedback) = feedback.as_mut() {
             feedback.set_class(foreground_class(metrics.as_ref().and_then(S3HttpRequestGuard::operation)));
         }
         ExternalRequestContextFuture {
             inner,
+            propagated_request_id,
             diagnostic_request,
             request_id,
             is_s3,
@@ -365,7 +364,7 @@ fn telemetry_operation(operation: rustfs_s3_ops::S3Operation) -> Option<Telemetr
     use rustfs_s3_ops::S3Operation;
     match operation {
         S3Operation::GetObject => Some(TelemetryTraceOperation::GetObject),
-        S3Operation::PutObject => Some(TelemetryTraceOperation::PutObject),
+        S3Operation::PutObject | S3Operation::PostObject => Some(TelemetryTraceOperation::PutObject),
         S3Operation::HeadObject => Some(TelemetryTraceOperation::HeadObject),
         S3Operation::ListObjects | S3Operation::ListObjectsV2 => Some(TelemetryTraceOperation::ListObjects),
         _ => None,
@@ -376,6 +375,7 @@ pin_project! {
     pub struct ExternalRequestContextFuture<F> {
         #[pin]
         inner: F,
+        propagated_request_id: Option<Arc<str>>,
         diagnostic_request: BatchDiagnosticRequest,
         request_id: Option<HeaderValue>,
         is_s3: bool,
@@ -394,15 +394,17 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         #[cfg(feature = "diagnostic-local-batch")]
-        let result = batch_diagnostic::in_request_context(this.diagnostic_request.as_ref(), || match this.metrics.as_mut() {
+        let result = in_propagated_request_id(this.propagated_request_id.as_ref(), || {
+            batch_diagnostic::in_request_context(this.diagnostic_request.as_ref(), || match this.metrics.as_mut() {
+                Some(metrics) => metrics.in_scope(|| this.inner.poll(cx)),
+                None => this.inner.poll(cx),
+            })
+        });
+        #[cfg(not(feature = "diagnostic-local-batch"))]
+        let result = in_propagated_request_id(this.propagated_request_id.as_ref(), || match this.metrics.as_mut() {
             Some(metrics) => metrics.in_scope(|| this.inner.poll(cx)),
             None => this.inner.poll(cx),
         });
-        #[cfg(not(feature = "diagnostic-local-batch"))]
-        let result = match this.metrics.as_mut() {
-            Some(metrics) => metrics.in_scope(|| this.inner.poll(cx)),
-            None => this.inner.poll(cx),
-        };
         if let Some(feedback) = this.feedback.as_mut() {
             feedback.set_class(foreground_class(this.metrics.as_ref().and_then(S3HttpRequestGuard::operation)));
         }
@@ -432,6 +434,8 @@ where
             }
         }
 
+        super::gateway_stack::indeterminate_audit::finish(&mut response);
+
         let status = response.status();
         let suppressed = *this.head_request
             || status.is_informational()
@@ -454,6 +458,7 @@ fn foreground_class(operation: Option<rustfs_s3_ops::S3Operation>) -> Foreground
         Some(S3Operation::GetObject | S3Operation::SelectObjectContent) => ForegroundClass::Read,
         Some(
             S3Operation::PutObject
+            | S3Operation::PostObject
             | S3Operation::CopyObject
             | S3Operation::UploadPart
             | S3Operation::UploadPartCopy
@@ -604,8 +609,12 @@ impl RequestLogContext {
             request_id,
             trace_id: request_context.as_ref().and_then(|ctx| ctx.trace_id.clone()),
             span_id: request_context.as_ref().and_then(|ctx| ctx.span_id.clone()),
-            client_ip: req.extensions().get::<ClientInfo>().map(|info| info.real_ip),
-            peer_addr: req.extensions().get::<RemoteAddr>().map(|addr| addr.0),
+            client_ip: super::rate_limit::client_ip(req),
+            peer_addr: req
+                .extensions()
+                .get::<RemoteAddr>()
+                .map(|addr| addr.0)
+                .or_else(|| req.extensions().get::<SocketAddr>().copied()),
             method: req.method().clone(),
             uri: req.uri().clone(),
             request_started_at: request_context,
@@ -767,6 +776,8 @@ where
 
     fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
         let context = RequestLogContext::from_request(&req);
+        let host = req.headers().get(http::header::HOST).cloned();
+        let user_agent = req.headers().get(http::header::USER_AGENT).cloned();
         let mut inner = self.inner.clone();
         let watchdog = tracing::enabled!(target: HTTP_SERVER_LOG_TARGET, Level::WARN).then(CancellationToken::new);
         if let Some(watchdog) = watchdog.as_ref() {
@@ -788,8 +799,18 @@ where
         // An unpolled response future must also cancel its watchdog on drop.
         let watchdog_guard = watchdog.map(CancellationToken::drop_guard);
         Box::pin(async move {
-            let result = inner.call(req).await;
+            let (mut result, pending) = super::gateway_stack::indeterminate_audit::collect(inner.call(req)).await;
             drop(watchdog_guard);
+            if let (Ok(response), Some(pending)) = (&mut result, pending) {
+                pending.attach(
+                    response,
+                    context.request_started_at.as_ref(),
+                    context.uri.path(),
+                    context.client_ip.or_else(|| context.peer_addr.map(|addr| addr.ip())),
+                    host.as_ref(),
+                    user_agent.as_ref(),
+                );
+            }
             match &result {
                 Ok(response) => context.log_response(response),
                 Err(error) => context.log_failure(error),
@@ -867,6 +888,18 @@ where
         let mut inner = self.inner.clone();
         Box::pin(async move { inner.call(req).await.map_err(Into::into) })
     }
+}
+
+/// The routes the admin router answers that are not S3 operations: the admin and table-catalog
+/// APIs, the console, STS, the public health probes and profiling. The one predicate every place
+/// that tells them from S3 requests reads.
+pub(crate) fn is_control_plane_route(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    let path = uri.path();
+    is_admin_path(path)
+        || is_console_path(path)
+        || ((method == Method::GET || method == Method::HEAD) && matches!(path, HEALTH_PREFIX | HEALTH_READY_PATH))
+        || (method == Method::GET && matches!(path, PROFILE_CPU_PATH | PROFILE_MEMORY_PATH))
+        || is_sts_query_request(method, uri, headers)
 }
 
 pub(crate) fn is_sts_query_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
@@ -1852,24 +1885,11 @@ pub(in crate::server) mod tests {
         let prefix = crate::server::console_prefix();
         let console_uri = format!("{prefix}/index.html").parse().expect("console URI");
         assert!(is_empty_body_console_path(&Method::GET, &console_uri));
-        let request = HttpRequest::builder()
-            .uri(format!("{prefix}/index.html?attributes"))
-            .body(())
-            .expect("console attributes request");
-        assert!(!is_object_attributes_request(&request));
-        let s3_request = HttpRequest::builder()
-            .uri("/bucket/object?attributes")
-            .body(())
-            .expect("S3 attributes request");
-        assert!(is_object_attributes_request(&s3_request));
     }
 
     use super::*;
     use crate::server::CONSOLE_PREFIX;
-    use crate::server::legacy_compat::{
-        IcebergRestErrorCompatLayer, MAX_XML_COMPAT_BODY_BYTES, ObjectAttributesEtagFixLayer, S3ErrorMessageCompatLayer,
-        is_empty_body_console_path, is_object_attributes_request,
-    };
+    use crate::server::legacy_compat::{IcebergRestErrorCompatLayer, MAX_XML_COMPAT_BODY_BYTES, is_empty_body_console_path};
     use futures::future::{Ready, ready};
     use http::Request;
     use http_body_util::Empty;
@@ -3984,23 +4004,18 @@ pub(in crate::server) mod tests {
             }
         }
         for length in [None, Some(MAX_XML_COMPAT_BODY_BYTES + 1)] {
-            for (layer, path, status) in [
-                (0, "/bucket/object", StatusCode::FORBIDDEN),
-                (1, "/iceberg/v1/warehouse/namespaces/ns/tables/table", StatusCode::FORBIDDEN),
-                (2, "/bucket/object?attributes", StatusCode::OK),
-            ] {
+            for (path, status) in [("/iceberg/v1/warehouse/namespaces/ns/tables/table", StatusCode::FORBIDDEN)] {
                 let inner = StreamingXmlResponse { length, status };
                 let request = Request::builder()
                     .method(Method::GET)
                     .uri(path)
                     .body(())
                     .expect("XML request");
-                let response = match layer {
-                    0 => S3ErrorMessageCompatLayer.layer(inner).call(request).await,
-                    1 => IcebergRestErrorCompatLayer.layer(inner).call(request).await,
-                    _ => ObjectAttributesEtagFixLayer.layer(inner).call(request).await,
-                }
-                .expect("stream passed through");
+                let response = IcebergRestErrorCompatLayer
+                    .layer(inner)
+                    .call(request)
+                    .await
+                    .expect("stream passed through");
                 assert_eq!(response.status(), status);
                 assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/xml");
             }

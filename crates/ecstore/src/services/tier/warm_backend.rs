@@ -48,7 +48,7 @@ use rustfs_s3_client::{
     transition_api::{ReadCloser, ReaderImpl},
 };
 use rustfs_scanner_metrics::metrics::{TierRequestOperation, TierRequestOutcome, global_metrics};
-use rustfs_utils::egress::validate_outbound_url;
+use rustfs_utils::egress::OutboundPolicy;
 use rustfs_utils::http::headers::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_TYPE, EXPIRES, HeaderExt as _,
 };
@@ -309,6 +309,42 @@ pub fn build_transition_put_options(storage_class: String, mut metadata: HashMap
     opts
 }
 
+/// Outbound address policy enforced at both URL validation and connection-time DNS resolution
+/// for S3-compatible warm backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TierEndpointPolicy {
+    /// Cloud object stores: public destinations only unless explicitly allowlisted via
+    /// `RUSTFS_OUTBOUND_ALLOW_ORIGINS`.
+    PublicOnly,
+    /// Self-hosted S3-compatible tiers (MinIO, S3): public and non-metadata RFC1918/ULA
+    /// private destinations allowed; loopback, link-local, metadata, and special-use blocked.
+    AllowPrivate,
+    /// RustFS tier: private destinations allowed plus debug-only env-gated loopback for tests.
+    AllowPrivateAndDebugLoopback { allow_loopback: bool },
+}
+
+impl TierEndpointPolicy {
+    pub(crate) fn build_resolver(
+        self,
+        url: &url::Url,
+        virtual_bucket: Option<&str>,
+    ) -> Result<rustfs_utils::egress::OutboundDnsResolver, rustfs_utils::egress::OutboundPolicyError> {
+        match self {
+            Self::PublicOnly => {
+                let policy = OutboundPolicy::from_env_cached()?;
+                match virtual_bucket {
+                    Some(bucket) => policy.resolver_for_virtual_bucket(url, bucket),
+                    None => policy.resolver_for(url),
+                }
+            }
+            Self::AllowPrivate => OutboundPolicy::default().resolver_for_allow_private(url),
+            Self::AllowPrivateAndDebugLoopback { allow_loopback } => {
+                OutboundPolicy::default().resolver_for_storage_endpoint(url, true, allow_loopback)
+            }
+        }
+    }
+}
+
 /// Connection parameters every S3-compatible warm backend provider supplies.
 ///
 /// The Aliyun, legacy Azure, Huaweicloud, Tencent, MinIO, R2, and RustFS backends all
@@ -328,11 +364,23 @@ pub(crate) struct S3CompatibleWarmBackendParams<'a> {
     /// Tag handed to [`TransitionClient::new`] so per-provider client behavior
     /// and metrics stay attributable.
     pub provider_tag: &'a str,
-    /// SSRF guard run against the parsed endpoint once it's known to have a
-    /// host. Cloud providers use [`rustfs_utils::egress::validate_outbound_url`];
-    /// MinIO allows private storage endpoints, and RustFS additionally wraps
-    /// that policy with its debug-only, env-gated loopback exception.
-    pub validate_endpoint: fn(&url::Url) -> Result<(), rustfs_utils::egress::OutboundUrlError>,
+    /// Connection-time DNS and URL SSRF policy for this tier provider.
+    pub endpoint_policy: TierEndpointPolicy,
+}
+
+/// A bucket can become a host prefix or the first path segment. Keep legacy
+/// uppercase and underscore names, but never permit URL syntax in that field.
+pub(crate) fn validate_tier_bucket(bucket: &str) -> std::io::Result<()> {
+    if bucket.is_empty() {
+        return Err(std::io::Error::other("no bucket name was provided"));
+    }
+    if bucket
+        .split('.')
+        .any(|label| label.is_empty() || !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    {
+        return Err(std::io::Error::other("invalid tier bucket name"));
+    }
+    Ok(())
 }
 
 /// Return the authority format accepted by `TransitionClient::new` while
@@ -342,6 +390,9 @@ pub(crate) fn endpoint_authority(url: &url::Url) -> Result<String, std::io::Erro
     let host = url
         .host_str()
         .ok_or_else(|| std::io::Error::other("Invalid endpoint URL: missing host"))?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(std::io::Error::other("tier endpoint must use HTTP or HTTPS"));
+    }
     let port = url.port().unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
     if host.starts_with('[') && host.ends_with(']') {
         Ok(format!("{host}:{port}"))
@@ -385,9 +436,7 @@ pub(crate) async fn new_s3_compatible_warm_backend(
         return Err(std::io::Error::other("both access and secret keys are required"));
     }
 
-    if params.bucket.is_empty() {
-        return Err(std::io::Error::other("no bucket name was provided"));
-    }
+    validate_tier_bucket(params.bucket)?;
 
     let u = match url::Url::parse(params.endpoint) {
         Ok(u) => u,
@@ -404,6 +453,13 @@ pub(crate) async fn new_s3_compatible_warm_backend(
         ..Default::default()
     }));
     let timeouts = transition_client_timeouts_from_env();
+    let endpoint = endpoint_authority(&u)?;
+    // Run the SSRF guard after the host-presence check so a host-less endpoint
+    // keeps this constructor's stable error text.
+    let dns_resolver = params
+        .endpoint_policy
+        .build_resolver(&u, (params.bucket_lookup == BucketLookupType::BucketLookupDNS).then_some(params.bucket))
+        .map_err(|err| std::io::Error::other(format!("tier endpoint is not allowed: {err}")))?;
     let opts = Options {
         creds,
         secure: u.scheme() == "https",
@@ -412,11 +468,7 @@ pub(crate) async fn new_s3_compatible_warm_backend(
         bucket_lookup: params.bucket_lookup,
         ..Default::default()
     };
-    let endpoint = endpoint_authority(&u)?;
-    // Run the SSRF guard after the host-presence check so a host-less endpoint
-    // keeps this constructor's stable error text.
-    (params.validate_endpoint)(&u).map_err(|err| std::io::Error::other(format!("tier endpoint is not allowed: {err}")))?;
-    let client = TransitionClient::new_with_timeouts(&endpoint, opts, params.provider_tag, timeouts).await?;
+    let client = TransitionClient::new_with_dns_resolver(&endpoint, opts, params.provider_tag, timeouts, dns_resolver).await?;
 
     let client = Arc::new(client);
     let core = TransitionCore(Arc::clone(&client));
@@ -427,6 +479,19 @@ pub(crate) async fn new_s3_compatible_warm_backend(
         prefix: params.prefix.strip_suffix("/").unwrap_or(params.prefix).to_owned(),
         storage_class: "".to_string(),
     })
+}
+
+#[cfg(test)]
+pub(super) async fn fixture_transition_client(
+    endpoint: &str,
+    options: Options,
+    provider: &str,
+) -> std::io::Result<TransitionClient<rustfs_s3_client::transition_api::TierConnector>> {
+    let url = url::Url::parse(&format!("http://{endpoint}")).unwrap();
+    let resolver = OutboundPolicy::default()
+        .resolver_for_storage_endpoint(&url, true, true)
+        .unwrap();
+    TransitionClient::new_with_dns_resolver(endpoint, options, provider, TransitionClientTimeouts::default(), resolver).await
 }
 
 /// Round the multipart part size up to a whole multiple of `min_part_size` that
@@ -1985,7 +2050,7 @@ mod tests {
             region: "us-east-1",
             bucket_lookup: BucketLookupType::BucketLookupDNS,
             provider_tag: "aliyun",
-            validate_endpoint: validate_outbound_url,
+            endpoint_policy: TierEndpointPolicy::PublicOnly,
         }
     }
 
@@ -2090,6 +2155,20 @@ mod tests {
             endpoint_authority(&url).expect("the endpoint should have an authority"),
             "[2001:db8::1]:9443"
         );
+    }
+
+    #[test]
+    fn tier_bucket_is_a_name_not_a_url_component() {
+        assert!(validate_tier_bucket("archive.EU_1").is_ok());
+        for bucket in ["a:b", "a/b", "a?b", "a#b", "a@b", "a%2Fb", "a\\b", "a..b"] {
+            assert!(validate_tier_bucket(bucket).is_err());
+        }
+    }
+
+    #[test]
+    fn endpoint_authority_requires_http_transport() {
+        let url = url::Url::parse("ftp://archive.example").expect("valid URL");
+        assert!(endpoint_authority(&url).is_err());
     }
 
     #[tokio::test]

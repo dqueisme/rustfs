@@ -17,6 +17,10 @@ use std::sync::Arc;
 
 use rustfs_storage_api as storage_contracts;
 
+pub(crate) mod managed {
+    pub(crate) use crate::storage::storage_api::managed::BucketHandle;
+}
+
 pub(crate) mod integrity {
     pub(crate) use crate::storage::storage_api::ecstore_integrity::{
         IntegrityError, JobRequest, control_job, create_job, get_job, inventory, readiness, resume_job,
@@ -26,7 +30,7 @@ use time::OffsetDateTime;
 
 mod ecstore_bucket {
     pub(crate) use crate::storage::storage_api::ecstore_bucket::{
-        bandwidth, bucket_target_sys, durability, lifecycle, metadata, metadata_sys, object_lock, quota, remote_s3_client,
+        bandwidth, bucket_target_sys, durability, etag, lifecycle, metadata, metadata_sys, object_lock, quota, remote_s3_client,
         replication, target, utils, versioning, versioning_sys,
     };
 }
@@ -304,6 +308,7 @@ pub(crate) mod metadata {
     pub(crate) const BUCKET_TARGETS_FILE: &str = super::ecstore_bucket::metadata::BUCKET_TARGETS_FILE;
     pub(crate) const BUCKET_VERSIONING_CONFIG: &str = super::ecstore_bucket::metadata::BUCKET_VERSIONING_CONFIG;
     pub(crate) const BUCKET_DURABILITY_CONFIG: &str = super::ecstore_bucket::metadata::BUCKET_DURABILITY_CONFIG;
+    pub(crate) const BUCKET_ETAG_CONFIG: &str = super::ecstore_bucket::metadata::BUCKET_ETAG_CONFIG;
     pub(crate) const BUCKET_ON_DEMAND_MIGRATION_CONFIG: &str = super::ecstore_bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
     pub(crate) const OBJECT_LOCK_CONFIG: &str = super::ecstore_bucket::metadata::OBJECT_LOCK_CONFIG;
 
@@ -316,6 +321,10 @@ pub(crate) mod metadata {
 
 pub(crate) mod durability {
     pub(crate) type BucketDurabilityConfig = super::ecstore_bucket::durability::BucketDurabilityConfig;
+}
+
+pub(crate) mod etag {
+    pub(crate) type BucketEtagConfig = super::ecstore_bucket::etag::BucketEtagConfig;
 }
 
 pub(crate) mod remote_s3_client {
@@ -510,6 +519,10 @@ pub(crate) mod metadata_sys {
         bucket: &str,
     ) -> Result<(Option<super::durability::BucketDurabilityConfig>, OffsetDateTime)> {
         super::ecstore_bucket::metadata_sys::get_durability_config(bucket).await
+    }
+
+    pub(crate) async fn get_etag_config(bucket: &str) -> Result<(Option<super::etag::BucketEtagConfig>, OffsetDateTime)> {
+        super::ecstore_bucket::metadata_sys::get_etag_config(bucket).await
     }
 
     pub(crate) async fn get_quota_config(bucket: &str) -> Result<(BucketQuota, OffsetDateTime)> {
@@ -934,10 +947,15 @@ pub(crate) static ERR_TIER_NOT_FOUND: AdminErrorRef = AdminErrorRef(|| &ecstore_
 pub(crate) static ERR_TIER_RESERVED_NAME: AdminErrorRef = AdminErrorRef(|| &ecstore_tier::tier_handlers::ERR_TIER_RESERVED_NAME);
 
 pub(crate) mod data_usage {
+    pub(crate) use crate::storage::storage_api::ecstore_data_usage::verified_account_bucket_usage;
     use std::sync::Arc;
 
-    pub(crate) async fn apply_bucket_usage_memory_overlay(data_usage_info: &mut rustfs_data_usage::DataUsageInfo) {
-        crate::storage::storage_api::ecstore_data_usage::apply_bucket_usage_memory_overlay(data_usage_info).await;
+    pub(crate) async fn load_bucket_scan_progress_for_admin(
+        store: Arc<crate::storage::storage_api::ECStore>,
+        buckets: &[String],
+        baseline: &rustfs_data_usage::DataUsageInfo,
+    ) -> std::collections::HashMap<String, rustfs_data_usage::BucketScanProgress> {
+        crate::storage::storage_api::ecstore_data_usage::load_bucket_scan_progress_for_admin(store, buckets, baseline).await
     }
 
     pub(crate) async fn load_data_usage_from_backend(
@@ -951,11 +969,17 @@ pub(crate) mod data_usage {
     ) -> Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError> {
         crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_from_backend_cached(store).await
     }
+
+    pub(crate) async fn load_admin_data_usage_with_memory_overlay(
+        store: Arc<crate::storage::storage_api::ECStore>,
+    ) -> Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError> {
+        crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_with_memory_overlay(store).await
+    }
 }
 
 pub(crate) mod access {
     pub(crate) use crate::app::{authorize_owned_internal_object_request, authorize_owned_request};
-    pub(crate) use crate::storage::storage_api::access_consumer::{ReqInfo, authorize_request};
+    pub(crate) use crate::storage::storage_api::access_consumer::{ReqInfo, authorize_get_object};
     pub(crate) use crate::storage::storage_api::request_context_consumer::{RequestContext, spawn_traced};
 }
 
@@ -963,6 +987,7 @@ pub(crate) mod bucket {
     pub(crate) use super::bandwidth;
     pub(crate) use super::bucket_target_sys as target_sys;
     pub(crate) use super::durability;
+    pub(crate) use super::etag;
     #[cfg(test)]
     pub(crate) use super::lifecycle;
     pub(crate) use super::metadata;
@@ -977,6 +1002,7 @@ pub(crate) mod bucket {
     };
 
     pub(crate) mod utils {
+        pub(crate) use super::super::ecstore_bucket::utils::check_valid_bucket_name_strict;
         pub(crate) use super::super::ecstore_utils::{deserialize, is_valid_object_prefix, serialize};
     }
 }
@@ -1046,6 +1072,8 @@ pub(crate) mod metrics {
 
 pub(crate) mod object {
     pub(crate) use crate::storage::storage_api::StorageObjectOptions;
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::StoragePutObjReader;
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
 }
 
@@ -1073,23 +1101,19 @@ pub(crate) mod runtime {
 }
 
 pub(crate) mod s3 {
-    // Keep auth types behind the existing s3 facade so test-only callers do
-    // not widen the repository's direct s3s import footprint.
+    pub(crate) use http::header;
     pub(crate) use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
-    #[allow(unused_imports)]
-    pub(crate) use s3s::auth;
-    pub(crate) use s3s::header;
 
-    /// Build an `S3Error` without reaching for the `s3s` error macro.
-    ///
-    /// The macro expands to the very constructor this calls, but it puts an
-    /// `s3s` dependency in every file that reports an error. Routing the
-    /// construction through here keeps that dependency in this facade, which is
-    /// the boundary the s3gate migration replaces
-    /// (`scripts/check_s3s_footprint.sh`, rustfs/backlog#1677 F1).
+    /// Build an owned `S3Error` from a code and a message.
     pub(crate) fn error(code: S3ErrorCode, message: impl Into<std::borrow::Cow<'static, str>>) -> S3Error {
         S3Error::with_message(code, message)
     }
+}
+
+pub(crate) mod sse {
+    pub(crate) use crate::storage::storage_api::sse_consumer::{
+        SseKmsPrincipal, SseKmsPrincipalExt, authorize_sse_kms_object_read,
+    };
 }
 
 pub(crate) mod tier {

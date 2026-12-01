@@ -14,35 +14,66 @@
 
 use super::*;
 use crate::app::object::request_body::{BodyReadControl, ObservedBody};
-use crate::app::storage_api::s3::Body as S3Body;
 use crate::app::storage_api::test::contract::bucket::{BucketOperations, MakeBucketOptions};
 use crate::app::storage_api::test::contract::object::ObjectIO;
 use http_body::Frame;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
-fn part_request(bucket: &str, upload: &str, body: StreamingBlob, size: i64) -> S3Request<UploadPartInput> {
-    build_request(
-        UploadPartInput::builder()
-            .bucket(bucket.to_owned())
-            .key("object".to_owned())
-            .upload_id(upload.to_owned())
-            .part_number(1)
-            .content_length(Some(size))
-            .body(Some(body))
-            .build()
-            .expect("part input"),
-        Method::PUT,
-    )
+fn part_write_input(bucket: &str, upload: &str, body: Body, size: i64) -> UploadPartWriteInput {
+    UploadPartWriteInput {
+        target: UploadPartTarget::Legacy {
+            bucket: bucket.to_owned(),
+            key: "object".to_owned(),
+            upload_id: upload.to_owned(),
+        },
+        part_number: 1,
+        content_length: Some(size),
+        body: Some(body),
+        trailing_headers: None,
+        frame_trailers: None,
+        content_md5: None,
+        checksum_algorithm: None,
+        checksum_crc32: None,
+        checksum_crc32c: None,
+        checksum_crc64nvme: None,
+        checksum_sha1: None,
+        checksum_sha256: None,
+        sse_customer_algorithm: None,
+        sse_customer_key: None,
+        sse_customer_key_md5: None,
+    }
 }
 
 type BodySender = mpsc::UnboundedSender<Result<Frame<Bytes>, std::io::Error>>;
+
+/// Method PUT, URI `/`, empty headers. Credentials, region, and service stay absent.
+fn part_envelope(extensions: http::Extensions) -> crate::app::RequestEnvelope {
+    crate::app::RequestEnvelope::from_parts(
+        crate::app::RequestHead {
+            method: Method::PUT,
+            uri: http::Uri::from_static("/"),
+            headers: http::HeaderMap::new(),
+            credentials: None,
+            region: None,
+            service: None,
+        },
+        extensions,
+    )
+}
 
 fn observed_request(
     bucket: &str,
     upload: &str,
     size: usize,
-) -> (S3Request<UploadPartInput>, BodySender, oneshot::Receiver<()>, Arc<AtomicUsize>) {
+) -> (
+    crate::app::RequestEnvelope,
+    crate::app::multipart_usecase::UploadPartWriteInput,
+    BodySender,
+    oneshot::Receiver<()>,
+    Arc<AtomicUsize>,
+    BodyReadControl,
+) {
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let (started, waiting) = oneshot::channel();
     let mut started = Some(started);
@@ -59,10 +90,12 @@ fn observed_request(
         result
     });
     let control = BodyReadControl::default();
-    let body = ObservedBody::new(http_body_util::StreamBody::new(stream), control.clone());
-    let mut request = part_request(bucket, upload, StreamingBlob::from(S3Body::http_body_unsync(body)), size as i64);
-    request.extensions.insert(control);
-    (request, sender, waiting, polls)
+    let body = http_body_stream(ObservedBody::new(http_body_util::StreamBody::new(stream), control.clone()));
+    let input = part_write_input(bucket, upload, body, size as i64);
+    let mut extensions = http::Extensions::new();
+    extensions.insert(control.clone());
+    let envelope = part_envelope(extensions);
+    (envelope, input, sender, waiting, polls, control)
 }
 
 async fn temporary_entries(disks: &[std::path::PathBuf]) -> std::collections::BTreeSet<std::path::PathBuf> {
@@ -171,12 +204,11 @@ async fn assert_body_timeout_storage_lifecycle(part_size: usize, partial_size: u
         for (replacement, retry_after_failure) in [(false, true), (true, true), (true, false)] {
             let baseline = temporary_entries(&disks).await;
             let _ = path_count();
-            let (request, sender, waiting, _) = observed_request(&bucket, &upload.upload_id, part_size);
-            let control = request.extensions.get::<BodyReadControl>().expect("raw body control").clone();
+            let (envelope, input, sender, waiting, _, control) = observed_request(&bucket, &upload.upload_id, part_size);
             sender
                 .send(Ok(Frame::data(Bytes::from(vec![7; partial_size]))))
                 .expect("partial body");
-            let mut upload_future = Box::pin(usecase.execute_upload_part(request));
+            let mut upload_future = Box::pin(usecase.execute_upload_part_with_audit(envelope, input));
             tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::select! {
                     result = &mut upload_future => panic!("upload finished before storage requested raw input: {:?}", result.err().map(|error| error.code().clone())),
@@ -193,7 +225,8 @@ async fn assert_body_timeout_storage_lifecycle(part_size: usize, partial_size: u
             let error = tokio::time::timeout(Duration::from_secs(10), upload_future)
                 .await
                 .expect("inline cleanup must complete")
-                .expect_err("stalled part");
+                .err()
+                .expect("stalled part");
             assert_eq!(
                 error.code(),
                 &S3ErrorCode::RequestTimeout,
@@ -218,12 +251,13 @@ async fn assert_body_timeout_storage_lifecycle(part_size: usize, partial_size: u
                 continue;
             }
             let payload = vec![if replacement { 9 } else { 8 }; part_size];
-            let request = part_request(&bucket, &upload.upload_id, StreamingBlob::from(Bytes::from(payload)), part_size as i64);
-            let retry = tokio::time::timeout(Duration::from_secs(10), usecase.execute_upload_part(request))
+            let input = part_write_input(&bucket, &upload.upload_id, Body::from(Bytes::from(payload)), part_size as i64);
+            let envelope = part_envelope(http::Extensions::new());
+            let retry = tokio::time::timeout(Duration::from_secs(10), usecase.execute_upload_part_with_audit(envelope, input))
                 .await
                 .expect("foreground and capped staging permits must be released")
                 .expect("same-number retry");
-            old_etag = retry.output.e_tag.map(|etag| etag.value().to_owned());
+            old_etag = retry.e_tag;
         }
         let parts = store
             .list_object_parts(&bucket, "object", &upload.upload_id, None, 1000, &ObjectOptions::default())
@@ -287,8 +321,8 @@ async fn assert_foreground_queue() {
         .new_multipart_upload(&bucket, "object", &ObjectOptions::default())
         .await
         .expect("upload session");
-    let (request, sender, waiting, polls) = observed_request(&bucket, &upload.upload_id, 4096);
-    let task = tokio::spawn(async move { usecase.execute_upload_part(request).await });
+    let (envelope, input, sender, waiting, polls, _) = observed_request(&bucket, &upload.upload_id, 4096);
+    let task = tokio::spawn(async move { usecase.execute_upload_part_with_audit(envelope, input).await });
     tokio::time::timeout(Duration::from_secs(10), async {
         while manager.put_object_admission_snapshot().queued != Some(1) {
             tokio::task::yield_now().await;
@@ -344,16 +378,30 @@ fn presigned_part_checksum_survives_completion_and_rejects_bad_retry() {
             let upload = store.new_multipart_upload(&bucket, "object", &options).await.unwrap();
             let mut etag = None;
             for payload in [b"abc", b"abd"] {
-                let mut req = part_request(&bucket, &upload.upload_id, StreamingBlob::from(Bytes::copy_from_slice(payload)), 3);
-                req.uri = "/bucket/object?x-amz-checksum-sha256=ungWv48Bz%2BpBQUDeXa4iI7ADYaOWF3qctBD%2FYfIAFa0%3D&x-amz-sdk-checksum-algorithm=SHA256".parse().unwrap();
-                req.extensions.insert(VerifiedPresignedRequest);
-                let result = usecase.execute_upload_part(req).await;
+                let input = part_write_input(&bucket, &upload.upload_id, Body::from(Bytes::copy_from_slice(payload)), 3);
+                let mut extensions = http::Extensions::new();
+                extensions.insert(VerifiedPresignedRequest);
+                let envelope = crate::app::RequestEnvelope::from_parts(
+                    crate::app::RequestHead {
+                        method: Method::PUT,
+                        uri: "/bucket/object?x-amz-checksum-sha256=ungWv48Bz%2BpBQUDeXa4iI7ADYaOWF3qctBD%2FYfIAFa0%3D&x-amz-sdk-checksum-algorithm=SHA256"
+                            .parse()
+                            .unwrap(),
+                        headers: http::HeaderMap::new(),
+                        credentials: None,
+                        region: None,
+                        service: None,
+                    },
+                    extensions,
+                );
+                let result = usecase.execute_upload_part_with_audit(envelope, input).await;
                 if payload == b"abc" {
                     let response = result.expect("hoisted SHA256 part must be accepted");
-                    assert_eq!(response.output.checksum_sha256.as_deref(), Some(checksum));
-                    etag = response.output.e_tag.map(|etag| etag.value().to_owned());
+                    assert_eq!(response.checksum_sha256.as_deref(), Some(checksum));
+                    etag = response.e_tag;
                 } else {
-                    assert_eq!(*result.unwrap_err().code(), S3ErrorCode::BadDigest);
+                    let error = result.err().expect("bad checksum must fail");
+                    assert_eq!(*error.code(), S3ErrorCode::BadDigest);
                 }
             }
             store

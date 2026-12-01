@@ -46,7 +46,11 @@ use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use hyper::body::Incoming;
 use hyper_rustls::{ConfigBuilderExt, HttpsConnector};
-use hyper_util::{client::legacy::Client, client::legacy::connect::HttpConnector, rt::TokioExecutor};
+use hyper_util::{
+    client::legacy::Client,
+    client::legacy::connect::{HttpConnector, dns::Name as HyperDnsName},
+    rt::TokioExecutor,
+};
 use md5::Digest;
 use md5::Md5;
 use rand::{Rng, RngExt};
@@ -54,13 +58,16 @@ use rustfs_config::MAX_S3_CLIENT_RESPONSE_SIZE;
 use rustfs_gateway_types::dto::{Owner, ReplicationStatus};
 use rustfs_rio::HashReader;
 use rustfs_utils::HashAlgorithm;
+use rustfs_utils::egress::{OutboundDnsResolver, find_outbound_dns_policy_rejection};
 use rustfs_utils::{
     http::headers::{
         AMZ_CHECKSUM_CRC32, AMZ_CHECKSUM_CRC32C, AMZ_CHECKSUM_CRC64NVME, AMZ_CHECKSUM_MODE, AMZ_CHECKSUM_SHA1,
         AMZ_CHECKSUM_SHA256,
     },
     net::get_endpoint_url,
-    retry::{DEFAULT_RETRY_CAP, DEFAULT_RETRY_UNIT, MAX_JITTER, MAX_RETRY, RetryTimer},
+    retry::{
+        DEFAULT_RETRY_CAP, DEFAULT_RETRY_UNIT, MAX_JITTER, MAX_RETRY, RetryTimer, is_http_status_retryable, is_s3code_retryable,
+    },
 };
 use rustls_pki_types::PrivateKeyDer;
 use rustls_pki_types::pem::PemObject;
@@ -116,7 +123,60 @@ fn transition_transport_error(err: hyper_util::client::legacy::Error) -> std::io
     if source_chain_has_io_kind(&err, std::io::ErrorKind::TimedOut) {
         return remote_tier_timeout_error("remote tier connection timed out");
     }
+    if find_outbound_dns_policy_rejection(&err).is_some() {
+        return std::io::Error::new(std::io::ErrorKind::PermissionDenied, err);
+    }
     std::io::Error::other(err)
+}
+
+#[derive(Clone, Debug)]
+pub struct OutboundHyperDnsResolver(OutboundDnsResolver);
+
+impl tower::Service<HyperDnsName> for OutboundHyperDnsResolver {
+    type Response = std::vec::IntoIter<std::net::SocketAddr>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: HyperDnsName) -> Self::Future {
+        let resolver = self.0.clone();
+        Box::pin(async move { Ok(resolver.resolve_host(name.as_str()).await?.into_iter()) })
+    }
+}
+
+pub type TierConnector = HttpsConnector<HttpConnector<OutboundHyperDnsResolver>>;
+
+pub trait TransitionConnector: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static {}
+impl<C: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static> TransitionConnector for C {}
+
+fn is_retryable_transport_error(error: &std::io::Error) -> bool {
+    // Hyper wraps connection and body errors; the outer io::Error is often Other.
+    let mut current: Option<&(dyn StdError + 'static)> = Some(error);
+    while let Some(error) = current {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        }) || error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|error| error.is_incomplete_message() || error.is_closed())
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
 }
 
 async fn next_response_body_data<B>(
@@ -271,12 +331,12 @@ pub enum ReaderImpl {
 pub type ReadCloser = ObjectReader;
 
 #[derive(Debug)]
-pub struct TransitionClient {
+pub struct TransitionClient<C = HttpsConnector<HttpConnector>> {
     pub endpoint_url: Url,
     pub creds_provider: Arc<Mutex<Credentials<Static>>>,
     pub override_signer_type: SignatureType,
     pub secure: bool,
-    pub http_client: Client<HttpsConnector<HttpConnector>, rustfs_s3_types::Body>,
+    pub http_client: Client<C, rustfs_s3_types::Body>,
     pub bucket_loc_cache: Arc<Mutex<BucketLocationCache>>,
     pub is_trace_enabled: Arc<Mutex<bool>>,
     pub trace_errors_only: Arc<Mutex<bool>>,
@@ -439,7 +499,7 @@ async fn build_tls_config() -> Result<rustls::ClientConfig, std::io::Error> {
 
 impl TransitionClient {
     pub async fn new(endpoint: &str, opts: Options, tier_type: &str) -> Result<TransitionClient, std::io::Error> {
-        Self::private_new(endpoint, opts, tier_type, TransitionClientTimeouts::default()).await
+        Self::new_with_timeouts(endpoint, opts, tier_type, TransitionClientTimeouts::default()).await
     }
 
     /// Builds a transition client with explicit transport timeout budgets.
@@ -452,15 +512,39 @@ impl TransitionClient {
         tier_type: &str,
         timeouts: TransitionClientTimeouts,
     ) -> Result<TransitionClient, std::io::Error> {
-        Self::private_new(endpoint, opts, tier_type, timeouts).await
+        Self::from_connector(endpoint, opts, tier_type, timeouts, HttpConnector::new()).await
     }
 
-    async fn private_new(
+    /// Build a tier client whose connector filters DNS answers on every connection.
+    pub async fn new_with_dns_resolver(
         endpoint: &str,
         opts: Options,
         tier_type: &str,
         timeouts: TransitionClientTimeouts,
-    ) -> Result<TransitionClient, std::io::Error> {
+        resolver: OutboundDnsResolver,
+    ) -> std::io::Result<TransitionClient<TierConnector>> {
+        TransitionClient::from_connector(
+            endpoint,
+            opts,
+            tier_type,
+            timeouts,
+            HttpConnector::new_with_resolver(OutboundHyperDnsResolver(resolver)),
+        )
+        .await
+    }
+}
+
+impl<R> TransitionClient<HttpsConnector<HttpConnector<R>>>
+where
+    HttpsConnector<HttpConnector<R>>: TransitionConnector,
+{
+    async fn from_connector(
+        endpoint: &str,
+        opts: Options,
+        tier_type: &str,
+        timeouts: TransitionClientTimeouts,
+        mut http: HttpConnector<R>,
+    ) -> Result<Self, std::io::Error> {
         rustfs_tls_runtime::ensure_crypto_provider().map_err(std::io::Error::other)?;
 
         let endpoint_url = get_endpoint_url(endpoint, opts.secure)?;
@@ -468,7 +552,6 @@ impl TransitionClient {
 
         let tls = build_tls_config().await?;
 
-        let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_connect_timeout(Some(timeouts.connect_timeout));
         let https = hyper_rustls::HttpsConnectorBuilder::new()
@@ -522,7 +605,9 @@ impl TransitionClient {
 
         Ok(client)
     }
+}
 
+impl<C: TransitionConnector> TransitionClient<C> {
     #[allow(
         dead_code,
         reason = "MinIO-parity transition client surface with no caller in this port (backlog#1823)"
@@ -727,6 +812,18 @@ impl TransitionClient {
         Ok(resp)
     }
 
+    /// Executes a remote request, retrying transient failures up to `max_retries` total attempts.
+    ///
+    /// Only GET, HEAD, and PUT of a fixed multipart upload part with a buffered body
+    /// are replayed. Object readers and other mutations get one attempt: replaying
+    /// ordinary PUT or DELETE can create additional versions or delete markers.
+    /// Request construction failures and errors reading a successful response body
+    /// are not retried. Dropping this future stops further attempts and any pending
+    /// backoff; a failed or canceled request may still have reached the remote server.
+    ///
+    /// # Errors
+    /// Returns a request construction error, a permanent remote error, or the last
+    /// transient error when the attempt budget is exhausted.
     pub async fn execute_method(
         &self,
         method: http::Method,
@@ -738,24 +835,27 @@ impl TransitionClient {
             return Err(std::io::Error::other(s));
         }
 
-        let retryable: bool;
-        //let mut body_seeker: BufferReader;
-        let mut req_retry = self.max_retries;
-        let mut resp: Response<Incoming>;
-
-        //if metadata.content_body != nil {
-        //body_seeker = BufferReader::new(metadata.content_body.read_all().await?);
-        retryable = true;
-        if !retryable {
-            req_retry = 1;
-        }
-        //}
+        let retryable = matches!(&metadata.content_body, ReaderImpl::Body(_))
+            && (method == http::Method::GET
+                || method == http::Method::HEAD
+                || (method == http::Method::PUT
+                    && metadata.query_values.get("uploadId").is_some_and(|value| !value.is_empty())
+                    && metadata.query_values.get("partNumber").is_some_and(|value| !value.is_empty())));
+        let req_retry = if retryable { self.max_retries.max(1) } else { 1 };
+        let mut last_error = None;
 
         let mut retry_timer = RetryTimer::new(req_retry, DEFAULT_RETRY_UNIT, DEFAULT_RETRY_CAP, MAX_JITTER, self.random);
         while retry_timer.next().await.is_some() {
             let req = self.new_request(&method, metadata).await?;
 
-            resp = self.doit(req).await?;
+            let resp = match self.doit(req).await {
+                Ok(resp) => resp,
+                Err(error) if retryable && is_retryable_transport_error(&error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
 
             for http_status in SUCCESS_STATUS {
                 if http_status == resp.status() {
@@ -766,11 +866,17 @@ impl TransitionClient {
             let resp_status = resp.status();
             let h = resp.headers().clone();
 
-            let body_vec = self
-                .collect_response_body(resp.into_body(), MAX_S3_ERROR_RESPONSE_SIZE)
-                .await?;
+            let body_vec = match self.collect_response_body(resp.into_body(), MAX_S3_ERROR_RESPONSE_SIZE).await {
+                Ok(body) => body,
+                Err(error) if retryable && is_retryable_transport_error(&error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let parsed_error =
                 http_resp_to_error_response(resp_status, &h, body_vec, &metadata.bucket_name, &metadata.object_name);
+            let retryable_response = is_http_status_retryable(&resp_status) || is_s3code_retryable(parsed_error.code.as_str());
             let routing_region = parsed_error.region;
             let code = match parsed_error.code {
                 code if code.is_custom() => RemoteErrorCode::RESPONSE_INTERRUPTED,
@@ -784,6 +890,11 @@ impl TransitionClient {
                 key: metadata.object_name.clone(),
                 ..Default::default()
             };
+
+            if retryable && retryable_response {
+                last_error = Some(std::io::Error::other(err_response));
+                continue;
+            }
 
             if self.region == "" {
                 return match err_response.code {
@@ -819,7 +930,7 @@ impl TransitionClient {
             return Err(std::io::Error::other(err_response));
         }
 
-        Err(std::io::Error::other("remote tier request did not produce a response"))
+        Err(last_error.unwrap_or_else(|| std::io::Error::other("remote tier request did not produce a response")))
     }
 
     pub async fn collect_response_body<B>(&self, body: B, limit: usize) -> Result<Vec<u8>, std::io::Error>
@@ -1095,14 +1206,16 @@ pub struct RequestMetadata {
     pub trailer: HeaderMap,
 }
 
-pub struct TransitionCore(pub Arc<TransitionClient>);
+pub struct TransitionCore<C = HttpsConnector<HttpConnector>>(pub Arc<TransitionClient<C>>);
 
 impl TransitionCore {
     pub async fn new(endpoint: &str, opts: Options) -> Result<Self, std::io::Error> {
         let client = TransitionClient::new(endpoint, opts, "").await?;
         Ok(Self(Arc::new(client)))
     }
+}
 
+impl<C: TransitionConnector> TransitionCore<C> {
     pub fn list_objects(
         &self,
         bucket: &str,
@@ -1988,5 +2101,92 @@ mod tests {
         let info = to_object_info_for_provider("bucket", "object", &headers, ProviderVersionCapabilities::for_tier_type("s3"))
             .expect("nil s3 uuid version should parse");
         assert_eq!(info.version_id, None);
+    }
+
+    #[tokio::test]
+    async fn transition_client_rechecks_outbound_dns_policy_on_rebinding() {
+        use super::find_outbound_dns_policy_rejection;
+        use http::StatusCode;
+        use rustfs_utils::egress::OutboundPolicy;
+        use std::collections::VecDeque;
+        use std::net::SocketAddr;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use url::Url;
+
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let address = listener.local_addr().expect("listener address");
+        let endpoint = format!("rebind-tier.test:{}", address.port());
+        let endpoint_url = Url::parse(&format!("http://{endpoint}")).expect("endpoint URL");
+        let policy = OutboundPolicy::from_allowed_origins(&endpoint_url.origin().ascii_serialization())
+            .expect("allowlisted test origin should parse");
+
+        let answers = Arc::new(Mutex::new(VecDeque::from([
+            vec![SocketAddr::new(address.ip(), 0)],
+            vec![SocketAddr::new("169.254.169.254".parse().expect("metadata ip"), 0)],
+        ])));
+        let resolver = policy
+            .resolver_for_allow_private(&endpoint_url)
+            .expect("resolver should construct")
+            .with_resolve_override(move |host| {
+                if host != "rebind-tier.test" {
+                    return None;
+                }
+                let mut guard = answers.lock().expect("override lock");
+                if guard.len() > 1 {
+                    guard.pop_front()
+                } else {
+                    guard.front().cloned()
+                }
+            });
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("first connection should succeed");
+            let mut buf = [0_u8; 1024];
+            let _ = stream.read(&mut buf).await.expect("read request");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write response");
+        });
+
+        let client = super::TransitionClient::new_with_dns_resolver(
+            &endpoint,
+            super::Options {
+                secure: false,
+                ..Default::default()
+            },
+            "s3",
+            super::TransitionClientTimeouts::new(StdDuration::from_secs(2), StdDuration::from_secs(2), StdDuration::from_secs(2)),
+            resolver,
+        )
+        .await
+        .expect("transition client should build");
+
+        let req1 = Request::builder()
+            .uri(format!("http://{endpoint}/probe"))
+            .body(rustfs_s3_types::Body::empty())
+            .expect("first request");
+        let resp = client.doit(req1).await.expect("first connection should succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        server.await.expect("server should finish");
+
+        let req2 = Request::builder()
+            .uri(format!("http://{endpoint}/probe"))
+            .body(rustfs_s3_types::Body::empty())
+            .expect("second request");
+        let err = client
+            .doit(req2)
+            .await
+            .expect_err("rebound metadata DNS answer must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            find_outbound_dns_policy_rejection(&err).is_some(),
+            "DNS policy rejection must remain typed in error chain: {err}"
+        );
     }
 }

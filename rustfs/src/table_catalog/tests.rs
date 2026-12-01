@@ -16,8 +16,14 @@ use datafusion::{
 use std::assert_matches;
 use std::sync::Arc;
 
+#[path = "tests/dropped_table_history.rs"]
+mod dropped_table_history;
+
 #[path = "tests/superseded_commit_recovery.rs"]
 mod superseded_commit_recovery;
+
+#[path = "tests/prepared_commit.rs"]
+pub(in crate::table_catalog) mod prepared_commit;
 
 const TABLE_CATALOG_TEST_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
@@ -29,6 +35,9 @@ mod object_maintenance_equivalence;
 
 #[path = "tests/object_backup_transfer.rs"]
 mod object_backup_transfer;
+
+#[path = "tests/rename_recovery.rs"]
+mod rename_recovery;
 
 #[tokio::test]
 async fn catalog_backings_fence_direct_commits_with_publication_lock() {
@@ -1131,19 +1140,10 @@ async fn catalog_backings_persist_table_format_upgrade_and_replay() {
             .expect("namespace should be created");
         let mut entry = test_table_entry(&bucket, &namespace, &table, current_metadata.clone());
         entry.format_version = 1;
-        store.create_table(entry).await.expect("v1 table should be created");
-        backend
-            .seed_object(
-                &bucket,
-                &next_metadata,
-                serde_json::to_vec(&serde_json::json!({
-                    "format-version": 2,
-                    "table-uuid": "table-uuid",
-                    "location": format!("s3://{bucket}/tables/table-id")
-                }))
-                .expect("target metadata should encode"),
-            )
-            .await;
+        store.create_table(entry.clone()).await.expect("v1 table should be created");
+        backend.seed_table_metadata(&entry, &[&current_metadata]).await;
+        entry.format_version = 2;
+        backend.seed_table_metadata(&entry, &[&next_metadata]).await;
         let request = TableCommitRequest {
             table_bucket: bucket.clone(),
             namespace: namespace.public_name(),
@@ -1246,11 +1246,6 @@ async fn catalog_backings_hide_and_reject_mutation_of_inactive_resources() {
                 .expect("views should list")
                 .is_empty()
         );
-        assert_matches!(
-            store.drop_namespace(&bucket, &namespace.public_name()).await,
-            Err(TableCatalogStoreError::Conflict(_))
-        );
-
         backend.seed_object(&bucket, &new_metadata, b"{}".to_vec()).await;
         let commit_error = store
             .commit_table(TableCommitRequest {
@@ -1282,6 +1277,18 @@ async fn catalog_backings_hide_and_reject_mutation_of_inactive_resources() {
             .await
             .expect_err("inactive view must reject replacement");
         assert_matches!(view_error, TableCatalogStoreError::NotFound(_));
+
+        store
+            .drop_namespace(&bucket, &namespace.public_name())
+            .await
+            .expect("deleted resources should allow namespace deletion");
+        assert!(
+            store
+                .get_namespace(&bucket, &namespace.public_name())
+                .await
+                .expect("namespace lookup should succeed")
+                .is_none()
+        );
     }
 }
 
@@ -1921,10 +1928,16 @@ fn reserved_table_object_key_matches_exact_prefix_and_children_only() {
     assert!(is_reserved_table_object_key(".rustfs-table"));
     assert!(is_reserved_table_object_key(".rustfs-table/"));
     assert!(is_reserved_table_object_key(".rustfs-table/metadata/current.json"));
+    assert!(is_reserved_table_object_key("/.rustfs-table"));
+    assert!(is_reserved_table_object_key("//.rustfs-table/"));
+    assert!(is_reserved_table_object_key("/.rustfs-table/metadata/current.json"));
 
     assert!(!is_reserved_table_object_key(""));
+    assert!(!is_reserved_table_object_key("/"));
     assert!(!is_reserved_table_object_key(".rustfs-table-other"));
+    assert!(!is_reserved_table_object_key("/.rustfs-table-other"));
     assert!(!is_reserved_table_object_key("prefix/.rustfs-table/object"));
+    assert!(!is_reserved_table_object_key("/prefix/.rustfs-table/object"));
     assert!(!is_reserved_table_object_key("user/.rustfs-table"));
 }
 
@@ -1936,6 +1949,68 @@ fn object_mutation_guard_only_blocks_reserved_prefix_for_table_buckets() {
         TableObjectMutationError::ReservedCatalogObject
     );
     assert!(validate_object_mutation(true, ".rustfs-table-other/current.json").is_ok());
+}
+
+#[test]
+fn object_mutation_guard_blocks_bucket_publication_lock_key_in_every_bucket() {
+    let publication_lock = default_table_bucket_publication_lock_path();
+
+    for table_bucket_enabled in [false, true] {
+        assert_eq!(
+            validate_object_mutation(table_bucket_enabled, &publication_lock)
+                .expect_err("publication lock key must be rejected on every bucket"),
+            TableObjectMutationError::ReservedCatalogObject
+        );
+        assert_eq!(
+            validate_object_mutation(table_bucket_enabled, &format!("/{publication_lock}"))
+                .expect_err("leading-slash publication lock key alias must be rejected on every bucket"),
+            TableObjectMutationError::ReservedCatalogObject
+        );
+    }
+
+    assert_eq!(
+        validate_object_mutation(true, "/.rustfs-table/current.json")
+            .expect_err("leading-slash reserved table prefix alias must be rejected on table buckets"),
+        TableObjectMutationError::ReservedCatalogObject
+    );
+
+    // Neighboring keys and ordinary keys remain writable on non-table buckets.
+    assert!(validate_object_mutation(false, &format!("{publication_lock}.bak")).is_ok());
+    assert!(validate_object_mutation(false, &format!("prefix/{publication_lock}")).is_ok());
+    assert!(validate_object_mutation(false, "ordinary/object.txt").is_ok());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn bucket_object_mutation_guard_rejects_publication_lock_key_on_non_table_bucket() {
+    let temp = tempfile::tempdir().expect("create non-table bucket test root");
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .base_dir(temp.path())
+        .disk_count(1)
+        .build()
+        .await;
+    env.make_bucket("ordinary-bucket", false).await;
+
+    // Confirm bucket metadata resolves with table_bucket_enabled == false (not fail-closed).
+    assert!(
+        validate_bucket_object_mutation("ordinary-bucket", ".rustfs-table/current.json")
+            .await
+            .is_ok(),
+        "ordinary non-table bucket must still allow unrelated .rustfs-table keys"
+    );
+
+    let publication_lock = default_table_bucket_publication_lock_path();
+    assert_eq!(
+        validate_bucket_object_mutation("ordinary-bucket", &publication_lock)
+            .await
+            .expect_err("publication lock key must be rejected for PUT/DELETE on ordinary buckets"),
+        TableObjectMutationError::ReservedCatalogObject
+    );
+    assert!(
+        validate_bucket_object_mutation("ordinary-bucket", "ordinary/object.txt")
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -1968,6 +2043,7 @@ fn catalog_entry_structures_serialize_stable_fields() {
     use std::collections::BTreeMap;
 
     let bucket = TableBucketEntry {
+        vector_bucket_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "analytics".to_string(),
         catalog_type: TABLE_BUCKET_CATALOG_TYPE.to_string(),
@@ -1989,6 +2065,9 @@ fn catalog_entry_structures_serialize_stable_fields() {
         updated_at: Some("2026-05-23T00:00:00Z".to_string()),
     };
     let table = TableEntry {
+        vector_maintenance_binding: None,
+        vector_index_definition: None,
+        vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "analytics".to_string(),
         namespace: "sales".to_string(),
@@ -2007,6 +2086,8 @@ fn catalog_entry_structures_serialize_stable_fields() {
         updated_at: Some("2026-05-23T00:00:00Z".to_string()),
     };
     let commit = CommitLogEntry {
+        vector_resource_mutation: None,
+        vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         commit_id: "commit-id".to_string(),
         idempotency_key: Some("client-request-id".to_string()),
@@ -2043,6 +2124,9 @@ fn catalog_entry_deserialization_rejects_unknown_fields() {
     use std::collections::BTreeMap;
 
     let table = TableEntry {
+        vector_maintenance_binding: None,
+        vector_index_definition: None,
+        vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "analytics".to_string(),
         namespace: "sales".to_string(),
@@ -2137,7 +2221,7 @@ async fn table_catalog_store_trait_covers_entry_read_write_shapes() {
 
 #[tokio::test]
 async fn table_catalog_store_trait_has_atomic_commit_shape() {
-    let store: &dyn TableCatalogStore = &NoopTableCatalogStore;
+    let store: &dyn IcebergCatalogCommit = &NoopTableCatalogStore;
     let request = TableCommitRequest {
         table_bucket: "analytics".to_string(),
         namespace: "sales".to_string(),
@@ -2161,7 +2245,7 @@ async fn table_catalog_store_trait_has_atomic_commit_shape() {
 
 async fn assert_direct_commit_uses_publication_lock<S>(store: &S, backend: &TestCatalogObjectBackend)
 where
-    S: TableCatalogStore + ?Sized,
+    S: TableCatalogStore + IcebergCatalogCommit + ?Sized,
 {
     let bucket = "analytics";
     let namespace = Namespace::parse("sales").expect("namespace should parse");
@@ -2182,7 +2266,12 @@ where
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .expect("table should be created");
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
     let acquisitions_before = backend.write_lock_acquisition_count(bucket, &publication_lock).await;
 
     store
@@ -2244,7 +2333,7 @@ impl TableCommitPublication for LosingTestPublication {
 
 async fn assert_view_replacement_rechecks_publication_fence<S>(store: &S, backend: &TestCatalogObjectBackend)
 where
-    S: TableCatalogStore,
+    S: TableCatalogStore + IcebergCatalogCommit,
 {
     let bucket = "analytics";
     let namespace = Namespace::parse("sales").expect("namespace should parse");
@@ -3334,6 +3423,9 @@ async fn snapshot_validation_bounds_changed_statistics_object_fanout() {
             .collect(),
     );
     let entry = TableEntry {
+        vector_maintenance_binding: None,
+        vector_index_definition: None,
+        vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "warehouse".to_string(),
         namespace: "analytics".to_string(),
@@ -3395,6 +3487,9 @@ async fn snapshot_validation_bounds_changed_statistics_object_bytes() {
             .collect(),
     );
     let entry = TableEntry {
+        vector_maintenance_binding: None,
+        vector_index_definition: None,
+        vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "warehouse".to_string(),
         namespace: "analytics".to_string(),
@@ -3797,6 +3892,9 @@ async fn iceberg_snapshot_graph_rejects_unknown_partition_specs() {
     let namespace = Namespace::parse("analytics").expect("namespace should parse");
     let table = IdentifierSegment::parse("events").expect("table should parse");
     let entry = TableEntry {
+        vector_maintenance_binding: None,
+        vector_index_definition: None,
+        vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "warehouse".to_string(),
         namespace: namespace.public_name(),
@@ -4814,6 +4912,7 @@ fn parquet_i32_values(data: Vec<u8>) -> Vec<i32> {
 
 pub(super) fn test_bucket_entry(bucket: &str) -> TableBucketEntry {
     TableBucketEntry {
+        vector_bucket_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: bucket.to_string(),
         catalog_type: TABLE_BUCKET_CATALOG_TYPE.to_string(),
@@ -4846,6 +4945,9 @@ pub(super) fn test_table_entry(
     metadata_location: String,
 ) -> TableEntry {
     TableEntry {
+        vector_maintenance_binding: None,
+        vector_index_definition: None,
+        vector_head_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: bucket.to_string(),
         namespace: namespace.public_name(),
@@ -5901,11 +6003,7 @@ async fn object_catalog_registration_cache_observes_pointer_commits_and_rename()
         .0;
     let next_metadata = format!("{metadata_directory}/00002.metadata.json");
     backend
-        .seed_object(
-            "analytics",
-            &next_metadata,
-            serde_json::to_vec(&serde_json::json!({"location": entry.warehouse_location})).unwrap(),
-        )
+        .seed_table_metadata(&entry, &[&entry.metadata_location, &next_metadata])
         .await;
     store
         .commit_table(TableCommitRequest {
@@ -7873,7 +7971,7 @@ async fn object_catalog_pagination_bounds_sparse_namespace_scans() {
 }
 
 #[tokio::test]
-async fn object_catalog_drop_namespace_scans_all_pages_for_inactive_resources() {
+async fn object_catalog_drop_namespace_scans_all_pages_for_pending_resources() {
     let backend = TestCatalogObjectBackend::default();
     let store = ObjectTableCatalogStore::new(backend.clone());
     let bucket = "analytics";
@@ -7900,7 +7998,7 @@ async fn object_catalog_drop_namespace_scans_all_pages_for_inactive_resources() 
         &table,
         default_table_metadata_file_path(&namespace, &table, "00001.metadata.json"),
     );
-    inactive.state = TableCatalogEntryState::Deleted;
+    inactive.state = TableCatalogEntryState::Deleting;
     store
         .write_entry(
             store.catalog_bucket(),
@@ -11821,6 +11919,16 @@ async fn compaction_commit_rewrites_small_data_files_and_advances_pointer() {
                 "location": "s3://analytics/tables/table-id",
                 "last-sequence-number": 7,
                 "last-updated-ms": 2000,
+                "last-column-id": 1,
+                "schemas": [{"schema-id": 0, "type": "struct", "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "int"}
+                ]}],
+                "current-schema-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}],
+                "default-spec-id": 0,
+                "last-partition-id": 999,
+                "sort-orders": [{"order-id": 0, "fields": []}],
+                "default-sort-order-id": 0,
                 "metadata-log": [],
                 "snapshots": [
                     {
@@ -12001,6 +12109,10 @@ async fn compaction_commit_keeps_partition_rewrite_groups_isolated() {
                 "location": "s3://analytics/tables/table-id",
                 "last-sequence-number": 7,
                 "last-updated-ms": 2000,
+                "last-column-id": 2,
+                "last-partition-id": 1000,
+                "sort-orders": [{"order-id": 0, "fields": []}],
+                "default-sort-order-id": 0,
                 "schemas": [
                     {
                         "schema-id": 0,
@@ -12177,9 +12289,17 @@ async fn compaction_commit_preserves_sort_order_and_keeps_groups_isolated() {
                 "location": "s3://analytics/tables/table-id",
                 "last-sequence-number": 7,
                 "last-updated-ms": 2000,
+                "last-column-id": 1,
+                "schemas": [{"schema-id": 0, "type": "struct", "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "int"}
+                ]}],
+                "current-schema-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}],
+                "default-spec-id": 0,
+                "last-partition-id": 999,
                 "sort-orders": [
-                    {"order-id": 7, "fields": []},
-                    {"order-id": 8, "fields": []}
+                    {"order-id": 7, "fields": [{"source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}]},
+                    {"order-id": 8, "fields": [{"source-id": 1, "transform": "identity", "direction": "desc", "null-order": "nulls-last"}]}
                 ],
                 "default-sort-order-id": 7,
                 "metadata-log": [],
@@ -12603,7 +12723,7 @@ async fn maintenance_delete_conflicts_when_current_pointer_changes_before_delete
     seed_table_for_metadata_maintenance(&store, bucket, &namespace, &table, current.clone()).await;
     backend.seed_object(bucket, &old, b"{}".to_vec()).await;
     backend
-        .seed_object(bucket, &current, br#"{"metadata-log":[]}"#.to_vec())
+        .seed_table_metadata(&test_table_entry(bucket, &namespace, &table, current.clone()), &[&current])
         .await;
 
     let report = store
@@ -12612,7 +12732,9 @@ async fn maintenance_delete_conflicts_when_current_pointer_changes_before_delete
         .unwrap();
     assert_eq!(report.cleanup_candidate_locations, vec![old.clone()]);
 
-    backend.seed_object(bucket, &next, br#"{"metadata-log":[]}"#.to_vec()).await;
+    backend
+        .seed_table_metadata(&test_table_entry(bucket, &namespace, &table, current.clone()), &[&next])
+        .await;
     store
         .commit_table(TableCommitRequest {
             table_bucket: bucket.to_string(),
@@ -13069,7 +13191,12 @@ async fn object_table_catalog_store_commits_with_token_match_and_writes_log() {
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .unwrap();
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
 
     backend.reset_call_counts().await;
     let result = store
@@ -13120,7 +13247,7 @@ async fn object_table_catalog_store_commits_with_token_match_and_writes_log() {
 
 async fn assert_catalog_rejects_metadata_changed_after_validation<S>(store: &S, backend: &TestCatalogObjectBackend, bucket: &str)
 where
-    S: TableCatalogStore + ?Sized,
+    S: TableCatalogStore + IcebergCatalogCommit + ?Sized,
 {
     let namespace = Namespace::parse("sales").expect("namespace should parse");
     let table = IdentifierSegment::parse("orders").expect("table should parse");
@@ -13138,8 +13265,17 @@ where
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .expect("table should be created");
-    let validated_metadata = serde_json::json!({"format-version": 2, "properties": {"owner": "validated"}});
-    let changed_metadata = serde_json::json!({"format-version": 2, "properties": {"owner": "replaced"}});
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata],
+        )
+        .await;
+    let mut validated_metadata =
+        super::test_support::table_metadata_json("table-uuid", &format!("s3://{bucket}/tables/table-id"));
+    validated_metadata["properties"] = serde_json::json!({"owner": "validated"});
+    let mut changed_metadata = validated_metadata.clone();
+    changed_metadata["properties"] = serde_json::json!({"owner": "replaced"});
     backend
         .seed_object(
             bucket,
@@ -13204,13 +13340,19 @@ async fn object_table_catalog_store_syncs_warehouse_location_from_committed_meta
     store.backfill_table_warehouse_index(bucket).await.unwrap();
     backend.reset_call_counts().await;
     backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata],
+        )
+        .await;
+    backend
         .seed_object(
             bucket,
             &new_metadata,
-            serde_json::to_vec(&serde_json::json!({
-                "location": "s3://analytics/tables/relocated-table-id",
-                "table-uuid": "table-uuid"
-            }))
+            serde_json::to_vec(&super::test_support::table_metadata_json(
+                "table-uuid",
+                "s3://analytics/tables/relocated-table-id",
+            ))
             .unwrap(),
         )
         .await;
@@ -13270,13 +13412,19 @@ async fn object_table_catalog_store_reuses_old_prefix_after_failed_relocation_in
         .await
         .expect("old table should be created");
     backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata],
+        )
+        .await;
+    backend
         .seed_object(
             bucket,
             &new_metadata,
-            serde_json::to_vec(&serde_json::json!({
-                "location": "s3://analytics/tables/relocated-table-id",
-                "table-uuid": "table-uuid"
-            }))
+            serde_json::to_vec(&super::test_support::table_metadata_json(
+                "table-uuid",
+                "s3://analytics/tables/relocated-table-id",
+            ))
             .unwrap(),
         )
         .await;
@@ -13348,7 +13496,12 @@ async fn object_table_catalog_store_does_not_advance_table_when_idempotency_stag
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .unwrap();
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
     backend.fail_put_attempt(RUSTFS_META_BUCKET, &idempotency_path, 1).await;
 
     let err = store
@@ -13396,7 +13549,12 @@ async fn object_table_catalog_store_recovers_staged_commit_after_post_cas_finali
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .unwrap();
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
     backend.fail_put_attempt(RUSTFS_META_BUCKET, &commit_path, 2).await;
 
     let request = TableCommitRequest {
@@ -13442,6 +13600,8 @@ fn failed_commit_does_not_prove_historical_staged_commit() {
     table.version_token = "token-v3".to_string();
     table.generation = 3;
     let target = CommitLogEntry {
+        vector_resource_mutation: None,
+        vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         commit_id: "commit-1".to_string(),
         idempotency_key: None,
@@ -13458,6 +13618,8 @@ fn failed_commit_does_not_prove_historical_staged_commit() {
         updated_at: None,
     };
     let failed = CommitLogEntry {
+        vector_resource_mutation: None,
+        vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         commit_id: "commit-2".to_string(),
         idempotency_key: None,
@@ -13491,6 +13653,8 @@ fn committed_commit_outside_current_history_requires_manual_review() {
         default_table_metadata_file_path(&namespace, &table_name, "00001.metadata.json"),
     );
     let commit = CommitLogEntry {
+        vector_resource_mutation: None,
+        vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         commit_id: "commit-1".to_string(),
         idempotency_key: None,
@@ -13521,6 +13685,8 @@ fn commit_history_index_scales_across_a_long_table_history() {
     let commit_count = 10_000;
     let commits = (0..commit_count)
         .map(|index| CommitLogEntry {
+            vector_resource_mutation: None,
+            vector_commit_binding: None,
             version: TABLE_CATALOG_ENTRY_VERSION,
             commit_id: format!("commit-{index:05}"),
             idempotency_key: None,
@@ -13551,6 +13717,8 @@ fn commit_history_index_rejects_ambiguous_states_and_cycles() {
     let table_name = IdentifierSegment::parse("orders").expect("table should parse");
     let metadata = |version| default_table_metadata_file_path(&namespace, &table_name, &format!("{version:05}.metadata.json"));
     let commit = |commit_id: &str, previous: u8, next: u8| CommitLogEntry {
+        vector_resource_mutation: None,
+        vector_commit_binding: None,
         version: TABLE_CATALOG_ENTRY_VERSION,
         commit_id: commit_id.to_string(),
         idempotency_key: None,
@@ -13608,8 +13776,12 @@ async fn object_table_catalog_store_recovers_historical_staged_commit_after_late
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .expect("table should be created");
-    backend.seed_object(bucket, &first_metadata, b"{}".to_vec()).await;
-    backend.seed_object(bucket, &second_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &first_metadata, &second_metadata],
+        )
+        .await;
     backend.fail_put_attempt(RUSTFS_META_BUCKET, &first_commit_path, 2).await;
 
     let first_request = TableCommitRequest {
@@ -13710,7 +13882,12 @@ async fn table_commit_recovery_reports_post_cas_staged_commit() {
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .unwrap();
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
     backend.fail_put_attempt(RUSTFS_META_BUCKET, &commit_path, 2).await;
 
     let result = store
@@ -13762,7 +13939,12 @@ async fn diagnostics_report_includes_table_commit_recovery_state() {
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .unwrap();
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
     backend.fail_put_attempt(RUSTFS_META_BUCKET, &commit_path, 2).await;
 
     store
@@ -13814,7 +13996,12 @@ async fn table_commit_recovery_finalizes_post_cas_staged_commit() {
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .unwrap();
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
     backend.fail_put_attempt(RUSTFS_META_BUCKET, &commit_path, 2).await;
 
     store
@@ -13862,8 +14049,12 @@ async fn table_commit_recovery_reports_staged_commit_after_table_cas_failure() {
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .unwrap();
-    backend.seed_object(bucket, &current_metadata, b"{}".to_vec()).await;
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
     backend.fail_put_attempt(RUSTFS_META_BUCKET, &table_path, 2).await;
 
     let err = store
@@ -13918,7 +14109,12 @@ async fn table_commit_recovery_repairs_stale_idempotency_index_after_partial_fin
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .unwrap();
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
     backend.fail_put_attempt(RUSTFS_META_BUCKET, &idempotency_path, 2).await;
 
     let result = store
@@ -13988,7 +14184,12 @@ async fn table_commit_recovery_does_not_overwrite_conflicting_idempotency_index(
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .expect("table should be created");
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
     let request = TableCommitRequest {
         table_bucket: bucket.to_string(),
         namespace: namespace.public_name(),
@@ -14085,7 +14286,12 @@ async fn object_table_catalog_store_rejects_stale_commit_token() {
         .create_table(test_table_entry(bucket, &namespace, &table, current_metadata.clone()))
         .await
         .unwrap();
-    backend.seed_object(bucket, &new_metadata, b"{}".to_vec()).await;
+    backend
+        .seed_table_metadata(
+            &test_table_entry(bucket, &namespace, &table, current_metadata.clone()),
+            &[&current_metadata, &new_metadata],
+        )
+        .await;
 
     let err = store
         .commit_table(TableCommitRequest {
@@ -14358,12 +14564,24 @@ fn table_metadata_pointer_json_round_trips() {
     assert_eq!(pointer.metadata_location, location);
 }
 
-#[test]
-fn object_mutation_entrypoints_call_reserved_prefix_guard() {
+const PUT_OBJECT_MUTATION_BOUNDARY: &str = "self.put_object_core(write, body, input.frame_trailers, start_time).await?;";
+
+fn assert_object_mutation_reserved_prefix_guards(delete: &str) {
+    assert_object_mutation_reserved_prefix_sources(
+        delete,
+        include_str!("../app/object/put.rs"),
+        include_str!("../app/object/extract.rs"),
+    );
+}
+
+fn assert_object_mutation_reserved_prefix_sources(delete: &str, put: &str, extract: &str) {
     // Scope every assertion to one implementation method: a guard in a sibling
     // method (or its tests) must not satisfy another entrypoint's contract.
     fn method<'a>(source: &'a str, signature: &str) -> &'a str {
         source
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
             .split_once(signature)
             .unwrap_or_else(|| panic!("missing object mutation method: {signature}"))
             .1
@@ -14382,25 +14600,45 @@ fn object_mutation_entrypoints_call_reserved_prefix_guard() {
         }
     }
 
-    let put = include_str!("../app/object/put.rs");
     let copy = include_str!("../app/object/copy.rs");
-    let delete = include_str!("../app/object/delete.rs");
-    let extract = include_str!("../app/object/extract.rs");
     let restore = include_str!("../app/object/restore.rs");
 
     for (source, signature, delegate) in [
-        (put, "fn execute_put_object(", "self.execute_put_object_boxed(_fs, req)"),
-        (put, "fn execute_put_object_boxed<'a>(", "self.execute_put_object_inner(_fs, req)"),
-        (put, "fn execute_put_object_inner(", "self.execute_put_object_extract(req)"),
-        (copy, "fn execute_copy_object(", "self.execute_copy_object_body_boxed(req)"),
-        (copy, "fn execute_copy_object_body_boxed(", "self.execute_copy_object_body(req)"),
-        (delete, "fn execute_delete_object(", "owner.execute_delete_object_owned(req)"),
-        (delete, "fn execute_delete_objects(", "owner.execute_delete_objects_owned(req)"),
-        (extract, "fn execute_put_object_extract(", "self.execute_put_object_extract_boxed(req)"),
+        (put, "fn execute_put_object(", "self.execute_put_object_inner(envelope, input)"),
+        (
+            put,
+            "fn execute_put_object_inner(",
+            "self.execute_put_object_extract_owned(envelope, input)",
+        ),
+        (
+            copy,
+            "fn execute_copy_object_owned(",
+            "self.execute_copy_object_body_boxed(envelope, input)",
+        ),
+        (
+            copy,
+            "fn execute_copy_object_body_boxed(",
+            "self.execute_copy_object_body(envelope, input)",
+        ),
+        (
+            delete,
+            "fn execute_delete_object(",
+            "self.execute_delete_object_fields(\n            envelope,\n            input.bucket.as_str().to_owned(),\n            input.key.as_str().to_owned(),\n            input.version_id,\n        )",
+        ),
+        (
+            delete,
+            "fn execute_delete_object_fields(",
+            "owner.execute_delete_object_owned(envelope, bucket, key, version_id)",
+        ),
+        (
+            delete,
+            "fn execute_delete_objects(",
+            "owner.execute_delete_objects_owned(envelope, input)",
+        ),
         (
             extract,
-            "fn execute_put_object_extract_boxed(",
-            "self.execute_put_object_extract_inner(req)",
+            "fn execute_put_object_extract_owned(",
+            "self.execute_put_object_extract_inner(envelope, input)",
         ),
     ] {
         assert!(
@@ -14416,7 +14654,7 @@ fn object_mutation_entrypoints_call_reserved_prefix_guard() {
             put,
             "fn execute_put_object_inner(",
             "validate_new_object_key(&key, request_method_name)?;",
-            "self.put_object_core(write, body, start_time).await?;",
+            PUT_OBJECT_MUTATION_BOUNDARY,
         ),
         (
             copy,
@@ -14440,7 +14678,7 @@ fn object_mutation_entrypoints_call_reserved_prefix_guard() {
         assert_ordered(method(source, signature), &[key_validation, key_guard, mutation_boundary]);
     }
     assert_ordered(
-        method(restore, "fn execute_restore_object("),
+        method(restore, "fn execute_restore_object_owned("),
         &[
             "validate_table_catalog_object_mutation(&bucket, &object).await?;",
             store_resolution,
@@ -14465,17 +14703,151 @@ fn object_mutation_entrypoints_call_reserved_prefix_guard() {
     );
 }
 
+#[test]
+fn object_mutation_entrypoints_call_reserved_prefix_guard() {
+    assert_object_mutation_reserved_prefix_guards(include_str!("../app/object/delete.rs"));
+}
+
+#[test]
+fn object_mutation_reserved_prefix_guard_rejects_broken_delete_chains() {
+    fn assert_rejected(delete: &str, name: &str, expected: &str) {
+        let failure = std::panic::catch_unwind(|| assert_object_mutation_reserved_prefix_guards(delete)).expect_err(name);
+        let message = failure.downcast_ref::<String>().unwrap();
+        assert!(message.contains(expected), "{name}: expected {expected}, got {message}");
+    }
+
+    let delete = include_str!("../app/object/delete.rs");
+    for (name, from, to) in [
+        (
+            "typed edge bypasses common fields",
+            "self.execute_delete_object_fields(",
+            "self.execute_delete_object_unchecked(",
+        ),
+        (
+            "common fields bypasses owned implementation",
+            "owner.execute_delete_object_owned(envelope, bucket, key, version_id)",
+            "owner.execute_delete_object_unchecked(envelope, bucket, key, version_id)",
+        ),
+        (
+            "batch delegate uses different input",
+            "owner.execute_delete_objects_owned(envelope, input)",
+            "owner.execute_delete_objects_owned(envelope, changed_input)",
+        ),
+        ("typed method missing", "fn execute_delete_object(", "fn missing_delete_object("),
+        (
+            "common method missing",
+            "fn execute_delete_object_fields(",
+            "fn missing_delete_object_fields(",
+        ),
+        (
+            "owned method missing",
+            "fn execute_delete_object_owned(",
+            "fn missing_delete_object_owned(",
+        ),
+        (
+            "key validation missing",
+            "validate_object_key(&key, \"DELETE\")?;",
+            "validate_other_key(&key, \"DELETE\")?;",
+        ),
+        (
+            "reserved prefix guard missing",
+            "validate_table_catalog_object_mutation(&bucket, &key).await?;",
+            "validate_other_mutation(&bucket, &key).await?;",
+        ),
+    ] {
+        assert!(delete.contains(from), "mutation target missing: {name}");
+        let broken = delete.replacen(from, to, 1);
+        let production = broken.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let (sibling, test_mention, expected) = if from.starts_with("fn ") {
+            (
+                String::new(),
+                format!("{from}&self) {{}}"),
+                format!("missing object mutation method: {from}"),
+            )
+        } else {
+            let expected = match from {
+                "self.execute_delete_object_fields(" => "fn execute_delete_object( must call its guarded implementation",
+                "owner.execute_delete_object_owned(envelope, bucket, key, version_id)" => {
+                    "fn execute_delete_object_fields( must call its guarded implementation"
+                }
+                "owner.execute_delete_objects_owned(envelope, input)" => {
+                    "fn execute_delete_objects( must call its guarded implementation"
+                }
+                _ => from,
+            };
+            (
+                format!("impl Sibling {{\n    async fn unrelated(&self) {{\n        {from};\n    }}\n}}"),
+                format!("async fn mentions(&self) {{ {from}; }}"),
+                expected.to_owned(),
+            )
+        };
+        let broken = format!("{production}\n{sibling}\n#[cfg(test)]\nmod tests {{\n    impl Fixture {{ {test_mention} }}\n}}\n");
+        assert_rejected(&broken, name, &expected);
+    }
+
+    let owned_signature = "async fn execute_delete_object_owned(";
+    let (prefix, owned) = delete.split_once(owned_signature).unwrap();
+    let guard = "validate_table_catalog_object_mutation(&bucket, &key).await?;";
+    for (name, anchor, before) in [
+        ("guard before key validation", "validate_object_key(&key, \"DELETE\")?;", true),
+        ("guard after store resolution", "validate_bucket_exists(&store, &bucket).await?;", false),
+    ] {
+        assert!(owned.contains(guard) && owned.contains(anchor), "mutation target missing: {name}");
+        let without_guard = owned.replacen(guard, "", 1);
+        let replacement = if before {
+            format!("{guard}\n{anchor}")
+        } else {
+            format!("{anchor}\n{guard}")
+        };
+        let broken = format!("{prefix}{owned_signature}{}", without_guard.replacen(anchor, &replacement, 1));
+        let expected = if before {
+            guard
+        } else {
+            "let Some(store) = self.object_store()"
+        };
+        assert_rejected(&broken, name, expected);
+    }
+}
+
+#[test]
+fn object_mutation_guard_rejects_wrong_delete_input_forwarding() {
+    let delete = include_str!("../app/object/delete.rs");
+    let typed_call = "self.execute_delete_object_fields(\n            envelope,\n            input.bucket.as_str().to_owned(),\n            input.key.as_str().to_owned(),\n            input.version_id,\n        )";
+    let owned_call = "owner.execute_delete_object_owned(envelope, bucket, key, version_id)";
+    for (signature, call, fields) in [
+        (
+            "fn execute_delete_object(",
+            typed_call,
+            [
+                "input.bucket.as_str().to_owned()",
+                "input.key.as_str().to_owned()",
+                "input.version_id",
+            ],
+        ),
+        ("fn execute_delete_object_fields(", owned_call, ["bucket", "key", "version_id"]),
+    ] {
+        for field in fields {
+            let forwarded = call.replacen(field, "other_input", 1);
+            let broken = delete.replacen(call, &forwarded, 1);
+            assert_ne!(broken, delete, "fixture must replace {field} in {signature}");
+            let message = crate::guard_sources::panic_message(|| assert_object_mutation_reserved_prefix_guards(&broken));
+            assert!(
+                message.contains(&format!("{signature} must call its guarded implementation")),
+                "{field}: {message}"
+            );
+        }
+    }
+}
+
 const MULTIPART_KEY_GUARD: &str = "validate_table_catalog_object_mutation(&bucket, &key).await?;";
+const MULTIPART_BORROWED_KEY_GUARD: &str = "validate_table_catalog_object_mutation(bucket, key).await?;";
 const OBJECT_METADATA_OBJECT_GUARD: &str = "validate_table_catalog_object_mutation(&bucket, &object).await?;";
 const OBJECT_METADATA_KEY_GUARD: &str = MULTIPART_KEY_GUARD;
+const OBJECT_METADATA_BORROWED_KEY_GUARD: &str = MULTIPART_BORROWED_KEY_GUARD;
 
 fn assert_multipart_reserved_prefix_guard_calls(source: &crate::guard_sources::SourceSet) {
-    assert_eq!(
-        source.count(MULTIPART_KEY_GUARD),
-        4,
-        "reserved-prefix guard calls across {}",
-        source.describe()
-    );
+    let guard_calls = source.count(MULTIPART_KEY_GUARD) + source.count(MULTIPART_BORROWED_KEY_GUARD);
+    assert_eq!(guard_calls, 4, "reserved-prefix guard calls across {}", source.describe());
 }
 
 fn assert_object_metadata_reserved_prefix_guard_calls(source: &crate::guard_sources::SourceSet) {
@@ -14486,7 +14858,7 @@ fn assert_object_metadata_reserved_prefix_guard_calls(source: &crate::guard_sour
         source.describe()
     );
     assert_eq!(
-        source.count(OBJECT_METADATA_KEY_GUARD),
+        source.count(OBJECT_METADATA_KEY_GUARD) + source.count(OBJECT_METADATA_BORROWED_KEY_GUARD),
         2,
         "reserved-prefix guard calls across {}",
         source.describe()
@@ -14503,10 +14875,9 @@ fn multipart_mutation_entrypoints_call_reserved_prefix_guard() {
 
 #[test]
 fn object_metadata_mutation_entrypoints_call_reserved_prefix_guard() {
-    assert_object_metadata_reserved_prefix_guard_calls(&crate::guard_sources::SourceSet::production(
-        "src/storage/ecfs.rs",
-        "src/storage/legacy_edge",
-    ));
+    // Tagging, retention and legal-hold mutations go through the owned use cases.
+    let sources = crate::guard_sources::SourceSet::production("src/app/mod.rs", "src/app/object_meta");
+    assert_object_metadata_reserved_prefix_guard_calls(&sources);
 }
 
 /// `count` production calls of `guard`, one per method, for count-guard fixtures.
@@ -14525,7 +14896,7 @@ fn guard_fixture(files: &[(&str, &str)], file: &str, split_dir: &str) -> crate::
 #[test]
 fn multipart_count_guard_fails_when_a_dropped_production_call_is_replaced_by_test_mentions() {
     let parent = format!(
-        "{}\n#[cfg(test)]\nmod tests {{\n    fn mentions() {{\n        {MULTIPART_KEY_GUARD}\n    }}\n}}\n",
+        "{}\n#[cfg(test)]\nmod tests {{\n    fn mentions() {{\n        {MULTIPART_BORROWED_KEY_GUARD}\n    }}\n}}\n",
         guarded_methods(MULTIPART_KEY_GUARD, 2)
     );
     let source = guard_fixture(
@@ -14559,6 +14930,134 @@ fn multipart_count_guard_passes_when_calls_move_into_the_split_directory() {
     );
 
     assert_multipart_reserved_prefix_guard_calls(&source);
+}
+
+#[test]
+fn multipart_count_guard_accepts_borrowed_resource_names() {
+    let source = guard_fixture(
+        &[
+            ("src/app/multipart_usecase.rs", guarded_methods(MULTIPART_KEY_GUARD, 3).as_str()),
+            (
+                "src/app/multipart_usecase/upload_part.rs",
+                guarded_methods(MULTIPART_BORROWED_KEY_GUARD, 1).as_str(),
+            ),
+        ],
+        "src/app/multipart_usecase.rs",
+        "src/app/multipart_usecase",
+    );
+
+    assert_multipart_reserved_prefix_guard_calls(&source);
+}
+
+#[test]
+fn object_metadata_count_guard_accepts_owned_and_borrowed_resource_names() {
+    for borrowed in 0..=2 {
+        let production = format!(
+            "{}{}{}",
+            guarded_methods(OBJECT_METADATA_OBJECT_GUARD, 2),
+            guarded_methods(OBJECT_METADATA_KEY_GUARD, 2 - borrowed),
+            guarded_methods(OBJECT_METADATA_BORROWED_KEY_GUARD, borrowed),
+        );
+        let source = guard_fixture(&[("src/app/mod.rs", &production)], "src/app/mod.rs", "src/app/object_meta");
+        assert_object_metadata_reserved_prefix_guard_calls(&source);
+    }
+}
+
+#[test]
+fn object_metadata_borrowed_guard_rejects_test_only_replacements() {
+    let source = format!(
+        "{}{}\n#[cfg(test)]\nmod tests {{\n    fn mention() {{ {OBJECT_METADATA_BORROWED_KEY_GUARD} }}\n}}\n",
+        guarded_methods(OBJECT_METADATA_OBJECT_GUARD, 2),
+        guarded_methods(OBJECT_METADATA_BORROWED_KEY_GUARD, 1),
+    );
+    let source = guard_fixture(&[("src/app/mod.rs", &source)], "src/app/mod.rs", "src/app/object_meta");
+    let message = crate::guard_sources::panic_message(|| assert_object_metadata_reserved_prefix_guard_calls(&source));
+    assert!(message.contains("reserved-prefix guard calls"), "{message}");
+}
+
+#[test]
+fn multipart_count_guard_accepts_owned_and_borrowed_resource_arguments() {
+    let source = guard_fixture(
+        &[
+            ("src/app/multipart_usecase.rs", guarded_methods(MULTIPART_KEY_GUARD, 2).as_str()),
+            ("src/app/multipart_usecase/complete.rs", guarded_methods(MULTIPART_KEY_GUARD, 1).as_str()),
+            (
+                "src/app/multipart_usecase/upload_part.rs",
+                guarded_methods(MULTIPART_BORROWED_KEY_GUARD, 1).as_str(),
+            ),
+        ],
+        "src/app/multipart_usecase.rs",
+        "src/app/multipart_usecase",
+    );
+
+    assert_multipart_reserved_prefix_guard_calls(&source);
+}
+
+#[test]
+fn multipart_count_guard_rejects_misbound_or_unpropagated_borrowed_guards() {
+    for broken in [
+        MULTIPART_BORROWED_KEY_GUARD.replace("(bucket,", "(other_bucket,"),
+        MULTIPART_BORROWED_KEY_GUARD.replace(", key)", ", other_key)"),
+        MULTIPART_BORROWED_KEY_GUARD.replace(".await?;", ".await;"),
+    ] {
+        let parent = format!(
+            "{}\n#[cfg(test)]\nmod tests {{\n    fn mentions() {{\n        {MULTIPART_BORROWED_KEY_GUARD}\n    }}\n}}\n",
+            guarded_methods(MULTIPART_KEY_GUARD, 3)
+        );
+        let source = guard_fixture(
+            &[
+                ("src/app/multipart_usecase.rs", parent.as_str()),
+                ("src/app/multipart_usecase/upload_part.rs", guarded_methods(&broken, 1).as_str()),
+            ],
+            "src/app/multipart_usecase.rs",
+            "src/app/multipart_usecase",
+        );
+
+        let message = crate::guard_sources::panic_message(move || assert_multipart_reserved_prefix_guard_calls(&source));
+        assert!(message.contains("reserved-prefix guard calls"), "{broken}: {message}");
+    }
+}
+
+#[test]
+fn object_metadata_key_count_guard_accepts_borrowed_resource_names() {
+    let source = guard_fixture(
+        &[
+            ("src/app/mod.rs", guarded_methods(OBJECT_METADATA_OBJECT_GUARD, 2).as_str()),
+            (
+                "src/app/object_meta/retention.rs",
+                guarded_methods(OBJECT_METADATA_BORROWED_KEY_GUARD, 2).as_str(),
+            ),
+        ],
+        "src/app/mod.rs",
+        "src/app/object_meta",
+    );
+
+    assert_object_metadata_reserved_prefix_guard_calls(&source);
+}
+
+#[test]
+fn object_metadata_key_count_guard_rejects_misbound_or_unpropagated_borrowed_guards() {
+    for broken in [
+        OBJECT_METADATA_BORROWED_KEY_GUARD.replace("(bucket,", "(other_bucket,"),
+        OBJECT_METADATA_BORROWED_KEY_GUARD.replace(", key)", ", other_key)"),
+        OBJECT_METADATA_BORROWED_KEY_GUARD.replace(".await?;", ".await;"),
+    ] {
+        let parent = format!(
+            "{}{}\n#[cfg(test)]\nmod tests {{\n    fn mentions() {{\n        {OBJECT_METADATA_BORROWED_KEY_GUARD}\n    }}\n}}\n",
+            guarded_methods(OBJECT_METADATA_OBJECT_GUARD, 2),
+            guarded_methods(OBJECT_METADATA_KEY_GUARD, 1)
+        );
+        let source = guard_fixture(
+            &[
+                ("src/app/mod.rs", parent.as_str()),
+                ("src/app/object_meta/retention.rs", guarded_methods(&broken, 1).as_str()),
+            ],
+            "src/app/mod.rs",
+            "src/app/object_meta",
+        );
+        let message = crate::guard_sources::panic_message(move || assert_object_metadata_reserved_prefix_guard_calls(&source));
+        assert!(message.contains("reserved-prefix guard calls"), "{broken}: {message}");
+    }
 }
 
 #[test]
@@ -15754,6 +16253,22 @@ async fn object_catalog_source_recreation_after_rename_preserves_the_original_id
             .seed_object(bucket, &replacement_metadata, serde_json::to_vec(&replacement_json).unwrap())
             .await;
 
+        if destination_namespace != "sales" {
+            restarted.drop_namespace(bucket, "sales").await.unwrap();
+            assert!(restarted.get_namespace(bucket, "sales").await.unwrap().is_none());
+            assert_eq!(backend.read_object(bucket, &next).await.unwrap(), Some(before_next.clone()));
+            assert_eq!(
+                restarted
+                    .load_table(bucket, destination_namespace, "orders_v2")
+                    .await
+                    .unwrap(),
+                Some(renamed.clone())
+            );
+            restarted
+                .create_namespace(test_namespace_entry(bucket, &source_namespace))
+                .await
+                .unwrap();
+        }
         restarted
             .create_table(replacement.clone())
             .await
@@ -16386,4 +16901,53 @@ async fn compaction_planner_stats_data_files_without_reading_their_bodies() {
     assert_eq!(report.candidate_file_count, 2);
     assert_eq!(backend.metadata_call_count().await, 2);
     assert_eq!(backend.read_call_count().await, 2, "only the manifest list and manifest may be read");
+}
+
+#[test]
+fn put_object_reserved_prefix_guard_rejects_broken_native_delegation() {
+    let put = include_str!("../app/object/put.rs");
+    let extract = include_str!("../app/object/extract.rs");
+    for (surface, from, to) in [
+        (
+            "put",
+            "self.execute_put_object_inner(envelope, input)",
+            "self.unchecked_put(envelope, input)",
+        ),
+        ("put", "validate_new_object_key(&key, request_method_name)?;", "unchecked_key();"),
+        ("put", PUT_OBJECT_MUTATION_BOUNDARY, "unchecked_put_core();"),
+        (
+            "put",
+            "validate_table_catalog_object_mutation(&bucket, &key).await?;",
+            "unchecked_table();",
+        ),
+        (
+            "extract",
+            "self.execute_put_object_extract_inner(envelope, input)",
+            "self.unchecked_extract(envelope, input)",
+        ),
+    ] {
+        let source = match surface {
+            "put" => put,
+            _ => extract,
+        };
+        assert!(source.contains(from), "mutation target missing: {surface}");
+        let broken = source.replacen(from, to, 1);
+        let failure = crate::guard_sources::panic_message(|| {
+            assert_object_mutation_reserved_prefix_sources(
+                include_str!("../app/object/delete.rs"),
+                if surface == "put" { &broken } else { put },
+                if surface == "extract" { &broken } else { extract },
+            );
+        });
+        let expected = if from.starts_with("validate_") || from == PUT_OBJECT_MUTATION_BOUNDARY {
+            format!("missing or out-of-order object mutation guard: {from}")
+        } else {
+            let signature = match surface {
+                "put" => "fn execute_put_object(",
+                _ => "fn execute_put_object_extract_owned(",
+            };
+            format!("{signature} must call its guarded implementation")
+        };
+        assert!(failure.contains(&expected), "{surface}: expected {expected}, got {failure}");
+    }
 }

@@ -26,15 +26,16 @@ use crate::{
     EVENT_OIDC_DIAGNOSTICS, LOG_COMPONENT_IAM, LOG_SUBSYSTEM_OIDC,
     federation::{
         CoreFederatedAuthorizationMapper, FederatedAuthorizationRule, FederatedAuthorizationRules, FederatedClaims,
-        FederatedIdentityService, FederatedProviderQuery, FederatedProviderRef, FederatedProviderView, FederatedRedirectPolicy,
-        FederationError, OpaqueLogoutContinuation, Result as FederationResult, StandardOidcAuthentication,
-        VerifiedFederatedCodeExchange, VerifiedFederatedIdentity,
+        FederatedIdentityService, FederatedProfile, FederatedProviderQuery, FederatedProviderRef, FederatedProviderView,
+        FederatedRedirectPolicy, FederationError, OpaqueLogoutContinuation, Result as FederationResult,
+        StandardOidcAuthentication, VerifiedFederatedCodeExchange, VerifiedFederatedIdentity,
     },
 };
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreIdToken};
 use openidconnect::{
-    Audience, AuthType, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, LogoutRequest, Nonce,
-    PkceCodeChallenge, PkceCodeVerifier, PostLogoutRedirectUrl, RedirectUrl, RequestTokenError, Scope,
+    AsyncHttpClient, Audience, AuthType, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken,
+    LogoutRequest, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, PostLogoutRedirectUrl, RedirectUrl,
+    RequestTokenError, Scope,
 };
 use rustfs_policy::policy::{ClaimLookup, get_claim_case_insensitive};
 use rustfs_utils::logging::LogThrottle;
@@ -59,6 +60,10 @@ pub(crate) struct OidcClaims {
     pub username: String,
     pub groups: Vec<String>,
     pub raw: HashMap<String, serde_json::Value>,
+    /// Display-only metadata from the ID token, completed from UserInfo during
+    /// code exchange. Never used for policy mapping.
+    #[serde(skip)]
+    pub profile: FederatedProfile,
 }
 
 // ---- Core OIDC system ----
@@ -311,8 +316,12 @@ impl OidcSys {
     }
 
     /// Exchange an authorization code for tokens and extract claims.
+    ///
+    /// `provider_id` is the provider whose callback received `code`; the state must have been
+    /// issued for that same provider.
     pub(super) async fn exchange_code(
         &self,
+        provider_id: &str,
         state: &str,
         code: &str,
         redirect_uri: &str,
@@ -323,6 +332,23 @@ impl OidcSys {
             .take(state)
             .await
             .ok_or_else(|| "invalid or expired OIDC state".to_string())?;
+
+        // Enforce provider binding before any outbound token request: a code delivered to
+        // `provider_id`'s callback must never be redeemed at another provider's token endpoint
+        // (RFC 9700 section 4.4).
+        if session.provider_id != provider_id {
+            error!(
+                event = EVENT_OIDC_DIAGNOSTICS,
+                component = LOG_COMPONENT_IAM,
+                subsystem = LOG_SUBSYSTEM_OIDC,
+                result = "state_provider_mismatch",
+                provider_id = %provider_id,
+                state_provider_id = %session.provider_id,
+                redirect_uri = %redirect_uri,
+                "oidc token exchange failed"
+            );
+            return Err("OIDC state was issued for a different provider".to_string());
+        }
 
         let config = self
             .get_provider_config(&session.provider_id)
@@ -619,13 +645,49 @@ impl OidcSys {
         // (the crate verifies signature/expiry/nonce; we decode payload for non-standard claims)
         let raw_jwt = id_token.to_string();
         let raw = decode_jwt_payload(&raw_jwt);
+        let sub = extract_string_claim(&raw, "sub");
+
+        let mut profile = FederatedProfile::from_provider_claims(&raw, &config.username_claim, &config.email_claim);
+        let userinfo_endpoint = provider_state
+            .metadata
+            .console()
+            .ok()
+            .and_then(|metadata| metadata.userinfo_endpoint())
+            .map(|endpoint| endpoint.url().as_str().to_string());
+        if !profile.is_complete()
+            && !sub.is_empty()
+            && let Some(userinfo_endpoint) = userinfo_endpoint
+        {
+            match fetch_userinfo_profile(
+                self.provider_runtime.http_client(),
+                &userinfo_endpoint,
+                token_response.access_token().secret(),
+                &sub,
+                config,
+            )
+            .await
+            {
+                Ok(userinfo_profile) => profile.fill_missing_from(userinfo_profile),
+                Err(error) => warn!(
+                    event = EVENT_OIDC_DIAGNOSTICS,
+                    component = LOG_COMPONENT_IAM,
+                    subsystem = LOG_SUBSYSTEM_OIDC,
+                    result = "userinfo_profile_unavailable",
+                    provider_id = %session.provider_id,
+                    userinfo_endpoint = %userinfo_endpoint,
+                    error = %error,
+                    "oidc userinfo profile lookup failed; continuing with ID token claims"
+                ),
+            }
+        }
 
         let claims = OidcClaims {
-            sub: extract_string_claim(&raw, "sub"),
+            sub,
             email: extract_string_claim(&raw, &config.email_claim),
             username: extract_string_claim(&raw, &config.username_claim),
             groups: extract_canonical_group_values(&raw, &config.groups_claim, &config.roles_claim),
             raw,
+            profile,
         };
 
         Ok((claims, session.provider_id.clone(), session, raw_jwt))
@@ -633,7 +695,12 @@ impl OidcSys {
 
     /// Store a one-time logout session keyed by an opaque token so the console can
     /// trigger browser logout without persisting the raw ID token.
-    pub(crate) async fn create_logout_token(&self, provider_id: &str, id_token: &str) -> Result<String, String> {
+    pub(crate) async fn create_logout_token(
+        &self,
+        provider_id: &str,
+        id_token: &str,
+        callback_origin: url::Origin,
+    ) -> Result<String, String> {
         if !self.configs.contains_key(provider_id) {
             return Err(format!("unknown OIDC provider: {provider_id}"));
         }
@@ -645,6 +712,7 @@ impl OidcSys {
                 OidcLogoutSession {
                     provider_id: provider_id.to_string(),
                     id_token: id_token.to_string(),
+                    callback_origin,
                 },
             )
             .await;
@@ -680,15 +748,17 @@ impl OidcSys {
             .id_token
             .parse()
             .map_err(|e: serde_json::Error| format!("failed to parse ID token for logout: {e}"))?;
-        let post_logout_redirect_uri = PostLogoutRedirectUrl::new(post_logout_redirect_uri.to_string())
-            .map_err(|e| format!("invalid post logout redirect URI: {e}"))?;
-
-        let logout_url = LogoutRequest::from(end_session_endpoint)
+        let mut logout_request = LogoutRequest::from(end_session_endpoint)
             .set_id_token_hint(&id_token)
-            .set_client_id(ClientId::new(config.client_id.clone()))
-            .set_post_logout_redirect_uri(post_logout_redirect_uri)
-            .http_get_url()
-            .to_string();
+            .set_client_id(ClientId::new(config.client_id.clone()));
+
+        if let Some(post_logout_uri) = resolve_post_logout_redirect_uri(&session.callback_origin, post_logout_redirect_uri) {
+            let post_logout_redirect_uri =
+                PostLogoutRedirectUrl::new(post_logout_uri).map_err(|e| format!("invalid post logout redirect URI: {e}"))?;
+            logout_request = logout_request.set_post_logout_redirect_uri(post_logout_redirect_uri);
+        }
+
+        let logout_url = logout_request.http_get_url().to_string();
 
         Ok(Some(logout_url))
     }
@@ -795,6 +865,7 @@ impl OidcSys {
             email: extract_string_claim(&raw_claims, &config.email_claim),
             username: extract_string_claim(&raw_claims, &config.username_claim),
             groups: extract_canonical_group_values(&raw_claims, &config.groups_claim, &config.roles_claim),
+            profile: FederatedProfile::from_provider_claims(&raw_claims, &config.username_claim, &config.email_claim),
             raw: raw_claims,
         };
 
@@ -804,6 +875,71 @@ impl OidcSys {
     pub(crate) fn get_provider_config(&self, id: &str) -> Option<&OidcProviderConfig> {
         self.configs.get(id).map(|provider| &provider.config)
     }
+}
+
+/// Resolve the console's login path against the callback origin accepted during the code exchange.
+pub(super) fn resolve_post_logout_redirect_uri(callback_origin: &url::Origin, post_logout_redirect_uri: &str) -> Option<String> {
+    let trimmed = post_logout_redirect_uri.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        if !matches!(callback_origin, url::Origin::Tuple(scheme, ..) if matches!(scheme.as_str(), "http" | "https")) {
+            return None;
+        }
+        return Some(format!("{}{trimmed}", callback_origin.ascii_serialization()));
+    }
+    Some(trimmed.to_string())
+}
+
+/// Fetch display profile claims from the provider's UserInfo endpoint.
+///
+/// Only called after the ID token was verified, and only for display metadata:
+/// the result never changes the subject, groups, roles or policy-relevant claims.
+/// The request goes through the same outbound policy, CA set and response size
+/// limit as every other provider request. Signed or encrypted UserInfo responses
+/// (`application/jwt`) are not supported and are reported as an error.
+pub(super) async fn fetch_userinfo_profile(
+    http_client: &ReqwestHttpClient,
+    userinfo_endpoint: &str,
+    access_token: &str,
+    expected_subject: &str,
+    config: &OidcProviderConfig,
+) -> Result<FederatedProfile, String> {
+    let request = http::Request::builder()
+        .method(http::Method::GET)
+        .uri(userinfo_endpoint)
+        .header(http::header::ACCEPT, "application/json")
+        .header(http::header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .body(Vec::new())
+        .map_err(|err| format!("invalid userinfo request: {err}"))?;
+    let response = http_client
+        .call(request)
+        .await
+        .map_err(|err| format!("userinfo request failed: {err}"))?;
+    if !response.status().is_success() {
+        return Err(format!("userinfo endpoint returned status {}", response.status().as_u16()));
+    }
+    let content_type = response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if content_type.trim_start().to_ascii_lowercase().starts_with("application/jwt") {
+        return Err("signed or encrypted userinfo responses are not supported".to_string());
+    }
+    let claims: HashMap<String, serde_json::Value> =
+        serde_json::from_slice(response.body()).map_err(|err| format!("userinfo response is not a JSON object: {err}"))?;
+    // OIDC Core 5.3.2: a UserInfo response whose `sub` differs from the ID token
+    // `sub` must not be used.
+    if claims.get("sub").and_then(serde_json::Value::as_str) != Some(expected_subject) {
+        return Err("userinfo subject does not match the ID token subject".to_string());
+    }
+    Ok(FederatedProfile::from_provider_claims(
+        &claims,
+        &config.username_claim,
+        &config.email_claim,
+    ))
 }
 
 /// Decode the payload section of a JWT without validation (token must already be verified).
@@ -860,6 +996,7 @@ fn verified_identity(provider: FederatedProviderRef, claims: OidcClaims) -> Veri
             username: claims.username,
             groups: claims.groups,
             raw: claims.raw,
+            profile: claims.profile,
         },
     )
 }
@@ -924,20 +1061,27 @@ impl StandardOidcAuthentication for StandardOidcAdapter {
 
     async fn exchange_identity(
         &self,
+        provider_id: &str,
         state: &str,
         code: &str,
         redirect_uri: &str,
     ) -> FederationResult<VerifiedFederatedCodeExchange> {
         let (claims, provider_id, session, id_token) = self
             .oidc
-            .exchange_code(state, code, redirect_uri)
+            .exchange_code(provider_id, state, code, redirect_uri)
             .await
             .map_err(FederationError::CodeExchange)?;
         let provider = FederatedProviderRef::new(provider_id);
         Ok(VerifiedFederatedCodeExchange::new(
             verified_identity(provider.clone(), claims),
             session.redirect_after,
-            OpaqueLogoutContinuation::new(provider, id_token),
+            OpaqueLogoutContinuation::new(
+                provider,
+                id_token,
+                url::Url::parse(redirect_uri)
+                    .map_err(|_| FederationError::CodeExchange("invalid OIDC callback URI".into()))?
+                    .origin(),
+            ),
         ))
     }
 
@@ -951,9 +1095,9 @@ impl StandardOidcAuthentication for StandardOidcAdapter {
     }
 
     async fn create_logout_token(&self, continuation: OpaqueLogoutContinuation) -> FederationResult<String> {
-        let (provider, id_token) = continuation.into_parts();
+        let (provider, id_token, callback_origin) = continuation.into_parts();
         self.oidc
-            .create_logout_token(provider.as_str(), &id_token)
+            .create_logout_token(provider.as_str(), &id_token, callback_origin)
             .await
             .map_err(FederationError::Logout)
     }

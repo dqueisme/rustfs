@@ -15,17 +15,15 @@
 use crate::storage_api::startup::lifecycle::ECStore;
 use crate::{
     connect::runtime::shutdown_connect_runtimes,
-    server::{
-        SHUTDOWN_TIMEOUT, ServiceStateManager, ShutdownHandle, start_persisted_event_notifier_reconciler, wait_for_shutdown,
-    },
+    server::{ServiceStateManager, ShutdownHandle, start_persisted_event_notifier_reconciler, wait_for_shutdown},
     startup_iam::{IamBootstrapDisposition, publish_ready_for_iam_bootstrap},
     startup_runtime_sources,
     startup_services::StartupServiceRuntime,
-    startup_shutdown::{StartupBackgroundTasks, run_startup_shutdown_sequence},
+    startup_shutdown::{StartupShutdownServices, run_startup_shutdown_sequence},
 };
 use rustfs_common::GlobalReadiness;
 use rustfs_object_capacity::capacity_manager::CapacityBackgroundTasks;
-use rustfs_scanner::init_scanner_with_recovery;
+use rustfs_scanner::{init_scanner_with_recovery, scanner::SCANNER_PRODUCTION_SHUTDOWN_GRACE};
 use std::{
     io::{Error, Result},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -107,6 +105,7 @@ pub(crate) fn release_embedded_startup_guard() {
 
 pub(crate) struct StartupRuntimeLifecycle {
     pub(crate) server_address: String,
+    pub(crate) server_ctx: Arc<crate::storage_api::server::http::ServerContextSlot>,
     pub(crate) state_manager: Arc<ServiceStateManager>,
     pub(crate) s3_shutdown_tx: Option<ShutdownHandle>,
     pub(crate) console_shutdown_tx: Option<ShutdownHandle>,
@@ -191,9 +190,15 @@ impl std::error::Error for StartupShutdownFailure {
     }
 }
 
-pub(crate) async fn run_startup_runtime_lifecycle(lifecycle: StartupRuntimeLifecycle) -> Result<()> {
+pub(crate) async fn run_startup_runtime_lifecycle(
+    lifecycle: StartupRuntimeLifecycle,
+    #[cfg(feature = "internode-transport")] peer_control: &mut Option<
+        Arc<crate::storage_api::startup::storage::InstalledControlService>,
+    >,
+) -> Result<()> {
     let StartupRuntimeLifecycle {
         server_address,
+        server_ctx,
         state_manager,
         s3_shutdown_tx,
         console_shutdown_tx,
@@ -204,7 +209,9 @@ pub(crate) async fn run_startup_runtime_lifecycle(lifecycle: StartupRuntimeLifec
         readiness,
     } = lifecycle;
     let StartupServiceRuntime {
+        vector_maintenance,
         table_maintenance,
+        table_rename_recovery,
         oidc_recovery,
         optional_runtimes,
         heartbeat,
@@ -221,7 +228,7 @@ pub(crate) async fn run_startup_runtime_lifecycle(lifecycle: StartupRuntimeLifec
         subsystem = LOG_SUBSYSTEM_STARTUP,
         version = %crate::version::get_version(),
         server_address = %server_address,
-        started_at = %jiff::Zoned::now(),
+        started_at = %jiff::ZonedDateTime::now(),
         iam_bootstrap = ?iam_bootstrap,
         "RustFS server ready"
     );
@@ -229,7 +236,42 @@ pub(crate) async fn run_startup_runtime_lifecycle(lifecycle: StartupRuntimeLifec
     startup_runtime_sources::publish_init_time_now().await;
     let event_notifier_reconciler = start_persisted_event_notifier_reconciler(store.clone(), shutdown_token.clone());
 
-    let scanner_cleanup = init_scanner_with_recovery(shutdown_token.clone(), store, enable_scanner).await;
+    let scanner_cleanup = init_scanner_with_recovery(shutdown_token.clone(), store.clone(), enable_scanner).await;
+    let dynamic_store = store.dynamic_handle();
+    drop(store);
+
+    #[cfg(unix)]
+    let sighup_reload_task = {
+        let cancel = shutdown_token.clone();
+        tokio::spawn(async move {
+            let mut stream = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                Ok(stream) => stream,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "rustfs::main::run",
+                        event = "sighup_listener_init_failed",
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STARTUP,
+                        error = %err,
+                        "Failed to register SIGHUP zero-downtime reload listener"
+                    );
+                    return;
+                }
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    maybe_sig = stream.recv() => {
+                        if maybe_sig.is_none() {
+                            break;
+                        }
+                        crate::pool_reload::handle_sighup_hot_reload().await;
+                    }
+                }
+            }
+        })
+    };
 
     let shutdown_signal = wait_for_shutdown().await;
     let (capacity_report, maintenance_result, front_result) = run_startup_shutdown_sequence(
@@ -238,13 +280,32 @@ pub(crate) async fn run_startup_runtime_lifecycle(lifecycle: StartupRuntimeLifec
         s3_shutdown_tx,
         console_shutdown_tx,
         optional_runtimes,
-        StartupBackgroundTasks {
+        StartupShutdownServices {
+            vector_maintenance: Some(vector_maintenance),
             capacity: capacity_tasks,
             table_maintenance,
+            scanner_cleanup,
+            store: dynamic_store,
+            table_rename_recovery,
+            #[cfg(feature = "internode-transport")]
+            peer_control: peer_control.take(),
         },
         shutdown_token,
     )
     .await;
+    #[cfg(unix)]
+    if let Err(err) = sighup_reload_task.await {
+        tracing::warn!(
+            target: "rustfs::main::run",
+            event = EVENT_SERVER_SHUTDOWN_STATE,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            result = "sighup_reload_task_join_failed",
+            error = %err,
+            "SIGHUP reload listener task failed to join"
+        );
+    }
+    crate::pool_reload::unregister_runtime(&server_ctx);
     if let Some(recovery) = oidc_recovery
         && let Err(error) = recovery.await
     {
@@ -260,9 +321,6 @@ pub(crate) async fn run_startup_runtime_lifecycle(lifecycle: StartupRuntimeLifec
     shutdown_connect_runtimes(heartbeat, inventory).await;
     if let Some(runtime) = local_trace_capture {
         runtime.shutdown().await;
-    }
-    if let Some(cleanup) = scanner_cleanup {
-        let _ = wait_for_scanner_cleanup(cleanup).await;
     }
     if let Err(err) = event_notifier_reconciler.await {
         tracing::warn!(
@@ -299,11 +357,11 @@ pub(crate) async fn run_startup_runtime_lifecycle(lifecycle: StartupRuntimeLifec
     .into_result()
 }
 
-async fn wait_for_scanner_cleanup(cleanup: tokio::task::JoinHandle<()>) -> bool {
+pub(crate) async fn wait_for_scanner_cleanup(cleanup: tokio::task::JoinHandle<()>) -> bool {
     // Dropping a JoinHandle detaches rather than aborts the task. Keep an
     // in-flight reset's guards owned while this runtime remains alive. This
     // bounded wait does not prove I/O drain at a later runtime/process exit.
-    match tokio::time::timeout(SHUTDOWN_TIMEOUT, cleanup).await {
+    match tokio::time::timeout(SCANNER_PRODUCTION_SHUTDOWN_GRACE, cleanup).await {
         Ok(Ok(())) => true,
         Ok(Err(error)) => {
             tracing::warn!(
@@ -325,7 +383,7 @@ async fn wait_for_scanner_cleanup(cleanup: tokio::task::JoinHandle<()>) -> bool 
                 subsystem = LOG_SUBSYSTEM_STARTUP,
                 state = "scanner_cleanup_not_joined",
                 reason = "timeout",
-                timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
+                timeout_secs = SCANNER_PRODUCTION_SHUTDOWN_GRACE.as_secs(),
                 "Scanner cleanup completion is unconfirmed; task was not aborted"
             );
             false
@@ -460,6 +518,12 @@ mod tests {
     #[tokio::test]
     async fn disabled_cleanup_shutdown_joins_a_finished_task() {
         assert!(wait_for_scanner_cleanup(tokio::spawn(async {})).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scanner_cleanup_shutdown_joins_work_that_takes_several_seconds() {
+        let cleanup = tokio::spawn(tokio::time::sleep(std::time::Duration::from_secs(5)));
+        assert!(wait_for_scanner_cleanup(cleanup).await);
     }
 
     #[tokio::test]

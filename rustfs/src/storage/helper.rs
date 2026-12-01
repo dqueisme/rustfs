@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use crate::module_switches::{is_audit_module_enabled, is_notify_module_enabled};
-use crate::shared_types::{RemoteAddr, convert_ecstore_object_info};
-use crate::storage::access::{ReqInfo, request_context_from_req};
+use crate::shared_types::convert_ecstore_object_info;
+use crate::storage::req_info::ReqInfo;
 use crate::storage::request_context::RequestContext;
 use crate::storage::sse::KmsRequestAuditScope;
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
@@ -27,7 +27,6 @@ use rustfs_audit::{
     global::AuditLogger,
 };
 use rustfs_iam::sys::{OIDC_ISSUER_CLAIM, is_rustfs_oidc_claims};
-use rustfs_io_metrics::record_s3_op;
 use rustfs_notify::EventArgsBuilder;
 use rustfs_policy::policy::action::Action;
 use rustfs_s3_ops::{S3Operation, operation_matches_event_name};
@@ -35,18 +34,15 @@ use rustfs_s3_types::EventName;
 use rustfs_targets::{extract_params_header, get_request_host, get_request_port, get_request_user_agent};
 use rustfs_trusted_proxies::ClientInfo;
 use rustfs_utils::http::headers::AMZ_REQUEST_ID;
-use s3s::{S3Request, S3Response, S3Result};
 use serde_json::Value;
 use std::future::Future;
 use std::net::SocketAddr;
 use tokio::runtime::{Builder, Handle};
-
-/// Request type seen by the denial auditor, so `denial_audit` stays off the direct s3s surface.
-pub(crate) type DenialRequest<T> = S3Request<T>;
 use tracing::{Instrument, info_span, warn};
 
-/// The request fields used to build an audit entry, shared by both request edges.
+/// The decoded request fields used to build an audit entry.
 pub(crate) struct AuditRequestView<'a> {
+    bucket_generation: Option<&'a super::authorization::BucketGenerationGuard>,
     headers: &'a HeaderMap,
     uri: &'a Uri,
     pub(crate) req_info: Option<&'a ReqInfo>,
@@ -56,20 +52,6 @@ pub(crate) struct AuditRequestView<'a> {
 }
 
 impl<'a> AuditRequestView<'a> {
-    pub(crate) fn legacy<T>(req: &'a S3Request<T>) -> Self {
-        Self {
-            headers: &req.headers,
-            uri: &req.uri,
-            req_info: req.extensions.get::<ReqInfo>(),
-            client_info: req.extensions.get::<ClientInfo>(),
-            remote_addr: req
-                .extensions
-                .get::<Option<RemoteAddr>>()
-                .and_then(|addr| addr.map(|addr| addr.0)),
-            request_context: req.extensions.get::<RequestContext>(),
-        }
-    }
-
     /// The view of a request whose facts an owned edge already decoded.
     pub(crate) fn from_facts(
         headers: &'a HeaderMap,
@@ -78,8 +60,10 @@ impl<'a> AuditRequestView<'a> {
         client_info: Option<&'a ClientInfo>,
         remote_addr: Option<SocketAddr>,
         request_context: Option<&'a RequestContext>,
+        bucket_generation: Option<&'a super::authorization::BucketGenerationGuard>,
     ) -> Self {
         Self {
+            bucket_generation,
             headers,
             uri,
             req_info,
@@ -147,11 +131,13 @@ where
 
 /// Own a parsed mutation through its storage and event/audit completion.
 /// Dropping the HTTP waiter does not cancel the operation. Streaming bodies
-/// must use their bounded upload owner instead of this entry point.
-pub(crate) async fn run_owned_mutation<T, F>(operation: F) -> S3Result<S3Response<T>>
+/// must use their bounded upload owner instead of this entry point. Generic
+/// over the result, so a legacy and an owned use case share it.
+pub(crate) async fn run_owned_mutation<R, E, F>(operation: F) -> Result<R, E>
 where
-    T: Send + 'static,
-    F: Future<Output = S3Result<S3Response<T>>> + Send + 'static,
+    R: Send + 'static,
+    E: From<rustfs_s3_types::S3Error> + Send + 'static,
+    F: Future<Output = Result<R, E>> + Send + 'static,
 {
     let credentials = rustfs_keystone::KEYSTONE_CREDENTIALS.try_with(Clone::clone).ok().flatten();
     let operation = rustfs_keystone::KEYSTONE_CREDENTIALS.scope(credentials, operation);
@@ -167,14 +153,47 @@ where
     );
     super::request_context::spawn_traced_join(operation)
         .await
-        .map_err(|_| s3s::s3_error!(InternalError, "object mutation owner task failed"))?
+        .map_err(|_| E::from(rustfs_s3_types::s3_error!(InternalError, "object mutation owner task failed")))?
 }
 
 /// Builds S3-compatible notification response elements with the canonical request ID.
-pub(crate) fn build_event_resp_elements<T>(response: &S3Response<T>, request_id: &str) -> HashMap<String, String> {
-    let mut resp_elements = extract_params_header(&response.headers);
+pub(crate) fn build_owned_event_resp_elements(response_headers: &HeaderMap, request_id: &str) -> HashMap<String, String> {
+    let mut resp_elements = extract_params_header(response_headers);
     resp_elements.insert(AMZ_REQUEST_ID.to_string(), request_id.to_string());
     resp_elements
+}
+
+/// What an operation answered, as its audit entry and notification event record it.
+#[derive(Clone, Copy)]
+enum OperationOutcome<'a> {
+    /// `headers` are the response headers the operation adds beyond its output.
+    Success {
+        status: StatusCode,
+        headers: &'a HeaderMap,
+    },
+    Failure {
+        status: StatusCode,
+        message: Option<&'a str>,
+    },
+}
+
+impl<'a> OperationOutcome<'a> {
+    /// An owned error without a message is recorded under its code name, so every
+    /// failure entry carries `error` (the legacy s3s error stores a default message).
+    fn owned<T>(result: &'a rustfs_s3_types::S3Result<T>, status: StatusCode, headers: &'a HeaderMap) -> Self {
+        match result {
+            Ok(_) => Self::Success { status, headers },
+            Err(err) => Self::failure(err.status_code(), Some(err.message().unwrap_or_else(|| err.code().as_str()))),
+        }
+    }
+
+    /// An error without a status is audited as `400`.
+    fn failure(status: Option<StatusCode>, message: Option<&'a str>) -> Self {
+        Self::Failure {
+            status: status.unwrap_or(StatusCode::BAD_REQUEST),
+            message,
+        }
+    }
 }
 
 /// Builds the audit entry shared by every request-scoped audit source: caller identity,
@@ -311,6 +330,7 @@ pub struct EnabledOperationHelper {
     audit_enabled: bool,
     notify_enabled: bool,
     audit_builder: Option<AuditEntryBuilder>,
+    audit_tags: HashMap<String, Value>,
     api_builder: ApiDetailsBuilder,
     event_builder: Option<EventArgsBuilder>,
     start_time: std::time::Instant,
@@ -321,23 +341,24 @@ pub struct EnabledOperationHelper {
 }
 
 impl OperationHelper {
-    /// Create a new OperationHelper for S3 requests.
-    pub fn new(req: &S3Request<impl Send + Sync>, event: EventName, op: S3Operation) -> Self {
+    /// Builds the helper from the audit facts decoded by the operation edge.
+    /// The edge counts the operation before calling the use case.
+    pub(crate) fn from_view(req: &AuditRequestView<'_>, event: EventName, op: S3Operation) -> Self {
         Self::build(req, event, op, false)
     }
 
-    /// Create an OperationHelper that only emits an audit entry, never a bucket notification.
-    ///
-    /// For operations that have no notification event of their own (`UploadPart`, the
-    /// bucket configuration writes) or whose event is internal (`AbortMultipartUpload`).
-    /// Unlike `new` it does not call `record_s3_op`, so per-operation metrics stay as the
-    /// handlers already report them.
-    pub fn audit_only(req: &S3Request<impl Send + Sync>, op: S3Operation) -> Self {
+    /// Starts an audit entry without building a notification event.
+    pub(crate) fn audit_only_from_view(req: &AuditRequestView<'_>, op: S3Operation) -> Self {
         let event = op.to_event_name().unwrap_or(EventName::AuditS3Operation);
         Self::build(req, event, op, true)
     }
 
-    fn build(req: &S3Request<impl Send + Sync>, event: EventName, op: S3Operation, audit_only: bool) -> Self {
+    /// Records an application operation using its server-selected API name.
+    pub(crate) fn audit_only_named_from_view(req: &AuditRequestView<'_>, operation: &'static str) -> Self {
+        Self::build_named(req, EventName::AuditS3Operation, operation, true)
+    }
+
+    fn build(req: &AuditRequestView<'_>, event: EventName, op: S3Operation, audit_only: bool) -> Self {
         // `audit_only` derives the event from the operation, so there is nothing to cross-check.
         let op_event_matches = audit_only || operation_matches_event_name(op, event);
         debug_assert!(op_event_matches, "operation/event mismatch: op={} event={}", op.as_str(), event.as_str());
@@ -355,10 +376,13 @@ impl OperationHelper {
             );
         }
 
+        Self::build_named(req, event, op.as_str(), audit_only)
+    }
+
+    fn build_named(req: &AuditRequestView<'_>, event: EventName, trigger: &'static str, audit_only: bool) -> Self {
         #[cfg(test)]
         let probe_enabled = completion_probe(
-            req.extensions
-                .get::<ReqInfo>()
+            req.req_info
                 .and_then(|info| info.bucket.as_deref())
                 .unwrap_or_else(|| req.uri.path().trim_start_matches('/').split('/').next().unwrap_or_default()),
         )
@@ -369,26 +393,7 @@ impl OperationHelper {
         let audit_enabled = audit_enabled || probe_enabled;
         #[cfg(test)]
         let notify_enabled = notify_enabled || (!audit_only && probe_enabled);
-        if audit_only && !audit_enabled {
-            // Nothing to record and no metric to bump: skip the path parsing below.
-            return Self::Disabled;
-        }
-
-        let path = req.uri.path().trim_start_matches('/');
-        let mut segs = path.splitn(2, '/');
-        let path_bucket = segs.next().unwrap_or("").to_string();
-        let path_object_key = segs.next().unwrap_or("").to_string();
-        let req_info = req.extensions.get::<ReqInfo>();
-        let bucket = req_info
-            .and_then(|info| info.bucket.clone())
-            .filter(|value| !value.is_empty())
-            .unwrap_or(path_bucket);
-
-        if !audit_only {
-            record_s3_op(op);
-        }
-
-        // Fast path: when both chains are disabled, avoid audit/notify builder work.
+        // Fast path: when both chains are disabled, avoid path splitting and builder allocations.
         if !audit_enabled && !notify_enabled {
             return Self::Disabled;
         }
@@ -396,57 +401,68 @@ impl OperationHelper {
         if audit_enabled {
             counter!("rustfs_log_chain_audit_total").increment(1);
         }
-        // Parse path -> bucket/object
+
+        let path = req.uri.path().trim_start_matches('/');
+        let mut segs = path.splitn(2, '/');
+        let path_bucket = segs.next().unwrap_or("");
+        let path_object_key = segs.next().unwrap_or("");
+        let req_info = req.req_info;
+        let bucket = req_info
+            .and_then(|info| info.bucket.as_deref())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(path_bucket);
         let object_key = req_info
-            .and_then(|info| info.object.clone())
+            .and_then(|info| info.object.as_deref())
             .filter(|value| !value.is_empty())
             .unwrap_or(path_object_key);
-
-        let trigger = op.as_str();
 
         // Initialize audit builder
         let mut api_builder = ApiDetailsBuilder::new().name(trigger);
         if !bucket.is_empty() {
-            api_builder = api_builder.bucket(&bucket);
+            api_builder = api_builder.bucket(bucket);
         }
         if !object_key.is_empty() {
-            api_builder = api_builder.object(&object_key);
+            api_builder = api_builder.object(object_key);
         }
         // Audit builder
         // Resolve the canonical request context once for both output chains.
-        let request_context = request_context_from_req(req);
+        let request_context = req.request_context();
         if request_context.is_none() {
             counter!("rustfs_log_chain_orphan_total", "component" => "operation_helper").increment(1);
         }
-        let request_context = request_context.unwrap_or_else(|| RequestContext::from_external_headers(&req.headers));
+        let request_context = request_context.unwrap_or_else(|| RequestContext::from_external_headers(req.headers));
         let request_id = request_context.request_id.clone();
 
-        let audit_builder = audit_enabled.then(|| {
-            request_audit_builder(&AuditRequestView::legacy(req), event, trigger, api_builder.clone().build(), &request_id)
-        });
-
-        let event_object = ObjectInfo {
-            bucket: bucket.clone(),
-            name: object_key,
-            ..Default::default()
-        };
-
-        let mut req_params = extract_params_header(&req.headers);
-        if let Some(principal_id) = req_info
-            .and_then(|info| info.cred.as_ref())
-            .map(|cred| cred.access_key.clone())
-            .filter(|value| !value.is_empty())
-        {
-            req_params.entry("principalId".to_string()).or_insert(principal_id);
-        }
+        let audit_builder =
+            audit_enabled.then(|| request_audit_builder(req, event, trigger, api_builder.clone().build(), &request_id));
 
         // initialize event builder
         // object is a placeholder that must be set later using the `object()` method.
         let event_builder = if notify_enabled {
-            let mut event_builder = EventArgsBuilder::new(event, bucket, convert_ecstore_object_info(event_object))
-                .host(get_request_host(&req.headers))
-                .port(get_request_port(&req.headers))
-                .user_agent(get_request_user_agent(&req.headers))
+            let bucket_owned = bucket.to_owned();
+            let event_object = ObjectInfo {
+                bucket: bucket_owned.clone(),
+                name: object_key.to_owned(),
+                ..Default::default()
+            };
+            let mut req_params = extract_params_header(req.headers);
+            if let Some(principal_id) = req_info
+                .and_then(|info| info.cred.as_ref())
+                .map(|cred| cred.access_key.as_str())
+                .filter(|value| !value.is_empty())
+                && !req_params.contains_key("principalId")
+            {
+                req_params.insert("principalId".to_string(), principal_id.to_owned());
+            }
+            let incarnation_id = req
+                .bucket_generation
+                .filter(|guard| guard.bucket == bucket)
+                .map(|guard| guard.incarnation_id);
+            let mut event_builder = EventArgsBuilder::new(event, bucket_owned, convert_ecstore_object_info(event_object))
+                .bucket_incarnation_id(incarnation_id)
+                .host(get_request_host(req.headers))
+                .port(get_request_port(req.headers))
+                .user_agent(get_request_user_agent(req.headers))
                 .req_params(req_params);
             if let Some(version_id) = req_info
                 .and_then(|info| info.version_id.clone())
@@ -465,12 +481,21 @@ impl OperationHelper {
             audit_enabled,
             notify_enabled,
             audit_builder,
+            audit_tags: HashMap::new(),
             api_builder,
             event_builder,
             start_time: request_context.start_time,
             request_context,
             kms_audit,
         }))
+    }
+
+    /// Adds trusted operation identity fields while retaining the request audit fields.
+    pub(crate) fn with_audit_tags(mut self, tags: impl IntoIterator<Item = (String, Value)>) -> Self {
+        if let Self::Enabled(state) = &mut self {
+            state.audit_tags.extend(tags);
+        }
+        self
     }
 
     /// True when a pending event notification still needs the final ObjectInfo.
@@ -491,6 +516,25 @@ impl OperationHelper {
             Self::Enabled(state) => state.event_builder.clone().map(|builder| builder.build()),
             Self::Disabled => None,
         }
+    }
+
+    pub(crate) fn with_bucket_incarnation_id(mut self, incarnation: Option<uuid::Uuid>) -> Self {
+        if let Self::Enabled(helper) = &mut self
+            && let Some(builder) = helper.event_builder.take()
+        {
+            helper.event_builder = Some(builder.bucket_incarnation_id(incarnation));
+        }
+        self
+    }
+
+    pub(crate) fn with_bucket_removed_targets(mut self, targets: rustfs_notify::rules::TargetIdSet) -> Self {
+        if let Self::Enabled(state) = &mut self {
+            state.event_builder = state
+                .event_builder
+                .take()
+                .map(|builder| builder.bucket_removed_targets(targets));
+        }
+        self
     }
 
     /// Sets the ObjectInfo for event notification.
@@ -539,21 +583,26 @@ impl OperationHelper {
         self
     }
 
-    /// Complete operational details from S3 results.
-    /// This method should be called immediately before the function returns.
-    /// It consumes and prepares auxiliary structures for use during `drop`.
-    pub fn complete<T>(mut self, result: &S3Result<S3Response<T>>) -> Self {
+    /// Records the operation result with its success status and response headers.
+    pub(crate) fn complete_owned<T>(
+        self,
+        result: &rustfs_s3_types::S3Result<T>,
+        status: StatusCode,
+        headers: &HeaderMap,
+    ) -> Self {
+        self.complete_with(OperationOutcome::owned(result, status, headers))
+    }
+
+    fn complete_with(mut self, outcome: OperationOutcome<'_>) -> Self {
         let Self::Enabled(state) = &mut self else {
             return self;
         };
 
-        let (status, status_code, error_msg) = match result {
-            Ok(res) => ("success".to_string(), res.status.unwrap_or(StatusCode::OK).as_u16() as i32, None),
-            Err(e) => (
-                "failure".to_string(),
-                e.status_code().unwrap_or(StatusCode::BAD_REQUEST).as_u16() as i32,
-                e.message().map(|s| s.to_string()),
-            ),
+        let (status, status_code, error_msg) = match outcome {
+            OperationOutcome::Success { status, .. } => ("success".to_string(), status.as_u16() as i32, None),
+            OperationOutcome::Failure { status, message } => {
+                ("failure".to_string(), status.as_u16() as i32, message.map(str::to_string))
+            }
         };
         state.api_builder = state.api_builder.clone().status(status.clone()).status_code(status_code);
 
@@ -572,8 +621,8 @@ impl OperationHelper {
                 .build();
 
             let mut final_builder = builder.api(api_details.clone());
-            if let Ok(res) = result {
-                final_builder = final_builder.resp_header(extract_params_header(&res.headers));
+            if let OperationOutcome::Success { headers, .. } = outcome {
+                final_builder = final_builder.resp_header(extract_params_header(headers));
             }
             if let Some(err) = error_msg {
                 final_builder = final_builder.error(err);
@@ -603,9 +652,10 @@ impl OperationHelper {
 
         // Completion event notification (only on success)
         if state.notify_enabled
-            && let (Some(builder), Ok(res)) = (state.event_builder.take(), result)
+            && let (Some(builder), OperationOutcome::Success { headers, .. }) = (state.event_builder.take(), outcome)
         {
-            state.event_builder = Some(builder.resp_elements(build_event_resp_elements(res, &state.request_context.request_id)));
+            state.event_builder =
+                Some(builder.resp_elements(build_owned_event_resp_elements(headers, &state.request_context.request_id)));
         }
 
         self
@@ -621,12 +671,12 @@ impl OperationHelper {
 
     /// Returns the operation's canonical context, reading the ingress extension
     /// when the disabled fast path holds no request state.
-    pub(crate) fn request_context_or_from_request<T>(&self, req: &S3Request<T>) -> RequestContext {
+    pub(crate) fn request_context_or_from_view(&self, req: &AuditRequestView<'_>) -> RequestContext {
         match self {
             Self::Enabled(state) => state.request_context.clone(),
-            Self::Disabled => {
-                request_context_from_req(req).unwrap_or_else(|| RequestContext::from_external_headers(&req.headers))
-            }
+            Self::Disabled => req
+                .request_context()
+                .unwrap_or_else(|| RequestContext::from_external_headers(req.headers)),
         }
     }
 }
@@ -638,19 +688,6 @@ pub(crate) enum DenialScope {
     Request,
     /// A bulk request (DeleteObjects) in which this many keys were refused; no single object applies.
     Keys(u64),
-}
-
-/// Builds the audit entry for a request the authorization layer refused.
-///
-/// The entry carries the action that was denied and the internal denial reason, so an
-/// audit consumer can tell a refused request from a handler that never ran.
-pub(crate) fn authorization_denial_entry<T>(
-    req: &S3Request<T>,
-    action: &Action,
-    reason: &'static str,
-    scope: DenialScope,
-) -> AuditEntry {
-    authorization_denial_entry_for_view(&AuditRequestView::legacy(req), action, reason, scope)
 }
 
 pub(crate) fn authorization_denial_entry_for_view(
@@ -702,22 +739,6 @@ pub(crate) fn authorization_denial_entry_for_view(
         .build()
 }
 
-/// Runs `handler` on `req` and records the outcome as an audit-only entry for `op`.
-///
-/// The helper is built before the request is handed over so it sees the original headers
-/// and extensions, and it completes with the handler's result, so failed requests are audited too.
-pub(crate) async fn audit_only_operation<I, O, F, Fut>(req: S3Request<I>, op: S3Operation, handler: F) -> S3Result<S3Response<O>>
-where
-    I: Send + Sync,
-    F: FnOnce(S3Request<I>) -> Fut,
-    Fut: Future<Output = S3Result<S3Response<O>>>,
-{
-    let helper = OperationHelper::audit_only(&req, op);
-    let result = handler(req).await;
-    let _helper = helper.complete(&result);
-    result
-}
-
 fn should_build_notification_event(notify_module_enabled: bool) -> bool {
     notify_module_enabled || rustfs_notify::notification_system().is_some_and(|system| system.has_live_listeners())
 }
@@ -752,7 +773,13 @@ impl Drop for OperationHelper {
         if state.audit_enabled
             && let Some(builder) = state.audit_builder.take()
         {
-            let entry = builder.build();
+            let mut entry = builder.build();
+            if !state.audit_tags.is_empty() {
+                let tags = entry.tags.get_or_insert_with(HashMap::new);
+                for (key, value) in std::mem::take(&mut state.audit_tags) {
+                    tags.entry(key).or_insert(value);
+                }
+            }
             #[cfg(test)]
             if let Some(probe) = entry.api.bucket.as_deref().and_then(completion_probe) {
                 probe.audits.lock().expect("audits").push(entry.clone());
@@ -785,1201 +812,5 @@ impl Drop for OperationHelper {
 
 #[cfg(test)]
 #[allow(unused_imports)]
-mod tests {
-    use super::OperationHelper;
-    use crate::server::{refresh_audit_module_enabled, refresh_notify_module_enabled};
-    use crate::storage::access::ReqInfo;
-    use crate::storage::request_context::RequestContext;
-    use http::{Extensions, HeaderMap, HeaderValue, Method, Uri};
-    use metrics::{Counter, CounterFn, Gauge, GaugeFn, Histogram, HistogramFn, Key, KeyName, Metadata, SharedString, Unit};
-    use rustfs_audit::ObjectVersion;
-    use rustfs_credentials::Credentials;
-    use rustfs_s3_ops::S3Operation;
-    use rustfs_s3_types::EventName;
-    use rustfs_utils::http::headers::{AMZ_REQUEST_ID, REQUEST_ID_HEADER};
-    use s3s::dto::{DeleteObjectTaggingInput, DeleteObjectTaggingOutput, GetObjectInput, GetObjectOutput};
-    use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result};
-    use std::sync::{Arc, Mutex};
-    use temp_env::{async_with_vars, with_vars};
-
-    #[cfg(feature = "diagnostic-read-version-caller")]
-    #[tokio::test]
-    async fn diagnostic_background_tasks_keep_existing_entry_across_nested_spawns() {
-        use super::ecstore_diagnostic::{ReadVersionEntrySource, current_read_version_entry_source, with_read_version_entry};
-        use rustfs_io_metrics::s3_http_metrics::{
-            S3HttpRequestGuard, current_s3_http_operation_context, current_s3_http_operation_name, observe_s3_http_operation,
-            with_s3_http_operation_context,
-        };
-
-        let mut request = S3HttpRequestGuard::new("GET");
-        let operation = request.in_scope(|| {
-            observe_s3_http_operation(S3Operation::GetObject);
-            current_s3_http_operation_context().expect("captured GET operation")
-        });
-        for has_request_context in [false, true] {
-            let context = has_request_context.then(|| RequestContext::from_headers(&HeaderMap::new()));
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            with_s3_http_operation_context(Some(operation), async {
-                with_read_version_entry(ReadVersionEntrySource::TierConfigReload, async {
-                    super::spawn_background_with_context(context, async move {
-                        release_rx.await.expect("parent releases background work");
-                        with_read_version_entry(ReadVersionEntrySource::ConfigRead, async move {
-                            super::spawn_background_with_context(None, async move {
-                                tx.send((current_s3_http_operation_name(), current_read_version_entry_source()))
-                                    .expect("context observer remains live");
-                            });
-                        })
-                        .await;
-                    });
-                })
-                .await;
-            })
-            .await;
-            assert_eq!(current_read_version_entry_source(), None);
-            release_tx.send(()).expect("detached background work remains alive");
-            assert_eq!(
-                tokio::time::timeout(std::time::Duration::from_secs(5), rx)
-                    .await
-                    .expect("background completion deadline")
-                    .expect("context result"),
-                (Some("s3:GetObject"), Some(ReadVersionEntrySource::TierConfigReload))
-            );
-        }
-        drop(request);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        super::spawn_background(async move {
-            tx.send((current_s3_http_operation_name(), current_read_version_entry_source()))
-                .expect("unscoped observer remains live");
-        });
-        assert_eq!(rx.await.expect("unscoped task completes"), (None, None));
-    }
-
-    #[tokio::test]
-    async fn owned_mutation_keeps_keystone_context_and_audits_panics_as_failure() {
-        let bucket = "owned-mutation-panic";
-        let probe = super::MutationCompletionProbe::install(bucket);
-        let credentials = Credentials {
-            access_key: "keystone:test".to_owned(),
-            ..Default::default()
-        };
-        let result: S3Result<S3Response<()>> = rustfs_keystone::KEYSTONE_CREDENTIALS
-            .scope(Some(credentials), async {
-                super::run_owned_mutation(async {
-                    assert_eq!(
-                        rustfs_keystone::KEYSTONE_CREDENTIALS
-                            .with(|credentials| credentials.as_ref().map(|value| value.access_key.clone())),
-                        Some("keystone:test".to_owned())
-                    );
-                    let req = S3Request {
-                        input: (),
-                        method: Method::DELETE,
-                        uri: Uri::from_static("/owned-mutation-panic/object"),
-                        headers: HeaderMap::new(),
-                        extensions: Extensions::new(),
-                        credentials: None,
-                        region: None,
-                        service: None,
-                        trailing_headers: None,
-                    };
-                    let _helper = OperationHelper::new(&req, EventName::ObjectRemovedDelete, S3Operation::DeleteObject);
-                    panic!("injected mutation panic before reporting a commit");
-                })
-                .await
-            })
-            .await;
-        assert_eq!(result.expect_err("join failure").code(), &S3ErrorCode::InternalError);
-        probe.wait_for(1, 0).await;
-        let audits = probe.audits.lock().expect("audits");
-        assert_eq!(audits.len(), 1);
-        assert_eq!(audits[0].api.status.as_deref(), Some("failure"));
-        assert_eq!(audits[0].api.status_code, Some(500));
-        assert!(probe.events.lock().expect("events").is_empty());
-    }
-
-    #[cfg(feature = "diagnostic-read-version-caller")]
-    #[test]
-    fn diagnostic_background_tasks_keep_existing_entry_on_fallback_thread() {
-        use super::ecstore_diagnostic::{ReadVersionEntrySource, current_read_version_entry_source, with_read_version_entry};
-        use rustfs_io_metrics::s3_http_metrics::{
-            S3HttpRequestGuard, current_s3_http_operation_context, current_s3_http_operation_name, observe_s3_http_operation,
-            with_s3_http_operation_context,
-        };
-
-        assert!(tokio::runtime::Handle::try_current().is_err());
-        let mut request = S3HttpRequestGuard::new("DELETE");
-        let operation = request.in_scope(|| {
-            observe_s3_http_operation(S3Operation::DeleteObject);
-            current_s3_http_operation_context().expect("captured DELETE operation")
-        });
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let (tx, rx) = std::sync::mpsc::channel();
-        futures::executor::block_on(with_s3_http_operation_context(Some(operation), async {
-            with_read_version_entry(ReadVersionEntrySource::TierConfigReload, async {
-                super::spawn_background(async move {
-                    release_rx.await.expect("parent releases fallback work");
-                    tx.send((current_s3_http_operation_name(), current_read_version_entry_source()))
-                        .expect("fallback observer remains live");
-                });
-            })
-            .await;
-        }));
-        drop(request);
-        assert_eq!(current_read_version_entry_source(), None);
-        release_tx.send(()).expect("fallback work remains alive");
-        assert_eq!(
-            rx.recv_timeout(std::time::Duration::from_secs(5))
-                .expect("fallback thread completes"),
-            (Some("s3:DeleteObject"), Some(ReadVersionEntrySource::TierConfigReload))
-        );
-        assert_eq!(current_s3_http_operation_name(), None);
-    }
-
-    #[tokio::test]
-    async fn background_tasks_keep_operation_after_parent_scope_ends() {
-        use rustfs_io_metrics::s3_http_metrics::{S3HttpRequestGuard, current_s3_http_operation_name, observe_s3_http_operation};
-
-        for context in [None, Some(RequestContext::from_headers(&HeaderMap::new()))] {
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-            let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
-            let mut request = S3HttpRequestGuard::new("GET");
-            request.in_scope(|| {
-                observe_s3_http_operation(S3Operation::GetObject);
-                super::spawn_background_with_context(context, async move {
-                    release_rx.await.expect("parent releases detached task");
-                    completed_tx
-                        .send(current_s3_http_operation_name())
-                        .expect("receiver remains live");
-                });
-            });
-            drop(request);
-            assert_eq!(current_s3_http_operation_name(), None);
-            release_tx.send(()).expect("detached task remains live");
-            let observed = tokio::time::timeout(std::time::Duration::from_secs(5), completed_rx)
-                .await
-                .expect("detached completion deadline")
-                .expect("detached task sends operation");
-            assert_eq!(observed, Some("s3:GetObject"));
-        }
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        super::spawn_background_with_context(None, async move {
-            tx.send(current_s3_http_operation_name())
-                .expect("internal receiver remains live");
-        });
-        assert_eq!(rx.await.expect("internal task completes"), None);
-    }
-
-    #[test]
-    fn background_tasks_keep_operation_on_fallback_thread() {
-        use rustfs_io_metrics::s3_http_metrics::{S3HttpRequestGuard, current_s3_http_operation_name, observe_s3_http_operation};
-
-        assert!(tokio::runtime::Handle::try_current().is_err());
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut request = S3HttpRequestGuard::new("DELETE");
-        request.in_scope(|| {
-            observe_s3_http_operation(S3Operation::DeleteObject);
-            super::spawn_background_with_context(Some(RequestContext::from_headers(&HeaderMap::new())), async move {
-                release_rx.await.expect("parent releases fallback thread");
-                tx.send(current_s3_http_operation_name())
-                    .expect("fallback receiver remains live");
-            });
-        });
-        drop(request);
-        release_tx.send(()).expect("fallback task remains live");
-        assert_eq!(
-            rx.recv_timeout(std::time::Duration::from_secs(5))
-                .expect("fallback thread completes"),
-            Some("s3:DeleteObject")
-        );
-        assert_eq!(current_s3_http_operation_name(), None);
-    }
-
-    fn build_request<T>(input: T, method: Method, uri: Uri) -> S3Request<T> {
-        S3Request {
-            input,
-            method,
-            uri,
-            headers: HeaderMap::new(),
-            extensions: Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct SeenMetricsRecorder {
-        counters: Arc<Mutex<Vec<Key>>>,
-    }
-
-    impl SeenMetricsRecorder {
-        fn saw_counter_named(&self, name: &str) -> bool {
-            self.counters.lock().unwrap().iter().any(|key| key.name() == name)
-        }
-    }
-
-    impl metrics::Recorder for SeenMetricsRecorder {
-        fn describe_counter(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
-
-        fn describe_gauge(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
-
-        fn describe_histogram(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
-
-        fn register_counter(&self, key: &Key, _metadata: &Metadata<'_>) -> Counter {
-            self.counters.lock().unwrap().push(key.clone());
-            Counter::from_arc(Arc::new(NoopCounter))
-        }
-
-        fn register_gauge(&self, _key: &Key, _metadata: &Metadata<'_>) -> Gauge {
-            Gauge::from_arc(Arc::new(NoopGauge))
-        }
-
-        fn register_histogram(&self, _key: &Key, _metadata: &Metadata<'_>) -> Histogram {
-            Histogram::from_arc(Arc::new(NoopHistogram))
-        }
-    }
-
-    struct NoopCounter;
-
-    impl CounterFn for NoopCounter {
-        fn increment(&self, _value: u64) {}
-
-        fn absolute(&self, _value: u64) {}
-    }
-
-    struct NoopGauge;
-
-    impl GaugeFn for NoopGauge {
-        fn increment(&self, _value: f64) {}
-
-        fn decrement(&self, _value: f64) {}
-
-        fn set(&self, _value: f64) {}
-    }
-
-    struct NoopHistogram;
-
-    impl HistogramFn for NoopHistogram {
-        fn record(&self, _value: f64) {}
-    }
-
-    #[test]
-    fn operation_helper_uses_req_info_for_notification_context() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("true")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("input-bucket".to_string())
-                    .key("input-object".to_string())
-                    .build()
-                    .unwrap();
-                let mut req = build_request(input, Method::DELETE, Uri::from_static("/from-uri/ignored"));
-                req.headers.insert("host", HeaderValue::from_static("example.com"));
-                req.headers.insert("user-agent", HeaderValue::from_static("rustfs-test"));
-                req.extensions.insert(ReqInfo {
-                    cred: Some(Credentials {
-                        access_key: "notifyTag".to_string(),
-                        ..Default::default()
-                    }),
-                    bucket: Some("issue-2292-bucket".to_string()),
-                    object: Some("prefix/issue-2292.txt".to_string()),
-                    version_id: Some("version-123".to_string()),
-                    ..Default::default()
-                });
-
-                let helper = OperationHelper::new(&req, EventName::ObjectTaggingPut, S3Operation::PutObjectTagging);
-                let OperationHelper::Enabled(state) = &helper else {
-                    panic!("helper should be enabled when notify/audit switches are on");
-                };
-                let event_args = state.event_builder.clone().expect("event builder should exist").build();
-
-                assert_eq!(event_args.bucket_name, "issue-2292-bucket");
-                assert_eq!(event_args.object.bucket, "issue-2292-bucket");
-                assert_eq!(event_args.object.name, "prefix/issue-2292.txt");
-                assert_eq!(event_args.version_id, "version-123");
-                assert_eq!(event_args.req_params.get("principalId").map(String::as_str), Some("notifyTag"));
-            },
-        );
-    }
-
-    /// Operations without a notification event still produce an audit entry, and the
-    /// audit-only constructor never builds a notification event, even with notify on.
-    #[test]
-    fn audit_only_helper_audits_operations_without_a_notification_event() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("true")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                for (op, uri, expected_event) in [
-                    (S3Operation::UploadPart, "/audit-bucket/object.txt", EventName::AuditS3Operation),
-                    (S3Operation::UploadPartCopy, "/audit-bucket/object.txt", EventName::AuditS3Operation),
-                    (S3Operation::PutBucketPolicy, "/audit-bucket", EventName::AuditS3Operation),
-                    (S3Operation::PutBucketVersioning, "/audit-bucket", EventName::AuditS3Operation),
-                    (
-                        S3Operation::AbortMultipartUpload,
-                        "/audit-bucket/object.txt",
-                        EventName::ObjectRemovedAbortMultipartUpload,
-                    ),
-                ] {
-                    let input = DeleteObjectTaggingInput::builder()
-                        .bucket("audit-bucket".to_string())
-                        .key("object.txt".to_string())
-                        .build()
-                        .unwrap();
-                    let mut req = build_request(input, Method::PUT, Uri::from_static(uri));
-                    req.extensions.insert(ReqInfo {
-                        cred: Some(Credentials {
-                            access_key: "auditor".to_string(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    });
-
-                    let result = Ok(S3Response::new(DeleteObjectTaggingOutput::default()));
-                    let mut helper = OperationHelper::audit_only(&req, op).complete(&result);
-                    assert!(!helper.wants_object_info(), "{} must not build a notification event", op.as_str());
-                    assert!(helper.event_args().is_none(), "{} must not build a notification event", op.as_str());
-                    let OperationHelper::Enabled(state) = &mut helper else {
-                        panic!("helper should be enabled when the audit switch is on");
-                    };
-                    let entry = state.audit_builder.take().expect("audit builder should exist").build();
-                    assert_eq!(entry.event, expected_event, "{}", op.as_str());
-                    assert_eq!(entry.api.name.as_deref(), Some(op.as_str()));
-                    assert_eq!(entry.api.bucket.as_deref(), Some("audit-bucket"));
-                    assert_eq!(entry.api.status.as_deref(), Some("success"));
-                    assert_eq!(entry.access_key.as_deref(), Some("auditor"));
-                }
-            },
-        );
-    }
-
-    /// With audit off, the audit-only helper does no work: it is the disabled helper.
-    #[test]
-    fn audit_only_helper_is_disabled_when_audit_is_off() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("true")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("false")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("audit-bucket".to_string())
-                    .key("object.txt".to_string())
-                    .build()
-                    .unwrap();
-                let req = build_request(input, Method::PUT, Uri::from_static("/audit-bucket/object.txt"));
-                assert!(matches!(
-                    OperationHelper::audit_only(&req, S3Operation::UploadPart),
-                    OperationHelper::Disabled
-                ));
-            },
-        );
-    }
-
-    /// A failed audit-only operation is audited with a failure status, the error message and
-    /// the error's status code.
-    #[test]
-    fn audit_only_helper_records_failure_status_and_error() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("audit-bucket".to_string())
-                    .key("object.txt".to_string())
-                    .build()
-                    .unwrap();
-                let req = build_request(input, Method::PUT, Uri::from_static("/audit-bucket"));
-                let result: S3Result<S3Response<DeleteObjectTaggingOutput>> =
-                    Err(S3Error::with_message(S3ErrorCode::AccessDenied, "policy refused".to_string()));
-                let mut helper = OperationHelper::audit_only(&req, S3Operation::PutBucketPolicy).complete(&result);
-                let OperationHelper::Enabled(state) = &mut helper else {
-                    panic!("helper should be enabled when the audit switch is on");
-                };
-                let entry = state.audit_builder.take().expect("audit builder should exist").build();
-                assert_eq!(entry.api.status.as_deref(), Some("failure"));
-                assert_eq!(entry.api.status_code, Some(403));
-                assert_eq!(entry.error.as_deref(), Some("policy refused"));
-            },
-        );
-    }
-
-    /// A failed request is audited with its failure status, and the wrapper hands the
-    /// handler's result back unchanged.
-    #[tokio::test]
-    async fn audit_only_operation_returns_the_handler_result_unchanged() {
-        async_with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("true")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            async {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("audit-bucket".to_string())
-                    .key("object.txt".to_string())
-                    .build()
-                    .unwrap();
-                let req = build_request(input, Method::PUT, Uri::from_static("/audit-bucket"));
-                let err = super::audit_only_operation(req, S3Operation::PutBucketPolicy, |req| async move {
-                    assert_eq!(req.input.bucket, "audit-bucket");
-                    Err::<S3Response<DeleteObjectTaggingOutput>, _>(S3Error::new(S3ErrorCode::AccessDenied))
-                })
-                .await
-                .unwrap_err();
-                assert_eq!(*err.code(), S3ErrorCode::AccessDenied);
-            },
-        )
-        .await;
-    }
-
-    #[test]
-    fn operation_helper_audits_the_authenticated_request_identity() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                for (access_key, parent_user) in [
-                    (Some("testuser"), ""),
-                    (Some("rustfsadmin"), ""),
-                    (Some("service-account"), "testuser"),
-                    (Some("sts-session"), "testuser"),
-                    (None, ""),
-                    (Some(""), ""),
-                ] {
-                    let expected_access_key = access_key.filter(|key| !key.is_empty());
-                    for outcome in [None, Some(true), Some(false)] {
-                        let input = GetObjectInput::builder()
-                            .bucket("audit-bucket".to_string())
-                            .key("object.txt".to_string())
-                            .build()
-                            .expect("get object input should build");
-                        let mut req = build_request(input, Method::GET, Uri::from_static("/audit-bucket/object.txt"));
-                        req.extensions.insert(ReqInfo {
-                            cred: access_key.map(|key| Credentials {
-                                access_key: key.to_string(),
-                                secret_key: "audit-secret-must-not-leak".to_string(),
-                                session_token: "audit-token-must-not-leak".to_string(),
-                                parent_user: parent_user.to_string(),
-                                claims: match key {
-                                    "service-account" => Some(std::collections::HashMap::from([(
-                                        rustfs_credentials::IAM_POLICY_CLAIM_NAME_SA.to_string(),
-                                        serde_json::json!(rustfs_credentials::INHERITED_POLICY_TYPE),
-                                    )])),
-                                    "sts-session" => Some(std::collections::HashMap::from([(
-                                        "sessionPolicy".to_string(),
-                                        serde_json::json!("private-session-policy"),
-                                    )])),
-                                    _ => None,
-                                },
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        });
-                        let mut helper = OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject);
-                        if let Some(success) = outcome {
-                            let result = if success {
-                                Ok(S3Response::new(GetObjectOutput::default()))
-                            } else {
-                                Err(S3Error::new(S3ErrorCode::NoSuchKey))
-                            };
-                            helper = helper.complete(&result);
-                        }
-                        let OperationHelper::Enabled(state) = &mut helper else {
-                            panic!("helper should be enabled when the audit switch is on");
-                        };
-                        let entry = state.audit_builder.take().expect("audit builder should exist").build();
-                        assert_eq!(entry.access_key.as_deref(), expected_access_key);
-                        let json = serde_json::to_value(&entry).expect("audit entry should serialize");
-                        assert_eq!(json.get("accessKey").and_then(|key| key.as_str()), expected_access_key);
-                        let expected_parent_user = (!parent_user.is_empty()).then_some(parent_user);
-                        assert_eq!(entry.parent_user.as_deref(), expected_parent_user);
-                        assert_eq!(json.get("parentUser").and_then(|value| value.as_str()), expected_parent_user);
-                        assert!(!json.as_object().unwrap().contains_key("requestClaims"));
-                        let rendered = serde_json::to_string(&entry).expect("audit entry should serialize");
-                        assert!(!rendered.contains("audit-secret-must-not-leak"));
-                        assert!(!rendered.contains("audit-token-must-not-leak"));
-                        assert!(!rendered.contains("private-session-policy"));
-                    }
-                }
-            },
-        );
-    }
-
-    fn oidc_audit_credentials(issuer: Option<&str>) -> Credentials {
-        let mut claims = std::collections::HashMap::from([
-            ("sub".to_string(), serde_json::json!(" subject-9170 ")),
-            ("iss".to_string(), serde_json::json!("rustfs-oidc")),
-            ("oidc_provider".to_string(), serde_json::json!("default")),
-            ("email".to_string(), serde_json::json!("private@example.test")),
-            ("preferred_username".to_string(), serde_json::json!("private-user")),
-            ("groups".to_string(), serde_json::json!(["private-group"])),
-            ("roles".to_string(), serde_json::json!(["private-role"])),
-            ("policy".to_string(), serde_json::json!("private-policy")),
-            ("sessionPolicy".to_string(), serde_json::json!("private-encoded-policy")),
-            ("sessionPolicy-extracted".to_string(), serde_json::json!("private-decoded-policy")),
-            ("custom".to_string(), serde_json::json!({"token": "private-custom-token"})),
-        ]);
-        if let Some(issuer) = issuer {
-            claims.insert(rustfs_iam::sys::OIDC_ISSUER_CLAIM.to_string(), serde_json::json!(issuer));
-        }
-        Credentials {
-            access_key: "oidc-session".to_string(),
-            parent_user: "oidc-parent".to_string(),
-            secret_key: "audit-secret-must-not-leak".to_string(),
-            session_token: "audit-token-must-not-leak".to_string(),
-            claims: Some(claims),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn operation_helper_preserves_oidc_audit_identity_without_sensitive_claims() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                for issuer in [Some("https://idp-a.example.test"), Some("https://idp-b.example.test"), None] {
-                    for service_account in [false, true] {
-                        let mut credentials = oidc_audit_credentials(issuer);
-                        if service_account {
-                            credentials.access_key = "oidc-service-account".to_string();
-                            credentials.claims.as_mut().unwrap().insert(
-                                rustfs_credentials::IAM_POLICY_CLAIM_NAME_SA.to_string(),
-                                serde_json::json!(rustfs_credentials::INHERITED_POLICY_TYPE),
-                            );
-                        }
-                        let before = serde_json::to_value(&credentials).expect("credentials should serialize");
-                        let mut expected_claims = serde_json::json!({
-                            "sub": " subject-9170 ",
-                            "iss": "rustfs-oidc",
-                            "oidc_provider": "default"
-                        });
-                        if let Some(issuer) = issuer {
-                            expected_claims["x-rustfs-internal-oidc-issuer"] = serde_json::json!(issuer);
-                        }
-
-                        for outcome in [None, Some(true), Some(false)] {
-                            let mut req = build_request((), Method::GET, Uri::from_static("/audit-bucket/object.txt"));
-                            req.extensions.insert(ReqInfo {
-                                cred: Some(credentials.clone()),
-                                ..Default::default()
-                            });
-                            let mut helper = OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject);
-                            if let Some(success) = outcome {
-                                let result = if success {
-                                    Ok(S3Response::new(GetObjectOutput::default()))
-                                } else {
-                                    Err(S3Error::new(S3ErrorCode::NoSuchKey))
-                                };
-                                helper = helper.complete(&result);
-                            }
-                            let OperationHelper::Enabled(state) = &mut helper else {
-                                panic!("audit helper should be enabled");
-                            };
-                            let entry = state.audit_builder.take().expect("audit builder should exist").build();
-                            let json = serde_json::to_value(&entry).expect("audit entry should serialize");
-                            assert_eq!(json["accessKey"], credentials.access_key);
-                            assert_eq!(json["parentUser"], "oidc-parent");
-                            assert_eq!(json["requestClaims"], expected_claims);
-                            let rendered = serde_json::to_string(&entry).expect("audit entry should serialize");
-                            assert!(!rendered.contains("private-"));
-                            assert!(!rendered.contains("private@example.test"));
-                            assert!(!rendered.contains("audit-secret-must-not-leak"));
-                            assert!(!rendered.contains("audit-token-must-not-leak"));
-                            assert_eq!(
-                                serde_json::to_value(req.extensions.get::<ReqInfo>().unwrap().cred.as_ref().unwrap()).unwrap(),
-                                before
-                            );
-                        }
-                    }
-                }
-            },
-        );
-    }
-
-    #[test]
-    fn authorization_denial_preserves_oidc_audit_identity() {
-        use rustfs_policy::policy::action::{Action, S3Action};
-
-        let credentials = oidc_audit_credentials(Some("https://idp.example.test"));
-        let before = serde_json::to_value(&credentials).unwrap();
-        let mut req = build_request((), Method::GET, Uri::from_static("/audit-bucket/object.txt"));
-        req.extensions.insert(ReqInfo {
-            cred: Some(credentials),
-            ..Default::default()
-        });
-        let entry = super::authorization_denial_entry(
-            &req,
-            &Action::S3Action(S3Action::GetObjectAction),
-            "iam_explicit_deny",
-            super::DenialScope::Request,
-        );
-        let json = serde_json::to_value(entry).expect("denial should serialize");
-        assert_eq!(json["parentUser"], "oidc-parent");
-        assert_eq!(
-            json["requestClaims"],
-            serde_json::json!({
-                "sub": " subject-9170 ",
-                "iss": "rustfs-oidc",
-                "oidc_provider": "default",
-                "x-rustfs-internal-oidc-issuer": "https://idp.example.test"
-            })
-        );
-        assert_eq!(json["api"]["status_code"], 403);
-        assert_eq!(json["tags"]["denialReason"], "iam_explicit_deny");
-        let rendered = json.to_string();
-        assert!(!rendered.contains("private"));
-        assert!(!rendered.contains("audit-secret-must-not-leak"));
-        assert!(!rendered.contains("audit-token-must-not-leak"));
-        assert_eq!(
-            serde_json::to_value(req.extensions.get::<ReqInfo>().unwrap().cred.as_ref().unwrap()).unwrap(),
-            before
-        );
-    }
-
-    #[test]
-    fn request_audit_identity_omits_non_oidc_and_empty_claims() {
-        for (key, value, expected_oidc) in [
-            (rustfs_iam::sys::OIDC_ISSUER_CLAIM, serde_json::json!(""), true),
-            (rustfs_iam::sys::OIDC_ISSUER_CLAIM, serde_json::json!(["https://idp.example.test"]), true),
-            ("iss", serde_json::json!("other-session"), false),
-            ("sub", serde_json::json!(""), false),
-            ("oidc_provider", serde_json::Value::Null, false),
-        ] {
-            let mut credentials = oidc_audit_credentials(None);
-            credentials.claims.as_mut().unwrap().insert(key.to_string(), value);
-            let mut req = build_request((), Method::GET, Uri::from_static("/audit-bucket/object.txt"));
-            req.extensions.insert(ReqInfo {
-                cred: Some(credentials),
-                ..Default::default()
-            });
-            let entry = super::request_audit_builder(
-                &super::AuditRequestView::legacy(&req),
-                EventName::ObjectAccessedGet,
-                "GetObject",
-                rustfs_audit::ApiDetails::default(),
-                "audit-identity-boundary",
-            )
-            .build();
-            let json = serde_json::to_value(entry).expect("audit entry should serialize");
-            assert_eq!(json["parentUser"], "oidc-parent");
-            if expected_oidc {
-                assert_eq!(
-                    json["requestClaims"],
-                    serde_json::json!({"sub": " subject-9170 ", "iss": "rustfs-oidc", "oidc_provider": "default"})
-                );
-            } else {
-                assert!(!json.as_object().unwrap().contains_key("requestClaims"));
-            }
-        }
-    }
-
-    #[test]
-    fn operation_helper_audits_verified_client_addresses() {
-        use crate::shared_types::RemoteAddr;
-        use rustfs_trusted_proxies::{ClientInfo, ValidationMode};
-        use std::net::SocketAddr;
-
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let peer: SocketAddr = "192.0.2.10:54321".parse().unwrap();
-                let ipv6_peer: SocketAddr = "[2001:db8::10]:54321".parse().unwrap();
-                let proxied = ClientInfo::from_trusted_proxy(
-                    "198.51.100.20".parse().unwrap(),
-                    None,
-                    None,
-                    peer.ip(),
-                    1,
-                    ValidationMode::Strict,
-                    Vec::new(),
-                );
-                for (remote_addr, client_info, expected) in [
-                    (Some(RemoteAddr(peer)), None, "192.0.2.10"),
-                    (Some(RemoteAddr(ipv6_peer)), None, "2001:db8::10"),
-                    (Some(RemoteAddr(peer)), Some(proxied), "198.51.100.20"),
-                    (Some(RemoteAddr(peer)), Some(ClientInfo::direct(peer)), "192.0.2.10"),
-                    (None, None, ""),
-                ] {
-                    for spoofed in [false, true] {
-                        let input = GetObjectInput::builder()
-                            .bucket("audit-bucket".to_string())
-                            .key("object.txt".to_string())
-                            .build()
-                            .expect("get object input should build");
-                        let mut req = build_request(input, Method::GET, Uri::from_static("/audit-bucket/object.txt"));
-                        req.extensions.insert(remote_addr);
-                        if let Some(client_info) = client_info.as_ref() {
-                            req.extensions.insert(client_info.clone());
-                        }
-                        if spoofed {
-                            req.headers
-                                .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.99"));
-                            req.headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.98"));
-                        }
-                        let result = Ok(S3Response::new(GetObjectOutput::default()));
-                        let mut helper =
-                            OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject).complete(&result);
-                        let OperationHelper::Enabled(state) = &mut helper else {
-                            panic!("helper should be enabled when the audit switch is on");
-                        };
-                        let entry = state.audit_builder.take().expect("audit builder should exist").build();
-                        assert_eq!(entry.remote_host.as_deref(), Some(expected));
-                        let rendered = serde_json::to_value(&entry).expect("audit entry should serialize");
-                        assert_eq!(rendered["remotehost"], expected);
-                    }
-                }
-            },
-        );
-    }
-
-    #[test]
-    fn operation_helper_adds_objects_to_audit_details() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("test-bucket".to_string())
-                    .key("test-key".to_string())
-                    .build()
-                    .expect("delete object tagging input should build");
-                let req = build_request(input, Method::DELETE, Uri::from_static("/test-bucket"));
-                let objects = vec![
-                    ObjectVersion::new("first-key".to_string(), None),
-                    ObjectVersion::new("second-key".to_string(), Some("version-123".to_string())),
-                ];
-                let mut empty_helper = OperationHelper::new(&req, EventName::ObjectRemovedDelete, S3Operation::DeleteObjects)
-                    .audit_objects(Vec::new());
-                let OperationHelper::Enabled(empty_state) = &mut empty_helper else {
-                    panic!("helper should be enabled when the audit switch is on");
-                };
-                assert!(empty_state.api_builder.0.objects.is_none());
-                empty_state.audit_builder.take();
-
-                let result = Ok(S3Response::new(DeleteObjectTaggingOutput::default()));
-                let mut helper = OperationHelper::new(&req, EventName::ObjectRemovedDelete, S3Operation::DeleteObjects)
-                    .audit_objects(objects.clone())
-                    .complete(&result);
-
-                let OperationHelper::Enabled(state) = &mut helper else {
-                    panic!("helper should be enabled when the audit switch is on");
-                };
-                let audit_entry = state.audit_builder.take().expect("audit builder should exist").build();
-                assert_eq!(audit_entry.api.objects, Some(objects));
-            },
-        );
-    }
-
-    #[test]
-    fn operation_helper_initializes_audit_api_details_before_completion() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = GetObjectInput::builder()
-                    .bucket("audit-bucket".to_string())
-                    .key("missing/object.txt".to_string())
-                    .build()
-                    .expect("get object input should build");
-                let req = build_request(input, Method::GET, Uri::from_static("/audit-bucket/missing/object.txt"));
-                let mut helper = OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject);
-
-                let OperationHelper::Enabled(state) = &mut helper else {
-                    panic!("helper should be enabled when the audit switch is on");
-                };
-                let audit_entry = state.audit_builder.take().expect("audit builder should exist").build();
-
-                assert_eq!(audit_entry.api.name.as_deref(), Some("s3:GetObject"));
-                assert_eq!(audit_entry.api.bucket.as_deref(), Some("audit-bucket"));
-                assert_eq!(audit_entry.api.object.as_deref(), Some("missing/object.txt"));
-                assert!(audit_entry.api.status_code.is_none());
-            },
-        );
-    }
-
-    #[test]
-    fn operation_helper_complete_records_failed_status_code() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = GetObjectInput::builder()
-                    .bucket("audit-bucket".to_string())
-                    .key("missing/object.txt".to_string())
-                    .build()
-                    .expect("get object input should build");
-                let req = build_request(input, Method::GET, Uri::from_static("/audit-bucket/missing/object.txt"));
-                let result: Result<S3Response<GetObjectOutput>, S3Error> = Err(S3Error::new(S3ErrorCode::NoSuchKey));
-                let mut helper =
-                    OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject).complete(&result);
-
-                let OperationHelper::Enabled(state) = &mut helper else {
-                    panic!("helper should be enabled when the audit switch is on");
-                };
-                let audit_entry = state.audit_builder.take().expect("audit builder should exist").build();
-
-                assert_eq!(audit_entry.api.name.as_deref(), Some("s3:GetObject"));
-                assert_eq!(audit_entry.api.status.as_deref(), Some("failure"));
-                assert_eq!(audit_entry.api.status_code, Some(404));
-            },
-        );
-    }
-
-    #[test]
-    fn operation_helper_prioritizes_request_context_for_request_id() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("true")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("test-bucket".to_string())
-                    .key("test-key".to_string())
-                    .build()
-                    .unwrap();
-                let mut req = build_request(input, Method::DELETE, Uri::from_static("/test-bucket/test-key"));
-                req.headers.insert("host", HeaderValue::from_static("example.com"));
-                req.headers.insert("user-agent", HeaderValue::from_static("rustfs-test"));
-                req.headers
-                    .insert(REQUEST_ID_HEADER, HeaderValue::from_static("ingress-canonical-uuid"));
-                req.headers
-                    .insert("x-amz-request-id", HeaderValue::from_static("client-supplied-request-id"));
-
-                req.extensions.insert(RequestContext {
-                    request_id: "ingress-canonical-uuid".to_string(),
-                    x_amz_request_id: "client-supplied-request-id".to_string(),
-                    trace_id: None,
-                    span_id: None,
-                    start_time: std::time::Instant::now(),
-                });
-
-                req.extensions.insert(ReqInfo {
-                    bucket: Some("test-bucket".to_string()),
-                    object: Some("test-key".to_string()),
-                    ..Default::default()
-                });
-
-                let result = Ok(S3Response::new(DeleteObjectTaggingOutput::default()));
-                let mut helper =
-                    OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject).complete(&result);
-
-                // Verify the helper stored the RequestContext
-                let OperationHelper::Enabled(state) = &mut helper else {
-                    panic!("helper should be enabled when notify/audit switches are on");
-                };
-                assert_eq!(state.request_context.request_id, "ingress-canonical-uuid");
-                let audit_entry = state.audit_builder.take().expect("audit builder should exist").build();
-                assert_eq!(audit_entry.request_id.as_deref(), Some("ingress-canonical-uuid"));
-                let event_args = state.event_builder.clone().expect("event builder should exist").build();
-                assert_eq!(
-                    event_args.req_params.get(AMZ_REQUEST_ID).map(String::as_str),
-                    Some("client-supplied-request-id")
-                );
-                assert_eq!(
-                    event_args.resp_elements.get(AMZ_REQUEST_ID).map(String::as_str),
-                    Some("ingress-canonical-uuid")
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn operation_helper_reuses_generated_context_when_headers_absent() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("true")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("test-bucket".to_string())
-                    .key("test-key".to_string())
-                    .build()
-                    .unwrap();
-                let mut req = build_request(input, Method::DELETE, Uri::from_static("/test-bucket/test-key"));
-                req.headers.insert("host", HeaderValue::from_static("example.com"));
-                req.headers.insert("user-agent", HeaderValue::from_static("rustfs-test"));
-
-                // No RequestContext inserted
-                req.extensions.insert(ReqInfo {
-                    bucket: Some("test-bucket".to_string()),
-                    object: Some("test-key".to_string()),
-                    ..Default::default()
-                });
-
-                let helper = OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject);
-                let request_context = helper.request_context_or_from_request(&req);
-                let request_id = request_context.request_id;
-                assert!(uuid::Uuid::parse_str(&request_id).is_ok());
-                let result = Ok(S3Response::new(DeleteObjectTaggingOutput::default()));
-                let helper = helper.complete(&result);
-                let OperationHelper::Enabled(state) = &helper else {
-                    panic!("helper should be enabled when notify/audit switches are on");
-                };
-                assert_eq!(state.request_context.request_id, request_id);
-                let event_args = state.event_builder.clone().expect("event builder should exist").build();
-                assert!(!event_args.req_params.contains_key(AMZ_REQUEST_ID));
-                assert_eq!(
-                    event_args.resp_elements.get(AMZ_REQUEST_ID).map(String::as_str),
-                    Some(request_id.as_str())
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn operation_helper_returns_disabled_when_both_switches_off() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("false")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("test-bucket".to_string())
-                    .key("test-key".to_string())
-                    .build()
-                    .unwrap();
-                let mut req = build_request(input, Method::DELETE, Uri::from_static("/test-bucket/test-key"));
-                req.headers
-                    .insert(REQUEST_ID_HEADER, HeaderValue::from_static("client-request-id"));
-                req.extensions.insert(RequestContext {
-                    request_id: "server-request-id".to_string(),
-                    x_amz_request_id: "server-request-id".to_string(),
-                    trace_id: None,
-                    span_id: None,
-                    start_time: std::time::Instant::now(),
-                });
-                let helper = OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject);
-
-                assert!(matches!(&helper, OperationHelper::Disabled));
-                assert_eq!(helper.request_context_or_from_request(&req).request_id, "server-request-id");
-            },
-        );
-    }
-
-    /// SSE-KMS object metadata whose IV is missing, so unwrapping fails inside the
-    /// SSE layer without depending on a KMS service being reachable from a unit test.
-    fn unreadable_sse_kms_metadata() -> std::collections::HashMap<String, String> {
-        std::collections::HashMap::from([
-            ("x-amz-server-side-encryption".to_string(), "aws:kms".to_string()),
-            ("x-rustfs-encryption-key-id".to_string(), "finance-key".to_string()),
-            ("x-rustfs-encryption-key".to_string(), base64_simd::STANDARD.encode_to_string([7u8; 48])),
-            ("x-rustfs-encryption-algorithm".to_string(), "aws:kms".to_string()),
-        ])
-    }
-
-    #[tokio::test]
-    async fn operation_helper_attaches_the_sse_kms_summary_to_the_audit_entry() {
-        async_with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            async {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("finance".to_string())
-                    .key("ledger.csv".to_string())
-                    .build()
-                    .unwrap();
-                let mut req = build_request(input, Method::GET, Uri::from_static("/finance/ledger.csv"));
-                req.extensions.insert(RequestContext {
-                    request_id: "kms-tagged-request".to_string(),
-                    x_amz_request_id: "kms-tagged-request".to_string(),
-                    trace_id: None,
-                    span_id: None,
-                    start_time: std::time::Instant::now(),
-                });
-                req.extensions.insert(ReqInfo {
-                    cred: Some(Credentials {
-                        access_key: "analyst".to_string(),
-                        ..Default::default()
-                    }),
-                    bucket: Some("finance".to_string()),
-                    object: Some("ledger.csv".to_string()),
-                    ..Default::default()
-                });
-
-                let helper = OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject);
-
-                // Drive the real data path: the principal built from this request is
-                // what carries the audit slot into the SSE code.
-                let metadata = unreadable_sse_kms_metadata();
-                let principal =
-                    crate::storage::sse::SseKmsPrincipal::from_request(&req).expect("authenticated request has a principal");
-                crate::storage::sse::sse_decryption(crate::storage::sse::DecryptionRequest {
-                    bucket: "finance",
-                    key: "ledger.csv",
-                    metadata: &metadata,
-                    sse_customer_key: None,
-                    sse_customer_key_md5: None,
-                    principal: Some(&principal),
-                })
-                .await
-                .expect_err("metadata without an IV cannot be unwrapped");
-
-                let result = Ok(S3Response::new(DeleteObjectTaggingOutput::default()));
-                let mut helper = helper.complete(&result);
-                let OperationHelper::Enabled(state) = &mut helper else {
-                    panic!("helper should be enabled when the audit switch is on");
-                };
-                let entry = state.audit_builder.take().expect("audit builder should exist").build();
-                let tags = entry.tags.expect("a request that used KMS must carry its summary");
-
-                assert_eq!(tags.get("sseType").and_then(|value| value.as_str()), Some("SSE-KMS"));
-                assert_eq!(tags.get("kmsKeyId").and_then(|value| value.as_str()), Some("finance-key"));
-                assert_eq!(tags.get("kmsOutcome").and_then(|value| value.as_str()), Some("failure"));
-                assert!(tags.contains_key("kmsErrorClass"), "a failed KMS interaction must be classified");
-
-                let rendered = serde_json::to_string(&tags).expect("audit tags serialize");
-                assert!(
-                    !rendered.contains(&base64_simd::STANDARD.encode_to_string([7u8; 48])),
-                    "the audit entry must not carry the wrapped data key: {rendered}"
-                );
-            },
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn operation_helper_omits_kms_tags_for_requests_that_used_no_sse() {
-        async_with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("true")),
-            ],
-            async {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("finance".to_string())
-                    .key("plain.txt".to_string())
-                    .build()
-                    .unwrap();
-                let mut req = build_request(input, Method::GET, Uri::from_static("/finance/plain.txt"));
-                req.extensions.insert(RequestContext {
-                    request_id: "plain-request".to_string(),
-                    x_amz_request_id: "plain-request".to_string(),
-                    trace_id: None,
-                    span_id: None,
-                    start_time: std::time::Instant::now(),
-                });
-
-                let result = Ok(S3Response::new(DeleteObjectTaggingOutput::default()));
-                let mut helper =
-                    OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject).complete(&result);
-                let OperationHelper::Enabled(state) = &mut helper else {
-                    panic!("helper should be enabled when the audit switch is on");
-                };
-                let entry = state.audit_builder.take().expect("audit builder should exist").build();
-
-                assert!(
-                    entry.tags.is_none_or(|tags| tags.keys().all(|key| !key.starts_with("kms"))),
-                    "a request that never reached KMS must not be tagged as if it had"
-                );
-            },
-        )
-        .await;
-    }
-
-    #[test]
-    fn operation_helper_still_records_s3_ops_when_audit_and_notify_are_disabled() {
-        with_vars(
-            [
-                (rustfs_config::ENV_NOTIFY_ENABLE, Some("false")),
-                (rustfs_config::ENV_AUDIT_ENABLE, Some("false")),
-            ],
-            || {
-                refresh_notify_module_enabled();
-                refresh_audit_module_enabled();
-
-                let recorder = SeenMetricsRecorder::default();
-                let input = DeleteObjectTaggingInput::builder()
-                    .bucket("test-bucket".to_string())
-                    .key("test-key".to_string())
-                    .build()
-                    .unwrap();
-                let req = build_request(input, Method::DELETE, Uri::from_static("/test-bucket/test-key"));
-
-                metrics::with_local_recorder(&recorder, || {
-                    let helper = OperationHelper::new(&req, EventName::ObjectAccessedGet, S3Operation::GetObject);
-                    assert!(matches!(helper, OperationHelper::Disabled));
-                });
-
-                assert!(
-                    recorder.saw_counter_named("rustfs_s3_operations_total"),
-                    "S3 operation metrics should still be recorded when audit/notify are disabled"
-                );
-            },
-        );
-    }
-}
+#[path = "helper_test.rs"]
+mod tests;

@@ -14,12 +14,19 @@
 
 //! PutObject write path: body admission, eager commit, zero-copy tuning.
 
+use super::put_input::{PutObjectWriteInput, PutObjectWriteOutput};
+use super::request_body::UploadChunks;
 use super::*;
+use crate::app::RequestEnvelope;
+use crate::app::storage_api::object_usecase::contract::http::HTTPPreconditions;
 use futures::FutureExt;
+use rustfs_gateway_stream::Body as NativeBody;
+use rustfs_rio::SharedTrailerSource;
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, StdError};
 
-use crate::app::trailer_adapter::trailer_source;
-use crate::auth::{RUSTFS_MAX_CONTENT_LENGTH_QUERY, VerifiedPresignedRequest, parse_presigned_put_max_content_length};
+use crate::auth::{RUSTFS_MAX_CONTENT_LENGTH_QUERY, parse_presigned_put_max_content_length};
 use crate::error::UploadLimitExceeded;
+use http::HeaderName;
 static PUT_FAILURE_LOGS: rustfs_utils::LogThrottle = rustfs_utils::LogThrottle::new(5_000);
 
 #[cfg(test)]
@@ -114,22 +121,17 @@ fn resolve_put_object_authoritative_size(headers: &HeaderMap, content_length: Op
     let decoded_content_length = decoded_content_length_from_headers(headers)?;
     let aws_chunked = request_uses_aws_chunked(headers) || request_body_is_aws_chunked_framed(headers);
     let size = match (aws_chunked, decoded_content_length, content_length) {
-        (true, Some(decoded), _) => decoded,
+        (true, Some(decoded), _) => Some(decoded),
         // Declared aws-chunked without a streaming payload: the body is not framed (the auth
         // layer only de-frames STREAMING-* payloads, which always carry a decoded length), so
         // the wire Content-Length is the real object size.
-        (true, None, Some(raw)) if !request_body_is_aws_chunked_framed(headers) => raw,
-        (true, None, _) => return Err(s3_error!(UnexpectedContent)),
-        (false, _, Some(raw)) => raw,
-        (false, Some(decoded), None) => decoded,
-        (false, None, None) => return Err(s3_error!(UnexpectedContent)),
+        (true, None, raw) if !request_body_is_aws_chunked_framed(headers) => raw,
+        (true, None, _) => None,
+        (false, decoded, raw) => raw.or(decoded),
     };
 
-    if size < 0 {
-        return Err(s3_error!(UnexpectedContent));
-    }
-
-    Ok(size)
+    size.filter(|&size| size >= 0)
+        .ok_or_else(|| S3Error::with_default_message(S3ErrorCode::UnexpectedContent))
 }
 
 /// Reject a declared upload length above the single-request ceiling
@@ -137,7 +139,7 @@ fn resolve_put_object_authoritative_size(headers: &HeaderMap, content_length: Op
 ///
 /// Applies to `PutObject` and `UploadPart`. A negative or unknown length is
 /// left to the caller's existing validation.
-pub(crate) fn reject_oversize_single_upload(size: i64) -> S3Result<()> {
+pub(crate) fn reject_oversize_single_upload(size: i64) -> rustfs_s3_types::S3Result<()> {
     if u64::try_from(size).is_ok_and(|size| size > rustfs_config::MAX_SINGLE_PUT_OBJECT_SIZE) {
         return Err(S3Error::with_message(
             S3ErrorCode::EntityTooLarge,
@@ -160,14 +162,14 @@ pub(crate) fn put_object_body_read_timeout() -> Duration {
 
 /// Enforces a maximum size on the decoded request entity while preserving the
 /// streaming behavior of the underlying S3 body.
-struct MaxContentLengthStream {
-    inner: StreamingBlob,
+struct MaxContentLengthStream<S> {
+    inner: S,
     limit: u64,
     received: u64,
     exceeded: bool,
 }
 
-impl Stream for MaxContentLengthStream {
+impl<S: Stream<Item = Result<Bytes, StdError>> + Unpin> Stream for MaxContentLengthStream<S> {
     type Item = Result<Bytes, StdError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -196,17 +198,6 @@ impl Stream for MaxContentLengthStream {
         let remaining = usize::try_from(self.limit.saturating_sub(self.received)).unwrap_or(usize::MAX);
         let (lower, upper) = self.inner.size_hint();
         (lower.min(remaining), upper.map(|upper| upper.min(remaining)))
-    }
-}
-
-impl ByteStream for MaxContentLengthStream {
-    fn remaining_length(&self) -> RemainingLength {
-        let remaining = usize::try_from(self.limit.saturating_sub(self.received)).unwrap_or(usize::MAX);
-        let inner = self.inner.remaining_length();
-        inner
-            .exact()
-            .map(|exact| RemainingLength::new_exact(exact.min(remaining)))
-            .unwrap_or_else(RemainingLength::unknown)
     }
 }
 
@@ -533,7 +524,7 @@ fn select_put_path_with_concurrency(
 /// where the allocation cost is negligible (≤4KiB memcpy).
 const POOL_BYPASS_MAX_SIZE: usize = 4 * 1024;
 
-pub(super) async fn read_small_put_body_into<R, B>(body: &mut R, buf: &mut B, size: usize) -> S3Result<()>
+pub(super) async fn read_small_put_body_into<R, B>(body: &mut R, buf: &mut B, size: usize) -> rustfs_s3_types::S3Result<()>
 where
     R: AsyncRead + Unpin,
     B: bytes::BufMut,
@@ -546,7 +537,7 @@ where
             .await
             .map_err(ApiError::from)?;
         if read == 0 {
-            return Err(s3_error!(IncompleteBody));
+            return Err(rustfs_s3_types::s3_error!(IncompleteBody));
         }
         filled += read;
     }
@@ -556,13 +547,17 @@ where
         .await
         .map_err(ApiError::from)?;
     if extra_read != 0 {
-        return Err(s3_error!(UnexpectedContent));
+        return Err(rustfs_s3_types::s3_error!(UnexpectedContent));
     }
 
     Ok(())
 }
 
-async fn read_small_put_body_exact_pooled<R>(mut body: R, size: usize, pool: &BytesPool) -> S3Result<PooledBuffer>
+async fn read_small_put_body_exact_pooled<R>(
+    mut body: R,
+    size: usize,
+    pool: &BytesPool,
+) -> rustfs_s3_types::S3Result<PooledBuffer>
 where
     R: AsyncRead + Unpin,
 {
@@ -577,7 +572,7 @@ where
 /// Read small PUT body into a directly-allocated buffer, bypassing BytesPool.
 /// Used for objects ≤4KiB where pool contention under high concurrency
 /// outweighs the allocation cost.
-async fn read_small_put_body_exact_direct<R>(mut body: R, size: usize) -> S3Result<std::io::Cursor<Vec<u8>>>
+async fn read_small_put_body_exact_direct<R>(mut body: R, size: usize) -> rustfs_s3_types::S3Result<std::io::Cursor<Vec<u8>>>
 where
     R: AsyncRead + Unpin,
 {
@@ -586,7 +581,20 @@ where
     Ok(std::io::Cursor::new(buf))
 }
 
-async fn read_zero_copy_put_body_exact<S, E>(mut body: S, size: usize) -> S3Result<ChunkedBytesReader>
+// Frames retained by an eager reader or cache may outlive the next RDMA reservation.
+fn retained_put_frame(frame: Bytes, release_staging: bool) -> Bytes {
+    if release_staging {
+        Bytes::copy_from_slice(&frame)
+    } else {
+        frame
+    }
+}
+
+async fn read_zero_copy_put_body_exact<S, E>(
+    mut body: S,
+    size: usize,
+    registered_body: bool,
+) -> rustfs_s3_types::S3Result<ChunkedBytesReader>
 where
     S: futures::Stream<Item = std::result::Result<Bytes, E>> + Unpin,
     E: Into<StdError>,
@@ -596,25 +604,26 @@ where
 
     while filled < size {
         let Some(chunk) = body.next().await else {
-            return Err(s3_error!(IncompleteBody));
+            return Err(rustfs_s3_types::s3_error!(IncompleteBody));
         };
         let chunk = chunk.map_err(|err| ApiError::from(s3s_body_error_to_io(err.into())))?;
         if chunk.is_empty() {
             continue;
         }
         if filled.saturating_add(chunk.len()) > size {
-            return Err(s3_error!(UnexpectedContent));
+            return Err(rustfs_s3_types::s3_error!(UnexpectedContent));
         }
 
         rustfs_io_metrics::record_zero_copy_buffer_operation("put_chunk", chunk.len());
         filled += chunk.len();
-        chunks.push(chunk);
+        let release_staging = registered_body && chunk.len() < size;
+        chunks.push(retained_put_frame(chunk, release_staging));
     }
 
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|err| ApiError::from(s3s_body_error_to_io(err.into())))?;
         if !chunk.is_empty() {
-            return Err(s3_error!(UnexpectedContent));
+            return Err(rustfs_s3_types::s3_error!(UnexpectedContent));
         }
     }
 
@@ -724,21 +733,23 @@ async fn wait_for_put_post_store_test_hook(bucket: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn apply_put_request_metadata(
+pub(super) fn apply_put_request_metadata_native(
     metadata: &mut HashMap<String, String>,
     headers: &HeaderMap,
     object_name: &str,
-    cache_control: Option<CacheControl>,
-    content_disposition: Option<ContentDisposition>,
-    content_encoding: Option<ContentEncoding>,
-    content_language: Option<ContentLanguage>,
-    content_type: Option<ContentType>,
-    expires: Option<String>,
-    website_redirect_location: Option<WebsiteRedirectLocation>,
-    tagging: Option<TaggingHeader>,
-    storage_class: Option<StorageClass>,
+    content: PutObjectContentInput,
 ) -> S3Result<()> {
+    let PutObjectContentInput {
+        cache_control,
+        content_disposition,
+        content_encoding,
+        content_language,
+        content_type,
+        expires,
+        website_redirect_location,
+        tagging,
+        storage_class,
+    } = content;
     namespace_reserved_user_metadata(metadata);
     let expires = parse_expires_header(expires.as_deref())?;
     apply_standard_object_metadata(
@@ -762,15 +773,96 @@ pub(super) fn apply_put_request_metadata(
     Ok(())
 }
 
-pub(super) fn apply_put_request_object_lock_opts(
+/// Read the block-size hint from the raw request metadata without losing
+/// duplicate headers.  Once rollout is enabled and fleet-confirmed, multiple
+/// values or case-variant metadata names are rejected before the body is read.
+fn extract_ec_block_size_hint(headers: &HeaderMap, metadata: Option<&HashMap<String, String>>) -> S3Result<Option<String>> {
+    let enabled = rustfs_utils::get_env_bool(
+        rustfs_config::ENV_EC_BLOCK_SIZE_HINT_ENABLE,
+        rustfs_config::DEFAULT_EC_BLOCK_SIZE_HINT_ENABLE,
+    );
+    let fleet_confirmed = rustfs_utils::get_env_bool(
+        rustfs_config::ENV_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED,
+        rustfs_config::DEFAULT_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED,
+    );
+    let strict = enabled && fleet_confirmed;
+    let header_name = HeaderName::from_static("x-amz-meta-rustfs-ec-block-size-hint");
+    let raw_values = headers
+        .get_all(header_name)
+        .iter()
+        .map(|value| {
+            if strict {
+                value.to_str().map(str::to_owned).map_err(|_| {
+                    S3Error::with_message(
+                        S3ErrorCode::InvalidArgument,
+                        "rustfs-ec-block-size-hint must be ASCII decimal digits".to_string(),
+                    )
+                })
+            } else {
+                Ok(String::from_utf8_lossy(value.as_bytes()).into_owned())
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if strict && raw_values.len() > 1 {
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            "duplicate rustfs-ec-block-size-hint metadata is not allowed".to_string(),
+        ));
+    }
+
+    let metadata_values = metadata
+        .into_iter()
+        .flat_map(|entries| entries.iter())
+        .filter(|(key, _)| key.eq_ignore_ascii_case(EC_BLOCK_SIZE_HINT_METADATA_KEY))
+        .map(|(_, value)| value.clone())
+        .collect::<Vec<_>>();
+    if strict && metadata_values.len() > 1 {
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            "duplicate rustfs-ec-block-size-hint metadata is not allowed".to_string(),
+        ));
+    }
+
+    let hint = raw_values.into_iter().next().or_else(|| metadata_values.into_iter().next());
+    if strict && let Some(value) = hint.as_deref() {
+        resolve_ec_block_size_hint(Some(value), true, true, true).map_err(|error| {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, format!("invalid rustfs-ec-block-size-hint: {error}"))
+        })?;
+    }
+    Ok(hint)
+}
+
+fn ec_block_size_hint_write_eligible(
+    should_compress: bool,
+    server_side_encryption_requested: bool,
+    inbound_replication_put: bool,
+    opts: &ObjectOptions,
+) -> bool {
+    let shard_integrity_rollout =
+        rustfs_utils::get_env_bool(rustfs_config::ENV_SHARD_INTEGRITY_WRITE, rustfs_config::DEFAULT_SHARD_INTEGRITY_WRITE)
+            && rustfs_utils::get_env_bool(
+                rustfs_config::ENV_SHARD_INTEGRITY_FLEET_CONFIRMED,
+                rustfs_config::DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED,
+            );
+    !should_compress
+        && !server_side_encryption_requested
+        && !inbound_replication_put
+        && !opts.preserve_ciphertext
+        && !opts.data_movement
+        && opts.shard_integrity_write_mode.is_none()
+        && !shard_integrity_rollout
+}
+
+pub(super) fn apply_put_request_object_lock_opts_native(
     bucket: &str,
     object_lock_config_state: &metadata_sys::ObjectLockConfigState,
-    object_lock_legal_hold_status: Option<ObjectLockLegalHoldStatus>,
-    object_lock_mode: Option<ObjectLockMode>,
-    object_lock_retain_until_date: Option<Timestamp>,
+    object_lock_legal_hold_status: Option<String>,
+    object_lock_mode: Option<String>,
+    object_lock_retain_until_date: Option<time::OffsetDateTime>,
     opts: &mut ObjectOptions,
 ) -> S3Result<()> {
-    if let Some(eval_metadata) = build_put_like_object_lock_metadata(
+    if let Some(eval_metadata) = build_put_like_object_lock_metadata_native(
         bucket,
         object_lock_config_state,
         object_lock_legal_hold_status,
@@ -783,52 +875,159 @@ pub(super) fn apply_put_request_object_lock_opts(
     Ok(())
 }
 
-pub(super) fn is_sse_kms_requested(input: &PutObjectInput, headers: &HeaderMap) -> bool {
+/// Whether PUT bodies that fit the object data cache are inserted as they
+/// stream in (`RUSTFS_OBJECT_DATA_CACHE_FILL_ON_PUT`), read once.
+fn object_data_cache_fill_on_put_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        rustfs_utils::get_env_bool(
+            rustfs_config::ENV_OBJECT_DATA_CACHE_FILL_ON_PUT,
+            rustfs_config::DEFAULT_OBJECT_DATA_CACHE_FILL_ON_PUT,
+        )
+    })
+}
+
+/// Frames of a streaming PUT body kept for a cache fill after the commit.
+type PutBodyCacheCollector = Arc<Mutex<Vec<Bytes>>>;
+
+/// Decides whether this PUT keeps a copy of its plaintext body for the cache:
+/// fill-on-put must be on, the cache must accept fills, and the body must be
+/// plain (no compression, no ciphertext, no SSE request) and fit the entry
+/// limit. Bucket-default encryption is caught after the commit by the plan.
+fn put_body_cache_collector(
+    adapter: &ObjectDataCacheAdapter,
+    size: i64,
+    should_compress: bool,
+    ciphertext_passthrough: bool,
+    headers: &HeaderMap,
+) -> Option<PutBodyCacheCollector> {
+    if should_compress
+        || ciphertext_passthrough
+        || has_put_sse_request_headers(headers)
+        || !put_body_may_fill_cache(adapter, size)
+    {
+        return None;
+    }
+    Some(Arc::new(Mutex::new(Vec::new())))
+}
+
+/// Whether fill-on-put could keep this PUT's body (see
+/// [`put_body_cache_collector`]); when it cannot, the body is consumed and
+/// dropped with the request.
+fn put_body_may_fill_cache(adapter: &ObjectDataCacheAdapter, size: i64) -> bool {
+    object_data_cache_fill_on_put_enabled()
+        && !adapter.is_disabled()
+        && adapter.fill_enabled()
+        && u64::try_from(size).is_ok_and(|size| size > 0 && size <= adapter.fill_size_ceiling_bytes())
+}
+
+/// Joins the collected frames into one body when they add up to `size` bytes.
+fn collected_put_body(collector: &PutBodyCacheCollector, size: i64) -> Option<Bytes> {
+    let frames = std::mem::take(&mut *collector.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let total: usize = frames.iter().map(Bytes::len).sum();
+    if usize::try_from(size).ok() != Some(total) {
+        return None;
+    }
+    if frames.len() == 1 {
+        return frames.into_iter().next();
+    }
+    let mut body = BytesMut::with_capacity(total);
+    for frame in &frames {
+        body.extend_from_slice(frame);
+    }
+    Some(body.freeze())
+}
+
+/// Inserts the PUT body under the key the GET path would plan for the committed
+/// version, after the usual post-put invalidation.
+async fn fill_object_data_cache_after_put(
+    adapter: &ObjectDataCacheAdapter,
+    bucket: &str,
+    key: &str,
+    info: &ObjectInfo,
+    collector: &PutBodyCacheCollector,
+) {
+    let Some(body) = collected_put_body(collector, info.size) else {
+        debug!(
+            bucket,
+            key,
+            size = info.size,
+            "fill-on-put skipped: collected body does not match the committed size"
+        );
+        return;
+    };
+    let plan = build_get_object_body_cache_plan_for_revalidation(
+        adapter,
+        GetObjectBodyCacheRequest {
+            bucket,
+            key,
+            info,
+            response_content_length: info.size,
+            has_range: false,
+            part_number: None,
+            encryption_applied: false,
+        },
+    );
+    let result = fill_get_object_body_cache_from_buffered_body(adapter, &plan, &body).await;
+    debug!(bucket, key, size = info.size, ?result, "fill-on-put");
+}
+
+pub(super) fn is_sse_kms_requested(input: &PutObjectWriteInput, headers: &HeaderMap) -> bool {
     input
         .server_side_encryption
         .as_ref()
-        .is_some_and(|sse| sse.as_str().eq_ignore_ascii_case(ServerSideEncryption::AWS_KMS))
+        .is_some_and(|sse| sse.as_str().eq_ignore_ascii_case("aws:kms"))
         || input.ssekms_key_id.is_some()
         || headers
             .get(AMZ_SERVER_SIDE_ENCRYPTION)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case(ServerSideEncryption::AWS_KMS))
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("aws:kms"))
         || headers.contains_key(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID)
 }
 
-fn is_post_object_sse_kms_requested(input: &PutObjectInput, headers: &HeaderMap) -> bool {
+fn is_post_object_sse_kms_requested(input: &PutObjectWriteInput, headers: &HeaderMap) -> bool {
     is_sse_kms_requested(input, headers)
 }
 
+/// Returns true when raw request headers carry any `x-amz-server-side-encryption*`
+/// header. POST uploads sign form fields rather than HTTP headers, so wire SSE
+/// headers must be rejected instead of merged or silently downgraded to plaintext.
+pub(super) fn has_wire_sse_headers(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let name = name.as_str();
+        name == "x-amz-server-side-encryption" || name.starts_with("x-amz-server-side-encryption-")
+    })
+}
+
 /// Standard content headers and the tagging / storage-class values of a PUT
-/// that become object metadata through [`apply_put_request_metadata`].
+/// that become object metadata through [`apply_put_request_metadata_native`].
 pub(super) struct PutObjectContentInput {
-    pub(super) cache_control: Option<CacheControl>,
-    pub(super) content_disposition: Option<ContentDisposition>,
-    pub(super) content_encoding: Option<ContentEncoding>,
-    pub(super) content_language: Option<ContentLanguage>,
-    pub(super) content_type: Option<ContentType>,
+    pub(super) cache_control: Option<String>,
+    pub(super) content_disposition: Option<String>,
+    pub(super) content_encoding: Option<String>,
+    pub(super) content_language: Option<String>,
+    pub(super) content_type: Option<String>,
     pub(super) expires: Option<String>,
-    pub(super) website_redirect_location: Option<WebsiteRedirectLocation>,
-    pub(super) tagging: Option<TaggingHeader>,
-    pub(super) storage_class: Option<StorageClass>,
+    pub(super) website_redirect_location: Option<String>,
+    pub(super) tagging: Option<String>,
+    pub(super) storage_class: Option<String>,
 }
 
 /// Encryption inputs of a PUT after the S3 input/header merge.
 pub(super) struct PutObjectSseInput {
-    pub(super) server_side_encryption: Option<ServerSideEncryption>,
-    pub(super) ssekms_key_id: Option<SSEKMSKeyId>,
-    pub(super) sse_customer_algorithm: Option<SSECustomerAlgorithm>,
-    pub(super) sse_customer_key: Option<s3s::dto::SSECustomerKey>,
-    pub(super) sse_customer_key_md5: Option<SSECustomerKeyMD5>,
+    pub(super) server_side_encryption: Option<String>,
+    pub(super) ssekms_key_id: Option<String>,
+    pub(super) sse_customer_algorithm: Option<String>,
+    pub(super) sse_customer_key: Option<String>,
+    pub(super) sse_customer_key_md5: Option<String>,
 }
 
 /// Explicit Object Lock values of a PUT; all `None` means the bucket default
 /// retention decides.
 pub(super) struct PutObjectLockInput {
-    pub(super) legal_hold_status: Option<ObjectLockLegalHoldStatus>,
-    pub(super) mode: Option<ObjectLockMode>,
-    pub(super) retain_until_date: Option<Timestamp>,
+    pub(super) legal_hold_status: Option<String>,
+    pub(super) mode: Option<String>,
+    pub(super) retain_until_date: Option<time::OffsetDateTime>,
 }
 
 /// Expected body MD5 as the caller carries it. It is decoded at the same
@@ -843,12 +1042,21 @@ pub(super) enum PutObjectContentMd5 {
 
 /// Where a single-object write originates.
 pub(super) enum PutObjectOrigin<'a> {
+    Managed {
+        context: &'a super::managed::ManagedObjectContext,
+        principal: Box<SseKmsPrincipal>,
+        request_context: Option<crate::app::storage_api::context::RequestContext>,
+        lifecycle_guard: Option<Arc<crate::app::storage_api::managed::BucketIncarnationFenceGuard>>,
+        completion: Option<OperationHelper>,
+    },
     /// The S3 PutObject/PostObject handler: request-bound identity, the
     /// audit/notification chain and the bucket-generation guard installed by
     /// the access layer all come from the request.
     S3 {
-        req: &'a S3Request<PutObjectInput>,
+        req: &'a RequestEnvelope,
         event_name: EventName,
+        registered_body: bool,
+        replication_bypass_governance: bool,
     },
     /// A trusted in-process caller writing on the server's behalf. There is no
     /// request and no credential: managed-SSE authorization treats the write
@@ -859,21 +1067,33 @@ pub(super) enum PutObjectOrigin<'a> {
         emit_events: bool,
         preserve_delete_marker: bool,
         expected_bucket_incarnation_id: Option<Uuid>,
-        table_publication_guard: Option<table_catalog::TableCatalogLockGuard>,
+        table_publication_guard: Option<Box<table_catalog::TableCatalogLockGuard>>,
     },
 }
 
 impl PutObjectOrigin<'_> {
     fn replication_request_authorized(&self) -> bool {
         match self {
-            Self::S3 { req, .. } => replication_request_authorized(req),
+            Self::S3 { req, .. } => replication_request_authorized(*req),
             Self::Internal { .. } => false,
+            Self::Managed { .. } => false,
         }
     }
 
     fn apply_bucket_generation_guard(&self, bucket: &str, opts: &mut ObjectOptions) -> S3Result<()> {
         match self {
-            Self::S3 { req, .. } => apply_bucket_generation_guard(req, bucket, opts),
+            Self::S3 { req, .. } => apply_bucket_generation_guard(*req, bucket, opts),
+            Self::Managed {
+                context,
+                lifecycle_guard,
+                ..
+            } => {
+                opts.expected_bucket_incarnation_id = Some(context.access.bucket().incarnation().as_uuid());
+                if let Some(guard) = lifecycle_guard {
+                    guard.attach_to_object_options(opts);
+                }
+                Ok(())
+            }
             Self::Internal {
                 expected_bucket_incarnation_id,
                 ..
@@ -895,26 +1115,36 @@ impl PutObjectOrigin<'_> {
         }
     }
 
-    fn take_table_publication_guard(&mut self) -> Option<table_catalog::TableCatalogLockGuard> {
+    fn take_table_publication_guard(&mut self) -> Option<Box<table_catalog::TableCatalogLockGuard>> {
         match self {
             Self::Internal {
                 table_publication_guard, ..
             } => table_publication_guard.take(),
             Self::S3 { .. } => None,
+            Self::Managed { .. } => None,
         }
     }
 
     fn table_data_plane_publication_guards(&self) -> Option<TableDataPlanePublicationGuards> {
         match self {
-            Self::S3 { req, .. } => retained_table_data_plane_publication_guards(req),
+            Self::S3 { req, .. } => retained_table_data_plane_publication_guards(*req),
             Self::Internal { .. } => None,
+            Self::Managed { .. } => None,
+        }
+    }
+
+    fn take_managed_lifecycle_guard(&mut self) -> Option<Arc<crate::app::storage_api::managed::BucketIncarnationFenceGuard>> {
+        match self {
+            Self::Managed { lifecycle_guard, .. } => lifecycle_guard.take(),
+            _ => None,
         }
     }
 
     fn sse_principal(&self) -> Option<SseKmsPrincipal> {
         match self {
-            Self::S3 { req, .. } => SseKmsPrincipal::from_request(req),
+            Self::S3 { req, .. } => SseKmsPrincipal::from_request(*req),
             Self::Internal { .. } => None,
+            Self::Managed { principal, .. } => Some(principal.as_ref().clone()),
         }
     }
 }
@@ -932,12 +1162,18 @@ pub(super) struct PutObjectWriteRequest<'a> {
     pub(super) inbound_replication_put: bool,
     /// Request headers, or the object's content headers for an internal write.
     pub(super) headers: &'a HeaderMap,
+    pub(super) metadata_headers: &'a HeaderMap,
+    pub(super) checksum_headers: &'a HeaderMap,
     pub(super) query: Option<&'a str>,
-    pub(super) trailing_headers: Option<s3s::TrailingHeaders>,
+    pub(super) trailing_headers: Option<SharedTrailerSource>,
+    pub(super) max_content_length: Option<u64>,
     pub(super) version_id: Option<String>,
     pub(super) sse: PutObjectSseInput,
     /// User metadata keyed the way s3s delivers it (`x-amz-meta-` stripped).
     pub(super) user_metadata: HashMap<String, String>,
+    /// Raw client hint retained separately so the request metadata remains
+    /// ordinary user metadata and storage only receives a trusted marker.
+    pub(super) ec_block_size_hint: Option<String>,
     /// Internal `x-rustfs-internal-*` / `x-minio-internal-*` keys written
     /// verbatim onto the object; empty for S3 requests.
     pub(super) internal_metadata: HashMap<String, String>,
@@ -957,6 +1193,13 @@ pub(super) enum PutObjectCompletion {
 }
 
 impl PutObjectCompletion {
+    fn wants_object_info(&self) -> bool {
+        match self {
+            Self::S3(helper) => helper.wants_object_info(),
+            Self::Internal(event) => event.is_some(),
+        }
+    }
+
     fn object(self, obj_info: ObjectInfo) -> Self {
         match self {
             Self::S3(helper) => Self::S3(helper.object(obj_info)),
@@ -971,12 +1214,14 @@ impl PutObjectCompletion {
         }
     }
 
-    fn complete<T>(self, result: &S3Result<S3Response<T>>) -> Self {
+    fn complete<T>(self, result: &rustfs_s3_types::S3Result<T>, status: http::StatusCode, headers: &HeaderMap) -> Self {
         match self {
-            Self::S3(helper) => Self::S3(helper.complete(result)),
+            Self::S3(helper) => Self::S3(helper.complete_owned(result, status, headers)),
             Self::Internal(event) => {
-                if let Some(event) = event {
-                    event.complete(result);
+                if result.is_ok()
+                    && let Some(event) = event
+                {
+                    event.publish(headers);
                 }
                 Self::Internal(None)
             }
@@ -985,9 +1230,9 @@ impl PutObjectCompletion {
 }
 
 /// Record the failed completion and hand the error back to the caller.
-fn fail_put_object(completion: PutObjectCompletion, err: S3Error) -> S3Error {
-    let result: S3Result<S3Response<()>> = Err(err);
-    let _ = completion.complete(&result);
+fn fail_put_object(completion: PutObjectCompletion, err: rustfs_s3_types::S3Error) -> rustfs_s3_types::S3Error {
+    let result: rustfs_s3_types::S3Result<()> = Err(err);
+    let _ = completion.complete(&result, http::StatusCode::OK, &HeaderMap::new());
     match result {
         Err(err) => err,
         Ok(_) => unreachable!("failed PutObject completion carries an error"),
@@ -998,11 +1243,12 @@ fn fail_put_object(completion: PutObjectCompletion, err: S3Error) -> S3Error {
 pub(super) struct PutObjectCommitted {
     pub(super) obj_info: ObjectInfo,
     pub(super) put_versioned: bool,
-    pub(super) effective_sse: Option<ServerSideEncryption>,
-    pub(super) effective_kms_key_id: Option<SSEKMSKeyId>,
-    pub(super) sse_customer_algorithm: Option<SSECustomerAlgorithm>,
-    pub(super) sse_customer_key_md5: Option<SSECustomerKeyMD5>,
+    pub(super) effective_sse: Option<String>,
+    pub(super) effective_kms_key_id: Option<String>,
+    pub(super) sse_customer_algorithm: Option<String>,
+    pub(super) sse_customer_key_md5: Option<String>,
     pub(super) put_extra_checksum_headers: Vec<(&'static str, String)>,
+    pub(super) ec_block_size_hint_outcome: EcBlockSizeHintOutcome,
     completion: Option<PutObjectCompletion>,
     put_request_guard: PutObjectGuard,
     bucket: String,
@@ -1017,9 +1263,9 @@ pub(super) struct PutObjectCommitted {
 impl PutObjectCommitted {
     /// Publish the audit entry / creation event for `result`, record the
     /// request-level PutObject metrics and release the request guard.
-    pub(super) fn finish<T>(mut self, result: &S3Result<S3Response<T>>) {
+    pub(super) fn finish<T>(mut self, result: &rustfs_s3_types::S3Result<T>, status: http::StatusCode, headers: &HeaderMap) {
         if let Some(completion) = self.completion.take() {
-            let _ = completion.complete(result);
+            let _ = completion.complete(result, status, headers);
         }
     }
 }
@@ -1029,8 +1275,8 @@ impl Drop for PutObjectCommitted {
         // This value exists only after the owned storage operation succeeds.
         // A lost HTTP receiver must not discard the committed write's event.
         if let Some(completion) = self.completion.take() {
-            let result = Ok(S3Response::new(()));
-            let _ = completion.complete(&result);
+            let result = Ok(());
+            let _ = completion.complete(&result, http::StatusCode::OK, &HeaderMap::new());
         }
         rustfs_io_metrics::record_put_object(
             self.start_time.elapsed().as_millis() as f64,
@@ -1053,37 +1299,93 @@ impl Drop for PutObjectCommitted {
     }
 }
 
+#[inline(never)]
+fn apply_hoisted_put_headers(input: &mut PutObjectWriteInput, headers: &HeaderMap) -> S3Result<()> {
+    if input.storage_class.is_none() {
+        input.storage_class = super::shared::optional_header_string(headers, "x-amz-storage-class")?;
+    }
+    if input.tagging.is_none() {
+        input.tagging = super::shared::optional_header_string(headers, "x-amz-tagging")?;
+    }
+    if input.website_redirect_location.is_none() {
+        input.website_redirect_location = super::shared::optional_header_string(headers, "x-amz-website-redirect-location")?;
+    }
+    if input.object_lock_legal_hold_status.is_none() {
+        input.object_lock_legal_hold_status = super::shared::optional_header_string(headers, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)?;
+    }
+    if input.object_lock_mode.is_none() {
+        input.object_lock_mode = super::shared::optional_header_string(headers, AMZ_OBJECT_LOCK_MODE_LOWER)?;
+    }
+    if input.object_lock_retain_until_date.is_none() {
+        input.object_lock_retain_until_date = super::shared::optional_object_lock_retain_until_from_headers(headers)?;
+    }
+    if input.ssekms_key_id.is_none() {
+        input.ssekms_key_id = super::shared::optional_header_string(headers, "x-amz-server-side-encryption-aws-kms-key-id")?;
+    }
+    if input.checksum_crc32.is_none() {
+        input.checksum_crc32 = super::shared::optional_header_string(headers, "x-amz-checksum-crc32")?;
+    }
+    if input.checksum_crc32c.is_none() {
+        input.checksum_crc32c = super::shared::optional_header_string(headers, "x-amz-checksum-crc32c")?;
+    }
+    if input.checksum_sha1.is_none() {
+        input.checksum_sha1 = super::shared::optional_header_string(headers, "x-amz-checksum-sha1")?;
+    }
+    if input.checksum_sha256.is_none() {
+        input.checksum_sha256 = super::shared::optional_header_string(headers, "x-amz-checksum-sha256")?;
+    }
+    if input.checksum_crc64nvme.is_none() {
+        input.checksum_crc64nvme = super::shared::optional_header_string(headers, "x-amz-checksum-crc64nvme")?;
+    }
+    if input.checksum_algorithm.is_none() {
+        input.checksum_algorithm = match super::shared::optional_header_string(headers, "x-amz-sdk-checksum-algorithm")? {
+            Some(value) => Some(value),
+            None => super::shared::optional_header_string(headers, "x-amz-checksum-algorithm")?,
+        };
+    }
+    Ok(())
+}
+
 impl DefaultObjectUsecase {
     fn should_use_large_put_concurrency_tuning(size: i64) -> bool {
         size >= DEFAULT_PUT_LARGE_CONCURRENCY_TUNING_MIN_SIZE_BYTES
     }
 
-    fn put_object_execution_context(req: &S3Request<PutObjectInput>) -> (EventName, QuotaOperation, &'static str) {
-        if req.extensions.get::<PostObjectRequestMarker>().is_some() {
+    fn put_object_execution_context(req: &RequestEnvelope) -> (EventName, QuotaOperation, &'static str) {
+        if req.post_object().is_some() {
             (put_event_name_for_post_object(true), QuotaOperation::PostObject, "POST")
         } else {
             (put_event_name_for_post_object(false), QuotaOperation::PutObject, "PUT")
         }
     }
 
-    #[instrument(name = "execute_put_object", level = "info", skip(self, _fs, req))]
     #[hotpath::measure(impl_type = "DefaultObjectUsecase", future = true)]
-    pub async fn execute_put_object(&self, _fs: &FS, req: S3Request<PutObjectInput>) -> S3Result<S3Response<PutObjectOutput>> {
-        self.execute_put_object_boxed(_fs, req).await
+    pub(crate) async fn execute_put_object(
+        &self,
+        envelope: RequestEnvelope,
+        input: PutObjectWriteInput,
+    ) -> rustfs_s3_types::S3Result<PutObjectWriteOutput> {
+        Box::pin(self.execute_put_object_inner(envelope, input)).await
     }
 
-    fn execute_put_object_boxed<'a>(
-        &'a self,
-        _fs: &'a FS,
-        req: S3Request<PutObjectInput>,
-    ) -> impl std::future::Future<Output = S3Result<S3Response<PutObjectOutput>>> + Send + 'a {
-        Box::pin(self.execute_put_object_inner(_fs, req))
+    async fn replication_put_may_bypass_governance(envelope: &mut RequestEnvelope) -> S3Result<bool> {
+        let suppress_denial_log = std::mem::replace(&mut req_info_mut(envelope)?.suppress_denial_log, true);
+        let auth_res = authorize_request(envelope, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await;
+        req_info_mut(envelope)?.suppress_denial_log = suppress_denial_log;
+        match auth_res {
+            Ok(()) => Ok(true),
+            Err(err) if err.code() == &S3ErrorCode::AccessDenied => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
-    async fn execute_put_object_inner(&self, _fs: &FS, req: S3Request<PutObjectInput>) -> S3Result<S3Response<PutObjectOutput>> {
+    async fn execute_put_object_inner(
+        &self,
+        mut envelope: RequestEnvelope,
+        input: PutObjectWriteInput,
+    ) -> rustfs_s3_types::S3Result<PutObjectWriteOutput> {
         let start_time = std::time::Instant::now();
         let put_stage_metrics_enabled = rustfs_io_metrics::put_stage_metrics_enabled();
-        let mut req = req;
 
         let request_shape_stage_start = put_stage_metrics_enabled.then(Instant::now);
 
@@ -1095,54 +1397,86 @@ impl DefaultObjectUsecase {
         // this use case runs. Attribute that already-paid request prefix from
         // the request context without adding per-request work when stage
         // metrics are disabled.
-        if put_stage_metrics_enabled && let Some(context) = req.extensions.get::<request_context::RequestContext>() {
+        if put_stage_metrics_enabled && let Some(context) = envelope.request_context() {
             rustfs_io_metrics::record_put_object_stage_duration(
                 "request_ingress_to_context",
                 context.start_time.elapsed().as_secs_f64() * 1000.0,
             );
         }
 
-        let (event_name, quota_operation, request_method_name) = Self::put_object_execution_context(&req);
+        let (event_name, quota_operation, request_method_name) = Self::put_object_execution_context(&envelope);
         let max_content_length = parse_presigned_put_max_content_length(
-            &req.headers,
-            req.uri.query(),
-            req.extensions.get::<VerifiedPresignedRequest>().is_some(),
+            envelope.headers(),
+            envelope.uri().query(),
+            envelope.verified_presigned().is_some(),
         )?;
-        if req.extensions.get::<PostObjectRequestMarker>().is_some() && is_post_object_sse_kms_requested(&req.input, &req.headers)
-        {
-            return Err(s3_error!(NotImplemented, "SSE-KMS is not supported for POST object uploads"));
+        let is_post_object = envelope.post_object().is_some() || envelope.is_gateway_post();
+        let mut input = input;
+        if !is_post_object {
+            apply_hoisted_put_headers(&mut input, envelope.headers())?;
         }
-        if let Some(ref storage_class) = req.input.storage_class
+        if is_post_object && is_post_object_sse_kms_requested(&input, envelope.headers()) {
+            return Err(rustfs_s3_types::s3_error!(
+                NotImplemented,
+                "SSE-KMS is not supported for POST object uploads"
+            ));
+        }
+        if let Some(ref storage_class) = input.storage_class
             && !is_valid_storage_class(storage_class.as_str())
         {
-            return Err(s3_error!(InvalidStorageClass));
+            return Err(rustfs_s3_types::s3_error!(InvalidStorageClass));
         }
-        reject_non_wildcard_write_if_none_match(req.input.if_none_match.as_ref(), &req.headers)?;
+        reject_non_wildcard_write_if_none_match(input.specific_if_none_match, envelope.headers())?;
         // An authorized inbound replication PUT must store the replica verbatim.
         // Legacy snowball-extracted members may still carry the auto-extract
         // metadata, which replication replays as a header. Do not interpret that
         // historical user metadata as a request to untar the member again.
-        let inbound_replication_put = replication_request_authorized(&req)
-            && get_header(&req.headers, SUFFIX_SOURCE_REPLICATION_REQUEST).as_deref() == Some("true");
-        if max_content_length.is_some() && is_put_object_extract_requested(&req.headers) {
+        let inbound_replication_put = replication_request_authorized(&envelope)
+            && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_REQUEST).as_deref() == Some("true");
+        // A source lock timestamp header lets an inbound replication PUT update
+        // that lock category on an existing version (including when the
+        // matching `x-amz-object-lock-*` header is omitted). Require the same
+        // Object Lock permissions as the explicit lock headers, and quietly
+        // probe `s3:BypassGovernanceRetention` so weakening active GOVERNANCE
+        // retention requires explicit authorization rather than `s3:ReplicateObject`.
+        let mut replication_bypass_governance = false;
+        if inbound_replication_put {
+            if get_header(envelope.headers(), rustfs_utils::http::SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP).is_some() {
+                authorize_request(&mut envelope, Action::S3Action(S3Action::PutObjectLegalHoldAction)).await?;
+            }
+            if get_header(envelope.headers(), rustfs_utils::http::SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP).is_some() {
+                authorize_request(&mut envelope, Action::S3Action(S3Action::PutObjectRetentionAction)).await?;
+                replication_bypass_governance = Self::replication_put_may_bypass_governance(&mut envelope).await?;
+            }
+        }
+        if max_content_length.is_some() && is_put_object_extract_requested(envelope.headers()) {
             return Err(S3Error::with_message(
                 S3ErrorCode::InvalidRequest,
                 format!("{RUSTFS_MAX_CONTENT_LENGTH_QUERY} is not supported for archive extraction"),
             ));
         }
-        reject_veeam_sosapi_mutation(|| self.object_store(), req.input.bucket.as_str(), req.input.key.as_str()).await?;
-        if is_put_object_extract_requested(&req.headers) && !inbound_replication_put {
-            return Box::pin(self.execute_put_object_extract(req)).await;
+        reject_veeam_sosapi_mutation(|| self.object_store(), input.bucket.as_str(), input.key.as_str()).await?;
+        if is_put_object_extract_requested(envelope.headers()) && !inbound_replication_put {
+            return Box::pin(self.execute_put_object_extract_owned(envelope, input)).await;
         }
         // SSE-C ciphertext passthrough (authorized replication only): the body
         // is already ciphertext and must be stored verbatim — no compression,
         // no bucket-default encryption.
         let ciphertext_passthrough =
-            inbound_replication_put && rustfs_utils::http::ssec_transport_to_stored_metadata(&req.headers).is_some();
+            inbound_replication_put && rustfs_utils::http::ssec_transport_to_stored_metadata(envelope.headers()).is_some();
 
-        let input = std::mem::take(&mut req.input);
+        let trailing_headers = input.trailing_headers.clone();
+        let empty_metadata_headers = HeaderMap::new();
+        let metadata_headers = input.metadata_headers.as_ref().unwrap_or_else(|| {
+            if is_post_object {
+                &empty_metadata_headers
+            } else {
+                envelope.headers()
+            }
+        });
+        let checksum_headers = input.checksum_headers.as_ref().unwrap_or_else(|| envelope.headers());
 
-        let PutObjectInput {
+        let PutObjectWriteInput {
             body,
             bucket,
             cache_control,
@@ -1170,14 +1504,35 @@ impl DefaultObjectUsecase {
             ..
         } = input;
 
-        // Merge SSE-C params from headers (fallback when S3 layer does not populate input)
-        let (h_algo, h_key, h_md5) = extract_ssec_params_from_headers(&req.headers)?;
-        let sse_customer_algorithm = sse_customer_algorithm.or(h_algo);
-        let sse_customer_key = sse_customer_key.or(h_key);
-        let sse_customer_key_md5 = sse_customer_key_md5.or(h_md5);
+        // POST form uploads share the storage path but are a distinct S3
+        // operation.  The V1 hint is defined for direct PutObject only, so a
+        // POST field remains ordinary user metadata and never selects layout.
+        let ec_block_size_hint = if is_post_object {
+            None
+        } else {
+            extract_ec_block_size_hint(envelope.headers(), metadata.as_ref())?
+        };
 
-        // Merge server_side_encryption from headers (fallback when S3 layer does not populate input)
-        let server_side_encryption = server_side_encryption.or(extract_server_side_encryption_from_headers(&req.headers)?);
+        let (sse_customer_algorithm, sse_customer_key, sse_customer_key_md5, server_side_encryption) = if is_post_object {
+            if has_wire_sse_headers(envelope.headers()) {
+                return Err(rustfs_s3_types::s3_error!(
+                    AccessDenied,
+                    "POST encryption parameters must be supplied as form fields"
+                ));
+            }
+            (sse_customer_algorithm, sse_customer_key, sse_customer_key_md5, server_side_encryption)
+        } else {
+            // Merge SSE-C params from headers (fallback when S3 layer does not populate input)
+            let (h_algo, h_key, h_md5) = extract_ssec_params_from_headers(envelope.headers())?;
+            let sse_customer_algorithm = sse_customer_algorithm.or(h_algo);
+            let sse_customer_key = sse_customer_key.or(h_key);
+            let sse_customer_key_md5 = sse_customer_key_md5.or(h_md5);
+
+            // Merge server_side_encryption from headers (fallback when S3 layer does not populate input)
+            let server_side_encryption =
+                server_side_encryption.or(extract_server_side_encryption_from_headers(envelope.headers())?);
+            (sse_customer_algorithm, sse_customer_key, sse_customer_key_md5, server_side_encryption)
+        };
 
         // Validate object key
         validate_new_object_key(&key, request_method_name)?;
@@ -1186,25 +1541,31 @@ impl DefaultObjectUsecase {
         // Validate archive content encoding (reject when strict mode is enabled)
         validate_archive_content_encoding(
             &key,
-            req.headers.get("content-type").and_then(|value| value.to_str().ok()),
-            req.headers.get("content-encoding").and_then(|value| value.to_str().ok()),
+            metadata_headers.get("content-type").and_then(|value| value.to_str().ok()),
+            metadata_headers.get("content-encoding").and_then(|value| value.to_str().ok()),
         )?;
         rustfs_io_metrics::record_put_object_stage_duration_from("app_request_shape", request_shape_stage_start);
 
-        let Some(body) = body else { return Err(s3_error!(IncompleteBody)) };
-
-        let body = match max_content_length {
-            Some(limit) => StreamingBlob::new(MaxContentLengthStream {
-                inner: body,
-                limit,
-                received: 0,
-                exceeded: false,
-            }),
-            None => body,
+        // cuObject S3-over-RDMA PUT: an empty HTTP body plus `x-amz-rdma-token`
+        // means the bytes are read from the client's registered buffer; the
+        // token's buffer length is the object length.
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let (body, content_length, rdma_put) = match super::cuobject::rdma_token_for_request(envelope.headers()) {
+            Some(token) if content_length.unwrap_or(0) == 0 => {
+                let total = i64::try_from(token.buffer_len).map_err(|_| S3Error::new(S3ErrorCode::EntityTooLarge))?;
+                let (body, _) = super::cuobject::rdma_put_body(&bucket, &key, &token)?;
+                (Some(body), Some(total), Some(total))
+            }
+            _ => (body, content_length, None),
+        };
+        #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
+        let rdma_put: Option<i64> = None;
+        let Some(body) = body else {
+            return Err(rustfs_s3_types::s3_error!(IncompleteBody));
         };
 
         // Resolve the authoritative decoded/plain object length (rejecting negative/unknown) before anything else consumes it.
-        let size = resolve_put_object_authoritative_size(&req.headers, content_length)?;
+        let size = resolve_put_object_authoritative_size(envelope.headers(), content_length)?;
 
         // The streaming-body limit (s3s `put_object_max_size`) only fires once the
         // client has already streamed 5 GiB. The declared length is authoritative,
@@ -1225,9 +1586,12 @@ impl DefaultObjectUsecase {
             quota_operation,
             ciphertext_passthrough,
             inbound_replication_put,
-            headers: &req.headers,
-            query: req.uri.query(),
-            trailing_headers: req.trailing_headers.clone(),
+            headers: envelope.headers(),
+            metadata_headers,
+            checksum_headers,
+            query: envelope.uri().query(),
+            trailing_headers: trailing_headers.clone(),
+            max_content_length,
             version_id,
             sse: PutObjectSseInput {
                 server_side_encryption,
@@ -1237,6 +1601,7 @@ impl DefaultObjectUsecase {
                 sse_customer_key_md5,
             },
             user_metadata: metadata.unwrap_or_default(),
+            ec_block_size_hint,
             internal_metadata: HashMap::new(),
             content: PutObjectContentInput {
                 cache_control,
@@ -1256,14 +1621,32 @@ impl DefaultObjectUsecase {
             },
             content_md5: content_md5.map(PutObjectContentMd5::Base64),
             preserve_etag: None,
-            origin: PutObjectOrigin::S3 { req: &req, event_name },
+            origin: PutObjectOrigin::S3 {
+                req: &envelope,
+                event_name,
+                registered_body: rdma_put.is_some(),
+                replication_bypass_governance,
+            },
         };
-        let committed = self.put_object_core(write, body, start_time).await?;
+        #[cfg_attr(
+            not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")),
+            allow(unused_mut, reason = "mutated only by the cuObject RDMA branch")
+        )]
+        let mut committed = self.put_object_core(write, body, input.frame_trailers, start_time).await?;
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        if let Some(moved) = rdma_put {
+            committed
+                .put_extra_checksum_headers
+                .push((crate::app::object::cuobject::RDMA_REPLY_HEADER, "200".to_owned()));
+            committed
+                .put_extra_checksum_headers
+                .push((crate::app::object::cuobject::RDMA_BYTES_TRANSFERRED_HEADER, moved.to_string()));
+        }
 
         let raw_version = s3_response_version_id(committed.obj_info.version_id);
         let put_version = if committed.put_versioned { raw_version } else { None };
 
-        let e_tag = committed.obj_info.etag.clone().map(|etag| to_s3s_etag(&etag));
+        let e_tag = committed.obj_info.etag.clone();
 
         let expiration = resolve_put_object_expiration(&bucket, &committed.obj_info).await;
 
@@ -1274,13 +1657,9 @@ impl DefaultObjectUsecase {
             sha256: input.checksum_sha256,
             crc64nvme: input.checksum_crc64nvme,
         };
-        apply_trailing_checksums(
-            input.checksum_algorithm.as_ref().map(|a| a.as_str()),
-            &req.trailing_headers,
-            &mut checksums,
-        );
+        apply_trailing_checksums_native(input.checksum_algorithm.as_deref(), &trailing_headers, &mut checksums);
 
-        let output = PutObjectOutput {
+        let mut output = PutObjectWriteOutput {
             e_tag,
             server_side_encryption: committed
                 .effective_sse
@@ -1303,13 +1682,29 @@ impl DefaultObjectUsecase {
         // is decided by s3s PostObject serializer (success_action_status / redirect semantics).
 
         let response_build_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let mut response = S3Response::new(output);
         // Echo XXHash3/64/128 / SHA-512 checksums that s3s PutObjectOutput has no typed
         // field for (#1256).
-        inject_additional_checksum_headers(&mut response.headers, &committed.put_extra_checksum_headers);
+        inject_additional_checksum_headers(&mut output.headers, &committed.put_extra_checksum_headers);
+        if let Some(block_size) = committed.obj_info.effective_ec_block_size()
+            && let Ok(value) = HeaderValue::from_str(&block_size.to_string())
+        {
+            output.headers.insert(EC_BLOCK_SIZE_RESPONSE_HEADER, value);
+        }
+        if let Some(status) = committed.ec_block_size_hint_outcome.status_header() {
+            output
+                .headers
+                .insert(EC_BLOCK_SIZE_HINT_STATUS_HEADER, HeaderValue::from_static(status));
+        }
+        if let Some(reason) = committed.ec_block_size_hint_outcome.reason_header() {
+            output
+                .headers
+                .insert(EC_BLOCK_SIZE_HINT_REASON_HEADER, HeaderValue::from_static(reason));
+        }
         rustfs_io_metrics::record_put_object_stage_duration_from("app_response_build", response_build_stage_start);
-        let result = Ok(response);
-        committed.finish(&result);
+        let status = output.status.unwrap_or(http::StatusCode::OK);
+        let headers = output.headers.clone();
+        let result = Ok(output);
+        committed.finish(&result, status, &headers);
 
         result
     }
@@ -1320,12 +1715,23 @@ impl DefaultObjectUsecase {
     /// encrypting reader, the owned store commit, usage accounting,
     /// replication scheduling and the creation-event setup. The caller shapes
     /// the request before and builds its response after.
-    pub(super) async fn put_object_core(
+    pub(super) fn put_object_core<'a>(
+        &'a self,
+        write: PutObjectWriteRequest<'a>,
+        body: NativeBody,
+        frame_trailers: Option<Arc<super::native_body::FrameTrailers>>,
+        start_time: Instant,
+    ) -> futures::future::BoxFuture<'a, rustfs_s3_types::S3Result<PutObjectCommitted>> {
+        Box::pin(self.put_object_core_inner(write, body, frame_trailers, start_time))
+    }
+
+    async fn put_object_core_inner(
         &self,
         write: PutObjectWriteRequest<'_>,
-        body: StreamingBlob,
+        body: NativeBody,
+        frame_trailers: Option<Arc<super::native_body::FrameTrailers>>,
         start_time: Instant,
-    ) -> S3Result<PutObjectCommitted> {
+    ) -> rustfs_s3_types::S3Result<PutObjectCommitted> {
         let put_stage_metrics_enabled = rustfs_io_metrics::put_stage_metrics_enabled();
         let PutObjectWriteRequest {
             bucket,
@@ -1335,18 +1741,38 @@ impl DefaultObjectUsecase {
             ciphertext_passthrough,
             inbound_replication_put,
             headers,
+            metadata_headers,
+            checksum_headers,
             query,
             trailing_headers,
+            max_content_length,
             version_id,
             sse,
             user_metadata,
             internal_metadata,
+            ec_block_size_hint,
             content,
             object_lock,
             content_md5,
             preserve_etag,
             mut origin,
         } = write;
+        let (chunks, _) = super::native_body::BodyChunks::with_trailers(body, frame_trailers);
+        let body: UploadChunks = match max_content_length {
+            Some(limit) => Box::new(MaxContentLengthStream {
+                inner: chunks,
+                limit,
+                received: 0,
+                exceeded: false,
+            }),
+            None => Box::new(chunks),
+        };
+        // Objects without Content-MD5 take the bucket's ETag algorithm.
+        let etag_algorithm = if bucket_uses_xxh3_etag(&bucket) {
+            EtagAlgorithm::Xxh3
+        } else {
+            EtagAlgorithm::Md5
+        };
         let PutObjectSseInput {
             server_side_encryption,
             ssekms_key_id,
@@ -1360,15 +1786,14 @@ impl DefaultObjectUsecase {
         let (body, progress_control) = match &origin {
             PutObjectOrigin::S3 { req, .. } => {
                 let request_id = req
-                    .extensions
-                    .get::<request_context::RequestContext>()
+                    .request_context()
                     .map(|context| context.request_id.as_str())
                     .unwrap_or_default();
-                let (body, control) = if let Some(control) = req.extensions.get::<super::request_body::BodyReadControl>() {
+                let (body, control) = if let Some(control) = req.body_read_control() {
                     control.activate_upload(put_object_body_read_timeout(), &bucket, &key, request_id, size.max(0) as u64);
                     (body, control.clone())
                 } else {
-                    super::request_body::guard_upload_progress(
+                    super::request_body::guard_native_upload_progress(
                         body,
                         put_object_body_read_timeout(),
                         &bucket,
@@ -1377,9 +1802,10 @@ impl DefaultObjectUsecase {
                         size.max(0) as u64,
                     )
                 };
-                (super::request_body::demand_upload_body(body, control.clone()), Some(control))
+                (super::request_body::demand_native_upload(body, control.clone()), Some(control))
             }
             PutObjectOrigin::Internal { .. } => (body, None),
+            PutObjectOrigin::Managed { .. } => (body, None),
         };
 
         reject_veeam_sosapi_mutation(|| self.object_store(), bucket.as_str(), key.as_str()).await?;
@@ -1405,7 +1831,7 @@ impl DefaultObjectUsecase {
 
         let ingress_stage_start = put_stage_metrics_enabled.then(Instant::now);
         let should_compress =
-            is_disk_compressible(headers, &key) && size > MIN_DISK_COMPRESSIBLE_SIZE as i64 && !ciphertext_passthrough;
+            is_disk_compressible(metadata_headers, &key) && size > MIN_DISK_COMPRESSIBLE_SIZE as i64 && !ciphertext_passthrough;
 
         // Resolve the store through the request-bound server context
         // (backlog#1052 S6), not the process-global handle, so an embedded
@@ -1422,7 +1848,7 @@ impl DefaultObjectUsecase {
         let put_admission = match get_concurrency_manager()
             .admit_put_object(size)
             .await
-            .map_err(|_| s3_error!(InternalError, "foreground write admission closed"))?
+            .map_err(|_| rustfs_s3_types::s3_error!(InternalError, "foreground write admission closed"))?
         {
             ForegroundWriteAdmission::Disabled => None,
             ForegroundWriteAdmission::Admitted(permit) => {
@@ -1431,7 +1857,7 @@ impl DefaultObjectUsecase {
             }
             ForegroundWriteAdmission::Rejected => {
                 counter!("rustfs.put_object.foreground_admission.total", "result" => "rejected").increment(1);
-                return Err(s3_error!(
+                return Err(rustfs_s3_types::s3_error!(
                     SlowDown,
                     "foreground write concurrency limit reached, please reduce your request rate"
                 ));
@@ -1454,12 +1880,17 @@ impl DefaultObjectUsecase {
         };
 
         let sse_config_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let bucket_sse_config = load_bucket_default_sse_config(&bucket).await;
-        #[cfg(test)]
-        let bucket_sse_config = injected_put_storage_failure(PutStorageTestStage::DefaultSse)
-            .map_or(bucket_sse_config, |err| Err(ApiError::from(err).into()));
+        let bucket_sse_config = match &origin {
+            PutObjectOrigin::Managed { .. } => None,
+            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => {
+                let config = load_bucket_default_sse_config(&bucket).await;
+                #[cfg(test)]
+                let config = injected_put_storage_failure(PutStorageTestStage::DefaultSse)
+                    .map_or(config, |err| Err(ApiError::from(err).into()));
+                config?
+            }
+        };
         rustfs_io_metrics::record_put_object_stage_duration_from("app_sse_config_lookup", sse_config_stage_start);
-        let bucket_sse_config = bucket_sse_config?;
         debug!(
             target: "rustfs::app::object_usecase",
             component = "app",
@@ -1471,12 +1902,15 @@ impl DefaultObjectUsecase {
         );
 
         let original_sse = server_side_encryption.clone();
-        let (mut effective_sse, mut effective_kms_key_id) = resolve_bucket_default_sse(
-            bucket_sse_config.as_ref().map(|(config, _timestamp)| config),
-            server_side_encryption,
-            ssekms_key_id,
-            sse_customer_algorithm.is_some() || sse_customer_key.is_some() || sse_customer_key_md5.is_some(),
-        );
+        let (mut effective_sse, mut effective_kms_key_id) = match &origin {
+            PutObjectOrigin::Managed { .. } => (server_side_encryption, ssekms_key_id),
+            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => resolve_bucket_default_sse(
+                bucket_sse_config.as_ref().map(|(config, _timestamp)| config),
+                server_side_encryption,
+                ssekms_key_id,
+                sse_customer_algorithm.is_some() || sse_customer_key.is_some() || sse_customer_key_md5.is_some(),
+            ),
+        };
         debug!(
             target: "rustfs::app::object_usecase",
             component = "app",
@@ -1523,7 +1957,7 @@ impl DefaultObjectUsecase {
 
         // Validate SSE-C headers early: reject partial/invalid combinations per S3 spec
         validate_sse_headers_for_write(
-            effective_sse.as_ref(),
+            effective_sse.as_deref(),
             effective_kms_key_id.as_ref(),
             extract_ssekms_context_from_headers(headers)?.as_ref(),
             sse_customer_algorithm.as_ref(),
@@ -1537,22 +1971,15 @@ impl DefaultObjectUsecase {
             || object_lock.retain_until_date.is_some()
             || has_replication_retention_update(headers, inbound_replication_put);
         let object_lock_config_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let object_lock_config_state = load_bucket_object_lock_config_state(&bucket).await?;
+        let object_lock_config_state = match &origin {
+            // Managed admission verified persisted configuration under its retained lifecycle guard.
+            PutObjectOrigin::Managed { .. } => metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
+            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => {
+                load_bucket_object_lock_config_state(&bucket).await?
+            }
+        };
         rustfs_io_metrics::record_put_object_stage_duration_from("app_object_lock_config_lookup", object_lock_config_stage_start);
-        apply_put_request_metadata(
-            &mut metadata,
-            headers,
-            &key,
-            content.cache_control,
-            content.content_disposition,
-            content.content_encoding,
-            content.content_language,
-            content.content_type,
-            content.expires,
-            content.website_redirect_location,
-            content.tagging,
-            content.storage_class,
-        )?;
+        apply_put_request_metadata_native(&mut metadata, metadata_headers, &key, content)?;
         apply_bucket_default_lock_retention(
             &bucket,
             &object_lock_config_state,
@@ -1562,16 +1989,26 @@ impl DefaultObjectUsecase {
         metadata.extend(internal_metadata);
 
         let put_opts_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let mut opts: ObjectOptions = put_opts_with_replication_authorization(
-            &bucket,
-            &key,
-            version_id.clone(),
-            headers,
-            metadata.clone(),
-            origin.replication_request_authorized(),
-        )
-        .await
-        .map_err(ApiError::from)?;
+        let mut opts: ObjectOptions = match &origin {
+            PutObjectOrigin::Managed { .. } => ObjectOptions {
+                user_defined: metadata.clone(),
+                http_preconditions: Some(HTTPPreconditions {
+                    if_none_match: Some("*".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => put_opts_with_replication_authorization(
+                &bucket,
+                &key,
+                version_id.clone(),
+                headers,
+                metadata.clone(),
+                origin.replication_request_authorized(),
+            )
+            .await
+            .map_err(ApiError::from)?,
+        };
         // Keep the request awaiting the rename fan-out that owns its namespace guard.
         opts.write_completion = crate::app::storage_api::object_usecase::WriteCompletion::TailDrained;
         if let Some(etag) = preserve_etag {
@@ -1583,13 +2020,16 @@ impl DefaultObjectUsecase {
         {
             opts.preserve_delete_marker = *preserve_delete_marker;
         }
+        if matches!(origin, PutObjectOrigin::Managed { .. }) {
+            opts.preserve_delete_marker = true;
+        }
         if let Some(quota_check) = quota_check.as_ref() {
             apply_quota_admission(&mut opts, quota_check)?;
         }
         rustfs_io_metrics::record_put_object_stage_duration_from("app_put_opts_build", put_opts_stage_start);
         origin.apply_bucket_generation_guard(&bucket, &mut opts)?;
         origin.add_lock_loss_fence(&mut opts);
-        apply_put_request_object_lock_opts(
+        apply_put_request_object_lock_opts_native(
             &bucket,
             &object_lock_config_state,
             object_lock.legal_hold_status,
@@ -1597,6 +2037,31 @@ impl DefaultObjectUsecase {
             object_lock.retain_until_date,
             &mut opts,
         )?;
+        if matches!(
+            origin,
+            PutObjectOrigin::S3 {
+                replication_bypass_governance: true,
+                ..
+            }
+        ) {
+            opts.object_lock_retention =
+                Some(crate::app::storage_api::object_meta_usecase::contract::ObjectLockRetentionOptions {
+                    mode: None,
+                    retain_until: None,
+                    bypass_governance: true,
+                });
+        }
+        // A lockless cache bucket commits without distributed locks. Every feature
+        // those locks protect sends the PUT down the locked path instead.
+        if matches!(origin, PutObjectOrigin::S3 { .. })
+            && matches!(object_lock_config_state, metadata_sys::ObjectLockConfigState::ConfirmedAbsent)
+            && !quota_enabled
+            && !opts.versioned
+            && !opts.version_suspended
+            && version_id.is_none()
+        {
+            opts.use_lockless_cache_write(&bucket);
+        }
         let eager_put_commit_cancellation =
             (use_zero_copy_eager_put_path || use_empty_or_small_eager_put_path).then(tokio_util::sync::CancellationToken::new);
         opts.put_object_cancellation = eager_put_commit_cancellation.clone();
@@ -1688,21 +2153,39 @@ impl DefaultObjectUsecase {
         // Additional-checksum (XXHash3/64/128, SHA-512) values to echo on the PutObject
         // response (#1256); captured at want_checksum set points before opts is moved.
         let mut put_extra_checksum_headers: Vec<(&'static str, String)> = Vec::new();
+        let cache_adapter = self.object_data_cache();
+        // Skip fill-on-put for inbound replication PUTs: a replication write
+        // targeting an actively locked version commits metadata-only and
+        // preserves the existing payload on disk, so caching the incoming wire
+        // body under the preserved ETag/version would poison cache reads.
+        let fill_on_put_collector = if inbound_replication_put {
+            None
+        } else {
+            put_body_cache_collector(&cache_adapter, size, should_compress, ciphertext_passthrough, headers)
+        };
         let reader_prepare_stage_start = put_stage_metrics_enabled.then(Instant::now);
+        let registered_body = matches!(
+            origin,
+            PutObjectOrigin::S3 {
+                registered_body: true,
+                ..
+            }
+        );
         let mut reader = if should_compress {
             let compressed_reader_stage_start = put_stage_metrics_enabled.then(Instant::now);
             let body = tokio::io::BufReader::with_capacity(
                 buffer_size,
-                StreamReader::new(body.map(|f| f.map_err(s3s_body_error_to_io))),
+                upload_frame_reader(body.map(|f| f.map_err(s3s_body_error_to_io))),
             );
             let algorithm = CompressionAlgorithm::default();
             insert_str(&mut metadata, SUFFIX_COMPRESSION, compression_metadata_value(algorithm));
             insert_str(&mut metadata, SUFFIX_ACTUAL_SIZE, size.to_string());
 
             let mut hrd =
-                HashReader::from_stream(body, size, size, md5hex.take(), sha256hex.take(), false).map_err(ApiError::from)?;
+                HashReader::from_stream_with_etag(body, size, size, md5hex.take(), sha256hex.take(), false, etag_algorithm)
+                    .map_err(ApiError::from)?;
 
-            if let Err(err) = hrd.add_checksum(headers, trailer_source(trailing_headers.clone()), false) {
+            if let Err(err) = hrd.add_checksum(checksum_headers, trailing_headers.clone(), false) {
                 return Err(ApiError::from(err).into());
             }
 
@@ -1722,12 +2205,13 @@ impl DefaultObjectUsecase {
             if use_zero_copy_eager_put_path {
                 let zero_copy_start = std::time::Instant::now();
                 let eager_read_stage_start = put_stage_metrics_enabled.then(Instant::now);
-                let eager_body = read_zero_copy_put_body_exact(body, body_size as usize).await?;
+                let eager_body = read_zero_copy_put_body_exact(body, body_size as usize, registered_body).await?;
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_body_eager_read_zero_copy", eager_read_stage_start);
                 rustfs_io_metrics::record_zero_copy_write(body_size as usize, zero_copy_start.elapsed().as_secs_f64() * 1000.0);
                 let hash_reader_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let reader =
-                    HashReader::from_stream(eager_body, size, actual_size, md5hex, sha256hex, false).map_err(ApiError::from)?;
+                    HashReader::from_stream_with_etag(eager_body, size, actual_size, md5hex, sha256hex, false, etag_algorithm)
+                        .map_err(ApiError::from)?;
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     "app_hash_reader_setup_zero_copy",
                     hash_reader_stage_start,
@@ -1740,7 +2224,7 @@ impl DefaultObjectUsecase {
                     // for ≤4KiB is negligible cost.
                     let eager_read_stage_start = put_stage_metrics_enabled.then(Instant::now);
                     let eager_body = read_small_put_body_exact_direct(
-                        StreamReader::new(body.map(|f| f.map_err(s3s_body_error_to_io))),
+                        upload_frame_reader(body.map(|f| f.map_err(s3s_body_error_to_io))),
                         body_size as usize,
                     )
                     .await?;
@@ -1749,8 +2233,16 @@ impl DefaultObjectUsecase {
                         eager_read_stage_start,
                     );
                     let hash_reader_stage_start = put_stage_metrics_enabled.then(Instant::now);
-                    let reader = HashReader::from_stream(eager_body, size, actual_size, md5hex, sha256hex, false)
-                        .map_err(ApiError::from)?;
+                    let reader = HashReader::from_stream_with_etag(
+                        eager_body,
+                        size,
+                        actual_size,
+                        md5hex,
+                        sha256hex,
+                        false,
+                        etag_algorithm,
+                    )
+                    .map_err(ApiError::from)?;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         "app_hash_reader_setup_small_direct",
                         hash_reader_stage_start,
@@ -1760,7 +2252,7 @@ impl DefaultObjectUsecase {
                     let pool = get_concurrency_manager().bytes_pool();
                     let eager_read_stage_start = put_stage_metrics_enabled.then(Instant::now);
                     let eager_body = read_small_put_body_exact_pooled(
-                        StreamReader::new(body.map(|f| f.map_err(s3s_body_error_to_io))),
+                        upload_frame_reader(body.map(|f| f.map_err(s3s_body_error_to_io))),
                         body_size as usize,
                         pool.as_ref(),
                     )
@@ -1771,8 +2263,16 @@ impl DefaultObjectUsecase {
                     );
                     let hash_reader_stage_start = put_stage_metrics_enabled.then(Instant::now);
                     let eager_reader = PooledBufferReader::new(eager_body, body_size as usize);
-                    let reader = HashReader::from_stream(eager_reader, size, actual_size, md5hex, sha256hex, false)
-                        .map_err(ApiError::from)?;
+                    let reader = HashReader::from_stream_with_etag(
+                        eager_reader,
+                        size,
+                        actual_size,
+                        md5hex,
+                        sha256hex,
+                        false,
+                        etag_algorithm,
+                    )
+                    .map_err(ApiError::from)?;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         "app_hash_reader_setup_small_pooled",
                         hash_reader_stage_start,
@@ -1781,12 +2281,19 @@ impl DefaultObjectUsecase {
                 }
             } else {
                 let streaming_reader_stage_start = put_stage_metrics_enabled.then(Instant::now);
-                let body = tokio::io::BufReader::with_capacity(
-                    buffer_size,
-                    StreamReader::new(body.map(|f| f.map_err(s3s_body_error_to_io))),
-                );
-                let reader =
-                    HashReader::from_stream(body, size, actual_size, md5hex, sha256hex, false).map_err(ApiError::from)?;
+                let collector = fill_on_put_collector.clone();
+                let body = upload_frame_reader(body.map(move |f| {
+                    let f = f.map_err(s3s_body_error_to_io);
+                    if let (Some(collector), Ok(frame)) = (&collector, &f) {
+                        collector
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(retained_put_frame(frame.clone(), registered_body));
+                    }
+                    f
+                }));
+                let reader = HashReader::from_stream_with_etag(body, size, actual_size, md5hex, sha256hex, false, etag_algorithm)
+                    .map_err(ApiError::from)?;
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     "app_reader_prepare_streaming",
                     streaming_reader_stage_start,
@@ -1798,7 +2305,7 @@ impl DefaultObjectUsecase {
 
         if size >= 0 {
             let checksum_setup_stage_start = put_stage_metrics_enabled.then(Instant::now);
-            if let Err(err) = reader.add_checksum(headers, trailer_source(trailing_headers.clone()), false) {
+            if let Err(err) = reader.add_checksum(checksum_headers, trailing_headers.clone(), false) {
                 return Err(ApiError::from(err).into());
             }
 
@@ -1809,10 +2316,22 @@ impl DefaultObjectUsecase {
         rustfs_io_metrics::record_put_object_path(put_path);
         rustfs_io_metrics::record_put_object_stage_duration_from("ingress_prepare", ingress_stage_start);
 
-        let (mut completion, request_context) = match &origin {
-            PutObjectOrigin::S3 { req, event_name } => (
-                PutObjectCompletion::S3(OperationHelper::new(req, *event_name, S3Operation::PutObject)),
-                req.extensions.get::<request_context::RequestContext>().cloned(),
+        let (mut completion, request_context) = match &mut origin {
+            PutObjectOrigin::Managed {
+                request_context,
+                completion,
+                ..
+            } => (
+                PutObjectCompletion::S3(
+                    completion
+                        .take()
+                        .ok_or_else(|| rustfs_s3_types::s3_error!(InternalError, "managed completion owner is missing"))?,
+                ),
+                request_context.clone(),
+            ),
+            PutObjectOrigin::S3 { req, event_name, .. } => (
+                PutObjectCompletion::S3(OperationHelper::from_view(&req.audit_view(), *event_name, S3Operation::PutObject)),
+                req.request_context().cloned(),
             ),
             PutObjectOrigin::Internal {
                 principal_id,
@@ -1830,6 +2349,7 @@ impl DefaultObjectUsecase {
                         &key,
                         principal_id,
                     )
+                    .map(|event| event.with_bucket_incarnation(opts.expected_bucket_incarnation_id))
                 });
                 (PutObjectCompletion::Internal(event.flatten().map(Box::new)), Some(request_context))
             }
@@ -1856,14 +2376,22 @@ impl DefaultObjectUsecase {
         // explicit guard is required because prepare_sse_configuration inside
         // it falls back to the bucket default encryption config and would
         // double-encrypt the already-encrypted body.
-        let encryption_material = if opts.preserve_ciphertext {
-            None
-        } else {
-            match sse_encryption(encryption_request).await {
+        let encryption_material = match &origin {
+            PutObjectOrigin::Managed { context, .. } if context.encryption() == &ManagedEncryption::Unencrypted => None,
+            _ if opts.preserve_ciphertext => None,
+            _ => match sse_encryption(encryption_request).await {
                 Ok(material) => material,
                 Err(err) => return Err(fail_put_object(completion, err.into())),
-            }
+            },
         };
+        if matches!(&origin, PutObjectOrigin::Managed { context, .. } if context.encryption() != &ManagedEncryption::Unencrypted)
+            && encryption_material.is_none()
+        {
+            return Err(fail_put_object(
+                completion,
+                rustfs_s3_types::s3_error!(InternalError, "requested managed encryption material is unavailable"),
+            ));
+        }
 
         if let Some(material) = encryption_material {
             effective_sse = Some(material.server_side_encryption.clone());
@@ -1899,6 +2427,35 @@ impl DefaultObjectUsecase {
 
         let mt2 = metadata.clone();
         opts.user_defined.extend(metadata);
+        let ec_block_size_hint_resolution = resolve_ec_block_size_hint(
+            ec_block_size_hint.as_deref(),
+            rustfs_utils::get_env_bool(
+                rustfs_config::ENV_EC_BLOCK_SIZE_HINT_ENABLE,
+                rustfs_config::DEFAULT_EC_BLOCK_SIZE_HINT_ENABLE,
+            ),
+            rustfs_utils::get_env_bool(
+                rustfs_config::ENV_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED,
+                rustfs_config::DEFAULT_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED,
+            ),
+            ec_block_size_hint_write_eligible(should_compress, server_side_encryption_requested, inbound_replication_put, &opts),
+        )
+        .map_err(|err| {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, format!("invalid rustfs-ec-block-size-hint: {err}"))
+        })?;
+        // The historical 1 MiB layout is already the storage default.  Do not
+        // carry a redundant transient marker for that value: it only adds
+        // compatibility-metadata work to the hot PUT path.  The persisted
+        // FileInfo still records the authoritative block size and response
+        // projection remains unchanged.
+        if matches!(ec_block_size_hint_resolution.outcome, EcBlockSizeHintOutcome::Applied)
+            && ec_block_size_hint_resolution.effective_block_size != DEFAULT_EC_BLOCK_SIZE
+        {
+            rustfs_utils::http::metadata_compat::insert_str(
+                &mut opts.user_defined,
+                EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX,
+                ec_block_size_hint_resolution.effective_block_size.to_string(),
+            );
+        }
         let request_id = request_context
             .as_ref()
             .map(|ctx| ctx.request_id.clone())
@@ -1916,8 +2473,13 @@ impl DefaultObjectUsecase {
         rustfs_io_metrics::record_put_object_stage_duration_from("app_replication_decision", replication_decision_stage_start);
 
         if dsc.replicate_any() {
+            opts.drop_lockless_cache_write();
             insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_TIMESTAMP, jiff::Zoned::now().to_string());
+            insert_str(
+                &mut opts.user_defined,
+                SUFFIX_REPLICATION_TIMESTAMP,
+                jiff::ZonedDateTime::now().to_string(),
+            );
             insert_str(
                 &mut opts.user_defined,
                 SUFFIX_REPLICATION_STATUS,
@@ -1925,7 +2487,6 @@ impl DefaultObjectUsecase {
             );
         }
 
-        let cache_adapter = self.object_data_cache();
         let cache_invalidate_before_stage_start = put_stage_metrics_enabled.then(Instant::now);
         let _ = invalidate_object_data_cache_before_mutation(&cache_adapter, &bucket, &key).await;
         rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -1982,10 +2543,12 @@ impl DefaultObjectUsecase {
             let put_path = put_path.to_string();
             let put_admission = put_admission;
             let table_publication_guard = origin.take_table_publication_guard();
+            let managed_lifecycle_guard = origin.take_managed_lifecycle_guard();
             let table_data_plane_publication_guards = origin.table_data_plane_publication_guards();
             // Keep the large commit future off the request stack when propagating task-local context.
             Box::pin(async move {
                 let _table_publication_guard = table_publication_guard;
+                let _managed_lifecycle_guard = managed_lifecycle_guard;
                 let _table_data_plane_publication_guards = table_data_plane_publication_guards;
                 let _put_admission = put_admission;
                 let object_traffic_progress = object_traffic_health
@@ -2062,7 +2625,7 @@ impl DefaultObjectUsecase {
 
                 let post_store_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let transition_enqueue_stage_start = put_stage_metrics_enabled.then(Instant::now);
-                maybe_enqueue_transition_immediate(&obj_info, LcEventSrc::S3PutObject).await;
+                maybe_enqueue_transition_immediate(&obj_info, LcEventSrc::S3PutObject, opts.expected_bucket_incarnation_id).await;
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     "app_post_store_transition_enqueue",
                     transition_enqueue_stage_start,
@@ -2070,6 +2633,9 @@ impl DefaultObjectUsecase {
 
                 let cache_invalidate_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let _ = invalidate_object_data_cache_after_put_success(&cache_adapter, &bucket, &key).await;
+                if let Some(collector) = fill_on_put_collector.as_ref() {
+                    fill_object_data_cache_after_put(&cache_adapter, &bucket, &key, &obj_info, collector).await;
+                }
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     "app_post_store_data_cache_invalidate",
                     cache_invalidate_stage_start,
@@ -2120,7 +2686,7 @@ impl DefaultObjectUsecase {
 
                 if dsc.replicate_any() {
                     let replication_schedule_stage_start = put_stage_metrics_enabled.then(Instant::now);
-                    schedule_object_replication(obj_info.clone(), store, dsc).await;
+                    schedule_object_replication(obj_info.clone(), store, dsc, opts.expected_bucket_incarnation_id).await;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         "app_post_store_replication_schedule",
                         replication_schedule_stage_start,
@@ -2158,7 +2724,12 @@ impl DefaultObjectUsecase {
             rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
             put_commit_future,
         );
+        let commit_owner_submit_started = rustfs_io_metrics::put_stage_timer();
         let put_commit = spawn_traced_join(async move {
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_APP_PUT_COMMIT_OWNER_SUBMIT_TO_START,
+                commit_owner_submit_started,
+            );
             let commit_stage_start = put_stage_metrics_enabled.then(Instant::now);
             let result = std::panic::AssertUnwindSafe(put_commit_future).catch_unwind().await;
             rustfs_io_metrics::record_put_object_stage_duration_from("store_commit", commit_stage_start);
@@ -2172,13 +2743,15 @@ impl DefaultObjectUsecase {
                     put_request_guard.finish_err();
                     return Err(fail_put_object(
                         completion,
-                        s3_error!(InternalError, "put object commit owner task panicked"),
+                        rustfs_s3_types::s3_error!(InternalError, "put object commit owner task panicked"),
                     ));
                 }
             };
-            completion = completion.object(obj_info.clone());
-            if let Some(version_id) = obj_info.version_id {
-                completion = completion.version_id(version_id.to_string());
+            if completion.wants_object_info() {
+                completion = completion.object(obj_info.clone());
+                if let Some(version_id) = obj_info.version_id {
+                    completion = completion.version_id(version_id.to_string());
+                }
             }
             Ok(PutObjectCommitted {
                 obj_info,
@@ -2188,6 +2761,7 @@ impl DefaultObjectUsecase {
                 sse_customer_algorithm,
                 sse_customer_key_md5,
                 put_extra_checksum_headers,
+                ec_block_size_hint_outcome: ec_block_size_hint_resolution.outcome,
                 completion: Some(completion),
                 put_request_guard,
                 bucket,
@@ -2206,7 +2780,7 @@ impl DefaultObjectUsecase {
         } else {
             put_commit.await
         };
-        result.map_err(|_| s3_error!(InternalError, "put object commit owner task failed"))?
+        result.map_err(|_| rustfs_s3_types::s3_error!(InternalError, "put object commit owner task failed"))?
     }
 }
 
@@ -2235,9 +2809,68 @@ fn passthrough_compressed_actual_size(user_defined: &HashMap<String, String>) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn collected_put_body_joins_frames_only_when_they_match_the_size() {
+        let collector: super::PutBodyCacheCollector =
+            Arc::new(Mutex::new(vec![Bytes::from_static(b"he"), Bytes::from_static(b"llo")]));
+        assert_eq!(super::collected_put_body(&collector, 5).as_deref(), Some(&b"hello"[..]));
+        let collector: super::PutBodyCacheCollector = Arc::new(Mutex::new(vec![Bytes::from_static(b"hello")]));
+        assert!(super::collected_put_body(&collector, 4).is_none(), "a size mismatch must not fill");
+        let collector: super::PutBodyCacheCollector = Arc::new(Mutex::new(vec![Bytes::from_static(b"hello")]));
+        assert_eq!(super::collected_put_body(&collector, 5).as_deref(), Some(&b"hello"[..]));
+        assert!(collector.lock().unwrap().is_empty(), "frames are released after the join");
+    }
+
     use super::*;
+    use crate::app::test_seams::{
+        get_envelope, get_object_gateway, get_object_input, head_envelope, head_object_input, read_get_body,
+    };
     use futures::StreamExt;
     use http::{HeaderMap, HeaderName, HeaderValue, Method};
+    use rustfs_gateway_types::SseCustomerKey;
+    use rustfs_s3_types::S3ErrorCode as OwnedS3ErrorCode;
+
+    fn write_envelope(method: Method, uri: http::Uri, headers: HeaderMap, mut extensions: http::Extensions) -> RequestEnvelope {
+        if method == Method::POST {
+            extensions.insert(PostObjectRequestMarker);
+        }
+        RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method,
+                uri,
+                headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        )
+    }
+
+    fn method_only_put_envelope() -> RequestEnvelope {
+        write_envelope(Method::PUT, http::Uri::from_static("/"), HeaderMap::new(), http::Extensions::new())
+    }
+
+    fn put_bytes(bucket: String, key: &str, bytes: Bytes) -> PutObjectWriteInput {
+        PutObjectWriteInput {
+            bucket,
+            key: key.to_owned(),
+            content_length: Some(i64::try_from(bytes.len()).expect("test payload length must fit i64")),
+            body: Some(NativeBody::from_bytes(bytes)),
+            ..Default::default()
+        }
+    }
+
+    async fn put_method_only(usecase: &DefaultObjectUsecase, input: PutObjectWriteInput) -> S3Result<PutObjectWriteOutput> {
+        Box::pin(usecase.execute_put_object(method_only_put_envelope(), input)).await
+    }
+
+    async fn put_extract_method_only(
+        usecase: &DefaultObjectUsecase,
+        input: PutObjectWriteInput,
+    ) -> S3Result<PutObjectWriteOutput> {
+        Box::pin(usecase.execute_put_object_extract_owned(method_only_put_envelope(), input)).await
+    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -2252,18 +2885,11 @@ mod tests {
             .await
             .expect("create PUT completion bucket");
         let payload = Bytes::from_static(b"readable after PUT acknowledgement");
-        let input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key("object".to_owned())
-            .content_length(Some(i64::try_from(payload.len()).expect("small payload length")))
-            .body(Some(StreamingBlob::from_bytes(payload.clone())))
-            .build()
-            .expect("PUT completion request");
+        let input = put_bytes(bucket.clone(), "object", payload.clone());
         let usecase = DefaultObjectUsecase::with_context(Some(context));
-        let fs = FS::new();
         let (response, observed) = PUT_STORAGE_TEST_COMPLETION
             .scope(std::cell::Cell::new(None), async {
-                let response = Box::pin(usecase.execute_put_object(&fs, build_request(input, Method::PUT))).await;
+                let response = Box::pin(put_method_only(&usecase, input)).await;
                 (response, PUT_STORAGE_TEST_COMPLETION.with(std::cell::Cell::get))
             })
             .await;
@@ -2274,6 +2900,97 @@ mod tests {
             .await
             .expect("acknowledged PUT metadata remains readable");
         assert_eq!(object.size, i64::try_from(payload.len()).expect("small payload length"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    /// The PutObject use cases count nothing: the gateway's dispatch counts each request once before
+    /// the use case runs (`GatewayBackend::serve`), so a count here would count it twice.
+    fn owned_put_entry_points_never_count_the_operation() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+
+        fn put_count(snapshotter: &Snapshotter, total: &mut u64) -> u64 {
+            // DebuggingRecorder drains counters on each snapshot.
+            *total += snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter_map(|(key, _, _, value)| {
+                    if key.key().name() == "rustfs_s3_operations_total"
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "op" && label.value() == S3Operation::PutObject.as_str())
+                    {
+                        match value {
+                            DebugValue::Counter(count) => Some(count),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .sum::<u64>();
+            *total
+        }
+
+        fn official_count() -> u64 {
+            rustfs_io_metrics::s3_op_metrics_snapshot()
+                .into_iter()
+                .find(|row| row.op == S3Operation::PutObject.as_str())
+                .map_or(0, |row| row.total)
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (store, context) = runtime.block_on(Box::pin(real_store_test_context()));
+        let bucket = format!("put-count-{}", Uuid::new_v4());
+        runtime
+            .block_on(Box::pin(store.make_bucket(&bucket, &MakeBucketOptions::default())))
+            .expect("count test bucket");
+        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let input = |invalid_class: bool| PutObjectWriteInput {
+            storage_class: invalid_class.then(|| "INVALID".to_owned()),
+            ..put_bytes(bucket.clone(), "counted", Bytes::from_static(b"count"))
+        };
+        let baseline = official_count();
+        let mut observed = 0;
+        metrics::with_local_recorder(&recorder, || {
+            drop(put_method_only(&usecase, input(false)));
+            assert_eq!(put_count(&snapshotter, &mut observed), 0, "constructing a future does not count a PUT");
+            assert_eq!(official_count() - baseline, 0, "official operation total");
+            let error = runtime
+                .block_on(Box::pin(put_method_only(&usecase, input(true))))
+                .expect_err("invalid class");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidStorageClass);
+            assert_eq!(put_count(&snapshotter, &mut observed), 0, "the use case does not count a refused PUT");
+            assert_eq!(official_count() - baseline, 0, "official operation total");
+            runtime
+                .block_on(Box::pin(put_method_only(&usecase, input(false))))
+                .expect("successful PUT");
+            assert_eq!(put_count(&snapshotter, &mut observed), 0, "the use case does not count an accepted PUT");
+            assert_eq!(official_count() - baseline, 0, "official operation total");
+            let input = PutObjectWriteInput {
+                bucket: bucket.clone(),
+                key: "archive.tar".to_owned(),
+                ..Default::default()
+            };
+            let error = runtime
+                .block_on(Box::pin(put_extract_method_only(&usecase, input)))
+                .expect_err("missing archive body");
+            assert_eq!(error.code(), &S3ErrorCode::IncompleteBody);
+            assert_eq!(
+                put_count(&snapshotter, &mut observed),
+                0,
+                "the archive use case does not count a refused PUT"
+            );
+            assert_eq!(official_count() - baseline, 0, "official operation total");
+        });
     }
 
     #[test]
@@ -2293,25 +3010,22 @@ mod tests {
         runtime
             .block_on(Box::pin(store.make_bucket(&bucket, &MakeBucketOptions::default())))
             .expect("test bucket");
-        let input = PutObjectInput::builder()
-            .bucket(bucket)
-            .key("test-object".to_string())
-            .body(Some(StreamingBlob::from_bytes(Bytes::from_static(b"payload"))))
-            .content_length(Some(7))
-            .build()
-            .expect("PUT input");
+        let input = put_bytes(bucket, "test-object", Bytes::from_static(b"payload"));
         let usecase = DefaultObjectUsecase::with_context(Some(context));
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         let mut request = S3HttpRequestGuard::new("PUT");
         let error = metrics::with_local_recorder(&recorder, || {
-            let fs = FS::new();
             let mut future = Box::pin(PUT_STORAGE_TEST_FAILURE.scope(
                 (
                     PutStorageTestStage::Commit,
                     StorageError::Lock(LockError::timeout("private-bucket/private-key", Duration::from_secs(5))),
                 ),
-                Box::pin(usecase.execute_put_object(&fs, build_request(input, Method::PUT))),
+                // The gateway's dispatch names the operation before the use case runs.
+                Box::pin(async {
+                    rustfs_io_metrics::record_s3_op(S3Operation::PutObject);
+                    put_method_only(&usecase, input).await
+                }),
             ));
             runtime.block_on(std::future::poll_fn(|cx| {
                 request.in_scope(|| std::future::Future::poll(future.as_mut(), cx))
@@ -2319,6 +3033,21 @@ mod tests {
         })
         .expect_err("lock failure must reject the PUT");
         assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+        assert_eq!(error.status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(matches!(
+            error.source().and_then(|source| source.downcast_ref::<StorageError>()),
+            Some(StorageError::Lock(_))
+        ));
+        let headers = error.headers().expect("lock refusal carries retry advice");
+        assert_eq!(
+            headers.get("x-rustfs-error-cause"),
+            Some(&HeaderValue::from_static("namespace_lock_timeout"))
+        );
+        assert_eq!(headers.get(http::header::RETRY_AFTER), Some(&HeaderValue::from_static("1")));
+        assert_eq!(
+            headers.get(http::header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/xml"))
+        );
 
         let rows = snapshotter.snapshot().into_vec();
         let (key, _, _, value) = rows
@@ -2361,23 +3090,18 @@ mod tests {
         {
             for method in [Method::PUT, Method::POST] {
                 let key = format!("refused-{index}-{method}");
-                let input = PutObjectInput::builder()
-                    .bucket(bucket.clone())
-                    .key(key.clone())
-                    .body(Some(StreamingBlob::from_bytes(Bytes::from_static(b"quorum probe"))))
-                    .content_length(Some(12))
-                    .build()
-                    .expect("quorum probe input must build");
+                let input = put_bytes(bucket.clone(), &key, Bytes::from_static(b"quorum probe"));
                 let probe = crate::app::storage_api::object_usecase::helper::MutationCompletionProbe::install(&bucket);
-                let mut req = build_request(input, method.clone());
-                req.uri = format!("/{bucket}/{key}").parse().expect("PUT URI");
-                if method == Method::POST {
-                    req.extensions.insert(PostObjectRequestMarker);
-                }
+                let envelope = write_envelope(
+                    method.clone(),
+                    format!("/{bucket}/{key}").parse().expect("PUT URI"),
+                    HeaderMap::new(),
+                    http::Extensions::new(),
+                );
                 let err = PUT_STORAGE_TEST_FAILURE
                     .scope(
                         (stage, StorageError::InsufficientReadQuorum("bucket".into(), "object".into())),
-                        usecase.execute_put_object(&FS::new(), req),
+                        Box::pin(usecase.execute_put_object(envelope, input)),
                     )
                     .await
                     .expect_err("read quorum failure must refuse the upload");
@@ -2389,7 +3113,7 @@ mod tests {
                     assert_eq!(audits[0].api.status_code, Some(503));
                     assert!(probe.events.lock().expect("events").is_empty());
                 }
-                assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable, "stage {index}, method {method}");
+                assert_eq!(err.code(), &OwnedS3ErrorCode::ServiceUnavailable, "stage {index}, method {method}");
                 assert_eq!(err.status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
                 assert_eq!(err.message(), Some("The service is unavailable. Please retry."));
                 assert!(matches!(
@@ -2428,16 +3152,9 @@ mod tests {
         let usecase = DefaultObjectUsecase::with_context(Some(context));
         for (index, failure) in [StorageError::DiskFull, StorageError::StorageFull].into_iter().enumerate() {
             let key = format!("refused-{index}");
-            let input = PutObjectInput::builder()
-                .bucket(bucket.clone())
-                .key(key.clone())
-                .body(Some(StreamingBlob::from_bytes(Bytes::from_static(b"capacity probe"))))
-                .content_length(Some(14))
-                .build()
-                .expect("capacity PUT input must build");
-            let request = build_request(input, Method::PUT);
+            let input = put_bytes(bucket.clone(), &key, Bytes::from_static(b"capacity probe"));
             let error = PUT_STORAGE_TEST_FAILURE
-                .scope((PutStorageTestStage::Commit, failure), usecase.execute_put_object(&FS::new(), request))
+                .scope((PutStorageTestStage::Commit, failure), put_method_only(&usecase, input))
                 .await
                 .expect_err("capacity refusal must fail PUT");
             assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
@@ -2464,13 +3181,13 @@ mod tests {
 
     #[test]
     fn failed_put_completion_keeps_write_safe_quorum_code() {
-        let error = || S3Error::from(ApiError::from(StorageError::ErasureReadQuorum));
+        let error = || rustfs_s3_types::S3Error::from(ApiError::from(StorageError::ErasureReadQuorum));
         let err = fail_put_object(PutObjectCompletion::S3(OperationHelper::Disabled), error());
-        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
         assert_eq!(err.message(), Some("The service is unavailable. Please retry."));
         // Internal completions share the write-safe default; SlowDownRead is GET-only.
         let internal = fail_put_object(PutObjectCompletion::Internal(None), error());
-        assert_eq!(internal.code(), &S3ErrorCode::ServiceUnavailable);
+        assert_eq!(internal.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
     }
     use rustfs_gateway_types::persistence::{
         PersistedBucketEncryptionConfiguration as ServerSideEncryptionConfiguration,
@@ -2515,10 +3232,7 @@ mod tests {
 
     #[tokio::test]
     async fn max_content_length_stream_rejects_the_first_chunk_over_limit() {
-        let inner = StreamingBlob::wrap(futures::stream::iter([
-            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"1234")),
-            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"56")),
-        ]));
+        let inner = futures::stream::iter([Ok(Bytes::from_static(b"1234")), Ok(Bytes::from_static(b"56"))]);
         let mut limited = MaxContentLengthStream {
             inner,
             limit: 5,
@@ -2534,7 +3248,7 @@ mod tests {
 
     #[tokio::test]
     async fn max_content_length_stream_allows_exact_limit() {
-        let inner = StreamingBlob::from_bytes(Bytes::from_static(b"12345"));
+        let inner = futures::stream::iter([Ok(Bytes::from_static(b"12345"))]);
         let mut limited = MaxContentLengthStream {
             inner,
             limit: 5,
@@ -2547,22 +3261,69 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(ec_block_size_hint)]
+    fn put_ec_block_size_hint_enforces_strict_wire_rules_only_after_rollout() {
+        let vars = [
+            (rustfs_config::ENV_EC_BLOCK_SIZE_HINT_ENABLE, Some("true")),
+            (rustfs_config::ENV_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED, Some("true")),
+        ];
+        temp_env::with_vars(vars, || {
+            let header_name = HeaderName::from_static("x-amz-meta-rustfs-ec-block-size-hint");
+            let mut duplicate_headers = HeaderMap::new();
+            duplicate_headers.append(header_name.clone(), HeaderValue::from_static("65536"));
+            duplicate_headers.append(header_name.clone(), HeaderValue::from_static("262144"));
+            let duplicate_error = extract_ec_block_size_hint(&duplicate_headers, None).expect_err("duplicate header");
+            assert_eq!(duplicate_error.code(), &OwnedS3ErrorCode::InvalidArgument);
+
+            let duplicate_metadata = HashMap::from([
+                (EC_BLOCK_SIZE_HINT_METADATA_KEY.to_string(), "65536".to_string()),
+                (EC_BLOCK_SIZE_HINT_METADATA_KEY.to_uppercase(), "262144".to_string()),
+            ]);
+            let metadata_error = extract_ec_block_size_hint(&HeaderMap::new(), Some(&duplicate_metadata))
+                .expect_err("case-variant metadata names");
+            assert_eq!(metadata_error.code(), &OwnedS3ErrorCode::InvalidArgument);
+
+            let mut malformed_headers = HeaderMap::new();
+            malformed_headers.insert(header_name, HeaderValue::from_static("65_536"));
+            let malformed_error = extract_ec_block_size_hint(&malformed_headers, None).expect_err("malformed value");
+            assert_eq!(malformed_error.code(), &OwnedS3ErrorCode::InvalidArgument);
+        });
+
+        temp_env::with_vars(
+            [
+                (rustfs_config::ENV_EC_BLOCK_SIZE_HINT_ENABLE, Some("false")),
+                (rustfs_config::ENV_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED, Some("false")),
+            ],
+            || {
+                let header_name = HeaderName::from_static("x-amz-meta-rustfs-ec-block-size-hint");
+                let mut ordinary_metadata = HeaderMap::new();
+                ordinary_metadata.insert(header_name, HeaderValue::from_static("not-a-number"));
+                assert_eq!(
+                    extract_ec_block_size_hint(&ordinary_metadata, None).unwrap().as_deref(),
+                    Some("not-a-number")
+                );
+            },
+        );
+    }
+
+    #[test]
     fn put_request_user_metadata_cannot_suppress_bucket_default_retention() {
-        let mut metadata =
-            HashMap::from([(AMZ_OBJECT_LOCK_MODE_LOWER.to_string(), ObjectLockRetentionMode::GOVERNANCE.to_string())]);
-        apply_put_request_metadata(
+        let mut metadata = HashMap::from([(AMZ_OBJECT_LOCK_MODE_LOWER.to_string(), "GOVERNANCE".to_string())]);
+        apply_put_request_metadata_native(
             &mut metadata,
             &HeaderMap::new(),
             "object",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            PutObjectContentInput {
+                cache_control: None,
+                content_disposition: None,
+                content_encoding: None,
+                content_language: None,
+                content_type: None,
+                expires: None,
+                website_redirect_location: None,
+                tagging: None,
+                storage_class: None,
+            },
         )
         .unwrap();
 
@@ -2667,14 +3428,10 @@ mod tests {
             Arc::clone(&metadata_entered),
             Arc::clone(&metadata_resume),
         );
-        let metadata_input = GetObjectInput::builder()
-            .bucket(bucket.clone())
-            .key(object.to_string())
-            .build()
-            .expect("metadata GET input must build");
+        let metadata_input = get_object_input(&bucket, object, None);
         let metadata_usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
         let metadata_get = tokio::spawn(async move {
-            crate::app::test_seams::get_object(&metadata_usecase, build_request(metadata_input, Method::GET)).await
+            get_object_gateway(&metadata_usecase, get_envelope(HeaderMap::new(), http::Extensions::new()), metadata_input).await
         });
         tokio::time::timeout(Duration::from_secs(2), metadata_entered.wait())
             .await
@@ -2697,16 +3454,11 @@ mod tests {
             .get_write_lock(Duration::from_secs(5))
             .await
             .expect("read test namespace lock must be held");
-        let get_input = GetObjectInput::builder()
-            .bucket(bucket.clone())
-            .key(object.to_string())
-            .build()
-            .expect("GET input must build");
+        let get_input = get_object_input(&bucket, object, None);
         let get_usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
-        let get =
-            tokio::spawn(
-                async move { crate::app::test_seams::get_object(&get_usecase, build_request(get_input, Method::GET)).await },
-            );
+        let get = tokio::spawn(async move {
+            get_object_gateway(&get_usecase, get_envelope(HeaderMap::new(), http::Extensions::new()), get_input).await
+        });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !object_traffic_health.read_storage_stalled_for_test() {
                 tokio::task::yield_now().await;
@@ -2735,19 +3487,10 @@ mod tests {
         let post_store_resume = Arc::new(tokio::sync::Barrier::new(2));
         install_put_post_store_test_hook(bucket.clone(), Arc::clone(&post_store_entered), Arc::clone(&post_store_resume));
         let payload = Bytes::from_static(b"replacement");
-        let put_input = PutObjectInput::builder()
-            .bucket(bucket)
-            .key(object.to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(payload.clone()))))
-            .content_length(Some(i64::try_from(payload.len()).expect("test payload length must fit i64")))
-            .build()
-            .expect("PUT input must build");
+        let put_input = put_bytes(bucket, object, payload.clone());
         let put_usecase = DefaultObjectUsecase::with_context(Some(context));
-        let put = tokio::spawn(async move {
-            put_usecase
-                .execute_put_object(&FS::new(), build_request(put_input, Method::PUT))
-                .await
-        });
+        let put =
+            tokio::spawn(async move { Box::pin(put_usecase.execute_put_object(method_only_put_envelope(), put_input)).await });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !object_traffic_health.snapshot().write_stalled {
                 tokio::task::yield_now().await;
@@ -2797,17 +3540,15 @@ mod tests {
         install_put_post_store_test_hook(bucket.clone(), Arc::clone(&post_store_entered), Arc::clone(&post_store_resume));
 
         let payload = Bytes::from_static(b"published despite caller cancellation");
-        let put_input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key(object.to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(payload.clone()))))
-            .content_length(Some(i64::try_from(payload.len()).expect("test payload length must fit i64")))
-            .build()
-            .expect("PUT input must build");
+        let put_input = put_bytes(bucket.clone(), object, payload.clone());
         let put_usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
-        let mut request = build_request(put_input, Method::PUT);
-        request.uri = format!("/{bucket}/{object}").parse().expect("PUT URI");
-        let put = tokio::spawn(async move { put_usecase.execute_put_object(&FS::new(), request).await });
+        let envelope = write_envelope(
+            Method::PUT,
+            format!("/{bucket}/{object}").parse().expect("PUT URI"),
+            HeaderMap::new(),
+            http::Extensions::new(),
+        );
+        let put = tokio::spawn(async move { Box::pin(put_usecase.execute_put_object(envelope, put_input)).await });
 
         tokio::time::timeout(Duration::from_secs(10), post_store_entered.wait())
             .await
@@ -2841,17 +3582,14 @@ mod tests {
             .expect("cancelled request's owned commit must still publish the object");
         assert_eq!(recovered.size, i64::try_from(payload.len()).expect("test payload length must fit i64"));
         probe.wait_for(1, 1).await;
-        let normal_input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key("normal.bin".to_owned())
-            .body(Some(StreamingBlob::from(s3s::Body::from(Bytes::from_static(b"normal")))))
-            .content_length(Some(6))
-            .build()
-            .expect("normal PUT");
-        let mut normal_request = build_request(normal_input, Method::PUT);
-        normal_request.uri = format!("/{bucket}/normal.bin").parse().expect("URI");
-        DefaultObjectUsecase::with_context(Some(context))
-            .execute_put_object(&FS::new(), normal_request)
+        let normal_input = put_bytes(bucket.clone(), "normal.bin", Bytes::from_static(b"normal"));
+        let envelope = write_envelope(
+            Method::PUT,
+            format!("/{bucket}/normal.bin").parse().expect("URI"),
+            HeaderMap::new(),
+            http::Extensions::new(),
+        );
+        Box::pin(DefaultObjectUsecase::with_context(Some(context)).execute_put_object(envelope, normal_input))
             .await
             .expect("normal response completion");
         let audits = probe.audits.lock().expect("audits");
@@ -2878,21 +3616,21 @@ mod tests {
             .expect("buffered PUT progress bucket must be created");
 
         let extra_body_object = "zero-byte-extra.bin";
-        let extra_body_input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key(extra_body_object.to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(Bytes::from_static(b"x")))))
-            .content_length(Some(88))
-            .build()
-            .expect("zero-byte extra-body PUT input must build");
+        let extra_body_input = PutObjectWriteInput {
+            content_length: Some(88),
+            ..put_bytes(bucket.clone(), extra_body_object, Bytes::from_static(b"x"))
+        };
         let extra_body_usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
-        let mut extra_body_request = build_request(extra_body_input, Method::PUT);
-        extra_body_request.headers = streaming_headers(Some("0"));
-        let extra_body_err = extra_body_usecase
-            .execute_put_object(&FS::new(), extra_body_request)
+        let extra_body_envelope = write_envelope(
+            Method::PUT,
+            http::Uri::from_static("/"),
+            streaming_headers(Some("0")),
+            http::Extensions::new(),
+        );
+        let extra_body_err = Box::pin(extra_body_usecase.execute_put_object(extra_body_envelope, extra_body_input))
             .await
             .expect_err("decoded zero-byte PUT with body data must fail");
-        assert_eq!(extra_body_err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(extra_body_err.code(), &OwnedS3ErrorCode::UnexpectedContent);
         assert!(!object_traffic_health.snapshot().write_stalled);
         let lookup_err = store
             .get_object_info(&bucket, extra_body_object, &ObjectOptions::default())
@@ -2910,22 +3648,26 @@ mod tests {
             .expect("zero-byte PUT namespace lock must be held");
         let (body_polled_tx, body_polled_rx) = tokio::sync::oneshot::channel();
         let (body_release_tx, body_release_rx) = tokio::sync::oneshot::channel();
-        let pending_zero_body = StreamingBlob::wrap(futures::stream::once(async move {
+        let pending_zero_body = super::super::native_body::from_io_stream(futures::stream::once(async move {
             body_polled_tx.send(()).expect("zero-byte body poll signal must be received");
             body_release_rx.await.expect("zero-byte body EOF must be released");
             Ok::<Bytes, std::io::Error>(Bytes::new())
         }));
-        let zero_input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key(zero_object.to_string())
-            .body(Some(pending_zero_body))
-            .content_length(Some(87))
-            .build()
-            .expect("zero-byte PUT input must build");
+        let zero_input = PutObjectWriteInput {
+            bucket: bucket.clone(),
+            key: zero_object.to_string(),
+            body: Some(pending_zero_body),
+            content_length: Some(87),
+            ..Default::default()
+        };
         let zero_usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
-        let mut zero_request = build_request(zero_input, Method::PUT);
-        zero_request.headers = streaming_headers(Some("0"));
-        let zero_put = tokio::spawn(async move { zero_usecase.execute_put_object(&FS::new(), zero_request).await });
+        let zero_envelope = write_envelope(
+            Method::PUT,
+            http::Uri::from_static("/"),
+            streaming_headers(Some("0")),
+            http::Extensions::new(),
+        );
+        let zero_put = tokio::spawn(async move { Box::pin(zero_usecase.execute_put_object(zero_envelope, zero_input)).await });
 
         tokio::time::timeout(Duration::from_secs(30), body_polled_rx)
             .await
@@ -2969,18 +3711,10 @@ mod tests {
             .get_write_lock(Duration::from_secs(30))
             .await
             .expect("zero-copy PUT namespace lock must be held");
-        let zero_copy_input = PutObjectInput::builder()
-            .bucket(bucket)
-            .key(zero_copy_object.to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(zero_copy_payload))))
-            .content_length(Some(zero_copy_size))
-            .build()
-            .expect("zero-copy PUT input must build");
+        let zero_copy_input = put_bytes(bucket, zero_copy_object, zero_copy_payload);
         let zero_copy_usecase = DefaultObjectUsecase::with_context(Some(context));
         let zero_copy_put = tokio::spawn(async move {
-            zero_copy_usecase
-                .execute_put_object(&FS::new(), build_request(zero_copy_input, Method::PUT))
-                .await
+            Box::pin(zero_copy_usecase.execute_put_object(method_only_put_envelope(), zero_copy_input)).await
         });
 
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -3008,8 +3742,8 @@ mod tests {
     async fn put_object_body_read_timeout_guard_aborts_on_stall() {
         // Inner stream never yields and never reports EOF (a proxy that forwarded
         // a partial body then went silent while holding the connection open).
-        let inner = StreamingBlob::wrap(futures::stream::pending::<Result<Bytes, std::io::Error>>());
-        let (mut guarded, _) = super::super::request_body::guard_upload_progress(
+        let inner: UploadChunks = Box::new(futures::stream::pending());
+        let (mut guarded, _) = super::super::request_body::guard_native_upload_progress(
             inner,
             Duration::from_millis(1),
             "test-bucket",
@@ -3038,32 +3772,51 @@ mod tests {
 
     #[tokio::test]
     async fn put_object_body_read_timeout_guard_preserves_length_and_passes_through() {
-        let body = StreamingBlob::from(s3s::Body::from(Bytes::from_static(b"hello world")));
-        assert_eq!(body.remaining_length().exact(), Some(11));
+        let body = super::super::native_body::from_io_stream_with_length(
+            futures::stream::iter([Ok(Bytes::from_static(b"hello world"))]),
+            Some(11),
+        );
+        assert_eq!(body.len_hint(), Some(11));
 
-        let (mut guarded, _) = super::super::request_body::guard_upload_progress(
-            body,
+        let (chunks, _) = super::super::native_body::BodyChunks::new(body);
+        let (mut guarded, _) = super::super::request_body::guard_native_upload_progress(
+            Box::new(chunks),
             Duration::from_secs(60),
             "test-bucket",
             "ok-object",
             "req-2",
             11,
         );
-        // remaining_length must be forwarded, not reset to unknown.
-        assert_eq!(guarded.remaining_length().exact(), Some(11));
 
         let mut collected = Vec::new();
         while let Some(chunk) = guarded.next().await {
             collected.extend_from_slice(&chunk.expect("chunk should read"));
         }
         assert_eq!(collected, b"hello world");
+
+        // size_hint on UploadProgressStream must also forward the inner stream's bounds.
+        let (sized_guarded, _) = super::super::request_body::guard_native_upload_progress(
+            Box::new(futures::stream::iter([Ok(Bytes::from_static(b"hello world"))])),
+            Duration::from_secs(60),
+            "test-bucket",
+            "ok-object",
+            "req-3",
+            11,
+        );
+        assert_eq!(sized_guarded.size_hint(), (1, Some(1)));
     }
 
     #[tokio::test]
     async fn put_object_body_read_timeout_guard_disabled_passthrough() {
-        let body = StreamingBlob::from(s3s::Body::from(Bytes::from_static(b"data")));
-        let (mut guarded, _) =
-            super::super::request_body::guard_upload_progress(body, Duration::ZERO, "test-bucket", "ok-object", "req-3", 4);
+        let (body, _) = super::super::native_body::BodyChunks::new(NativeBody::from_bytes(Bytes::from_static(b"data")));
+        let (mut guarded, _) = super::super::request_body::guard_native_upload_progress(
+            Box::new(body),
+            Duration::ZERO,
+            "test-bucket",
+            "ok-object",
+            "req-3",
+            4,
+        );
 
         let mut collected = Vec::new();
         while let Some(chunk) = guarded.next().await {
@@ -3124,10 +3877,7 @@ mod tests {
 
     #[test]
     fn select_put_path_treats_bucket_default_sse_as_encrypted() {
-        for (algorithm, kms_key_id) in [
-            (ServerSideEncryption::AES256, None),
-            (ServerSideEncryption::AWS_KMS, Some("bucket-key")),
-        ] {
+        for (algorithm, kms_key_id) in [("AES256", None), ("aws:kms", Some("bucket-key"))] {
             let config = ServerSideEncryptionConfiguration {
                 rules: vec![ServerSideEncryptionRule {
                     apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
@@ -3250,6 +4000,40 @@ mod tests {
         assert!(!small_eager);
     }
 
+    #[tokio::test]
+    async fn eager_rdma_reader_releases_each_multi_frame_owner_before_polling_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Frame(Arc<AtomicUsize>);
+        impl AsRef<[u8]> for Frame {
+            fn as_ref(&self) -> &[u8] {
+                b"abcd"
+            }
+        }
+        impl Drop for Frame {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let released = Arc::new(AtomicUsize::new(0));
+        let body = futures::stream::iter((0..3).map(|i| {
+            assert_eq!(released.load(Ordering::SeqCst), i);
+            Ok::<_, std::io::Error>(Bytes::from_owner(Frame(released.clone())))
+        }));
+        let _reader = read_zero_copy_put_body_exact(body, 12, true).await.unwrap();
+        assert_eq!(released.load(Ordering::SeqCst), 3);
+
+        let body = futures::stream::once(std::future::ready(Ok::<_, std::io::Error>(Bytes::from_owner(Frame(released.clone())))));
+        let reader = read_zero_copy_put_body_exact(body, 4, true).await.unwrap();
+        assert_eq!(released.load(Ordering::SeqCst), 3);
+        drop(reader);
+        assert_eq!(released.load(Ordering::SeqCst), 4);
+
+        let frame = Bytes::from_owner(Frame(released.clone()));
+        let cached = retained_put_frame(frame, true);
+        assert_eq!(released.load(Ordering::SeqCst), 5);
+        assert_eq!(cached.as_ref(), b"abcd");
+    }
+
     #[test]
     fn should_use_zero_copy_eager_put_path_allows_large_plain_objects_within_cap() {
         let headers = HeaderMap::new();
@@ -3306,7 +4090,10 @@ mod tests {
     #[tokio::test]
     async fn read_small_put_body_maps_upload_stream_sha256_mismatch_to_content_sha256_mismatch() {
         let body = StreamReader::new(futures::stream::iter(vec![Err::<Bytes, std::io::Error>(s3s_body_error_to_io(Box::new(
-            UploadStreamError::Sha256Mismatch,
+            rustfs_rio::Sha256Mismatch {
+                expected_sha256: "expected".into(),
+                calculated_sha256: "calculated".into(),
+            },
         )))]));
 
         let error = read_small_put_body_exact_direct(body, 1)
@@ -3318,14 +4105,66 @@ mod tests {
 
     #[tokio::test]
     async fn read_zero_copy_put_body_maps_upload_stream_sha256_mismatch_to_content_sha256_mismatch() {
-        let body = futures::stream::iter(vec![Err::<Bytes, UploadStreamError>(UploadStreamError::Sha256Mismatch)]);
+        let body = futures::stream::iter([Err::<Bytes, _>(rustfs_rio::Sha256Mismatch {
+            expected_sha256: "expected".into(),
+            calculated_sha256: "calculated".into(),
+        })]);
 
-        let error = match read_zero_copy_put_body_exact(body, 1).await {
+        let error = match read_zero_copy_put_body_exact(body, 1, false).await {
             Ok(_) => panic!("SHA256 mismatch should reject the zero-copy PUT body"),
             Err(error) => error,
         };
 
         assert_eq!(error.code().as_str(), "XAmzContentSHA256Mismatch");
+    }
+
+    #[tokio::test]
+    async fn eager_put_readers_preserve_typed_producer_failure() {
+        use rustfs_gateway_stream::StreamError;
+        use rustfs_io_core::BytesPoolConfig;
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("fixture producer failure")]
+        struct ProducerFailure;
+
+        fn producer_error() -> StreamError {
+            StreamError::upstream(Box::new(ProducerFailure))
+        }
+
+        fn assert_producer_failure<T>(result: Result<T, impl Into<rustfs_s3_types::S3Error>>, path: &str) {
+            let Err(error) = result else {
+                panic!("{path} accepted a producer error");
+            };
+            let error = error.into();
+            assert_eq!(error.code().as_str(), "InternalError", "{path}");
+            let mut cause = std::error::Error::source(&error);
+            let mut stream = false;
+            let mut producer = false;
+            for _ in 0..8 {
+                let Some(error) = cause else { break };
+                stream |= error.is::<StreamError>();
+                producer |= error.is::<ProducerFailure>();
+                cause = error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::get_ref)
+                    .map(|inner| inner as &dyn std::error::Error)
+                    .or_else(|| error.source());
+            }
+            assert!(stream, "{path} lost the typed stream error");
+            assert!(producer, "{path} lost the typed producer failure");
+        }
+
+        let stream_reader = || {
+            StreamReader::new(futures::stream::iter([
+                Ok(Bytes::from_static(b"a")),
+                Err(std::io::Error::other(producer_error())),
+            ]))
+        };
+        assert_producer_failure(read_small_put_body_exact_direct(stream_reader(), 2).await, "direct");
+        let pool = BytesPool::with_config(BytesPoolConfig::default());
+        assert_producer_failure(read_small_put_body_exact_pooled(stream_reader(), 2, &pool).await, "pooled");
+        let zero_copy = futures::stream::iter([Ok(Bytes::from_static(b"a")), Err(producer_error())]);
+        assert_producer_failure(read_zero_copy_put_body_exact(zero_copy, 2, false).await, "zero-copy");
     }
 
     struct FragmentedBody {
@@ -3371,7 +4210,7 @@ mod tests {
         use super::super::request_body::{BodyReadControl, ObservedBody};
         use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
         use http_body::Frame;
-        use http_body_util::StreamBody;
+        use http_body_util::{BodyExt, StreamBody};
         use tokio_stream::wrappers::UnboundedReceiverStream;
         let (store, context) = real_store_test_context().await;
         let bucket = format!("put-progress-{}", Uuid::new_v4().simple());
@@ -3379,27 +4218,28 @@ mod tests {
         for size in [8192, 2 * 1024 * 1024, 32 * 1024 * 1024] {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<Result<Frame<Bytes>, std::io::Error>>();
             let control = BodyReadControl::default();
-            let body = StreamingBlob::from(s3s::Body::http_body_unsync(ObservedBody::new(
-                StreamBody::new(UnboundedReceiverStream::new(receiver)),
-                control.clone(),
-            )));
+            let observed = ObservedBody::new(StreamBody::new(UnboundedReceiverStream::new(receiver)), control.clone());
+            let body = super::super::native_body::from_io_stream(
+                observed.into_data_stream().map(|chunk| chunk.map_err(std::io::Error::other)),
+            );
             let key = format!("object-{size}.bin");
-            let input = PutObjectInput::builder()
-                .bucket(bucket.clone())
-                .key(key.clone())
-                .body(Some(body))
-                .content_length(Some(size))
-                .build()
-                .unwrap();
-            let mut request = build_request(input, Method::PUT);
-            request.extensions.insert(control.clone());
+            let input = PutObjectWriteInput {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                body: Some(body),
+                content_length: Some(size),
+                ..Default::default()
+            };
+            let mut extensions = http::Extensions::new();
+            extensions.insert(control.clone());
+            let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), HeaderMap::new(), extensions);
             let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
-            let owner = tokio::spawn(async move { usecase.execute_put_object(&FS::new(), request).await });
+            let owner = tokio::spawn(async move { Box::pin(usecase.execute_put_object(envelope, input)).await });
             control.wait_until_pending_for_test().await;
             control.advance_wait_for_test(Duration::from_secs(60));
             sender.send(Ok(Frame::data(Bytes::new()))).unwrap();
             let error = owner.await.unwrap().expect_err("stalled eager/zero-copy/streaming body");
-            assert_eq!(error.code(), &S3ErrorCode::RequestTimeout);
+            assert_eq!(error.code(), &OwnedS3ErrorCode::RequestTimeout);
             assert!(is_err_object_not_found(
                 &store
                     .get_object_info(&bucket, &key, &ObjectOptions::default())
@@ -3425,8 +4265,9 @@ mod tests {
             small_max: 1,
             ..Default::default()
         }));
-        let (body, control) = super::super::request_body::guard_upload_progress(
-            StreamingBlob::from(s3s::Body::from(Bytes::from(vec![7; 8192]))),
+        let (chunks, _) = super::super::native_body::BodyChunks::new(NativeBody::from_bytes(Bytes::from(vec![7; 8192])));
+        let (body, control) = super::super::request_body::guard_native_upload_progress(
+            Box::new(chunks),
             Duration::ZERO,
             &bucket,
             "object",
@@ -3486,8 +4327,11 @@ mod tests {
             ..Default::default()
         });
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
-        let (body, _control) = super::super::request_body::guard_upload_progress(
-            StreamingBlob::wrap(UnboundedReceiverStream::new(receiver)),
+        let (chunks, _) = super::super::native_body::BodyChunks::new(super::super::native_body::from_io_stream(
+            UnboundedReceiverStream::new(receiver),
+        ));
+        let (body, _control) = super::super::request_body::guard_native_upload_progress(
+            Box::new(chunks),
             Duration::ZERO,
             "bucket",
             "object",
@@ -3513,7 +4357,7 @@ mod tests {
             assert!(pool.try_acquire_buffer(8192).is_none());
         }
         tokio::time::advance(Duration::from_secs(10)).await;
-        assert_eq!(owner.await.err().expect("trickle must expire").code(), &S3ErrorCode::RequestTimeout);
+        assert_eq!(owner.await.err().expect("trickle must expire").code(), &OwnedS3ErrorCode::RequestTimeout);
         let healthy = read_small_put_body_exact_pooled(std::io::Cursor::new(vec![1; 8192]), 8192, &pool)
             .await
             .expect("timed-out buffer must be reusable");
@@ -3557,7 +4401,7 @@ mod tests {
             Err(err) => err,
         };
 
-        assert_eq!(err.code(), &S3ErrorCode::IncompleteBody);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::IncompleteBody);
     }
 
     #[tokio::test]
@@ -3570,7 +4414,7 @@ mod tests {
             Err(err) => err,
         };
 
-        assert_eq!(err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::UnexpectedContent);
     }
 
     #[tokio::test]
@@ -3589,12 +4433,12 @@ mod tests {
         let short = read_small_put_body_exact_direct(std::io::Cursor::new(b"hell".to_vec()), 5)
             .await
             .expect_err("short direct body should fail");
-        assert_eq!(short.code(), &S3ErrorCode::IncompleteBody);
+        assert_eq!(short.code(), &OwnedS3ErrorCode::IncompleteBody);
 
         let extra = read_small_put_body_exact_direct(std::io::Cursor::new(b"hello!".to_vec()), 5)
             .await
             .expect_err("extra direct body should fail");
-        assert_eq!(extra.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(extra.code(), &OwnedS3ErrorCode::UnexpectedContent);
     }
 
     #[tokio::test]
@@ -3636,7 +4480,7 @@ mod tests {
         let extra = read_small_put_body_exact_direct(std::io::Cursor::new(vec![1u8]), 0)
             .await
             .expect_err("non-empty body declared as empty should fail");
-        assert_eq!(extra.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(extra.code(), &OwnedS3ErrorCode::UnexpectedContent);
     }
 
     #[tokio::test]
@@ -3661,7 +4505,7 @@ mod tests {
             .await
             .expect_err("a partial body followed by an I/O error must fail");
 
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::InternalError);
     }
 
     #[tokio::test]
@@ -3689,7 +4533,7 @@ mod tests {
         .await
         .expect_err("a fragmented body longer than declared must fail");
 
-        assert_eq!(err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::UnexpectedContent);
     }
 
     #[tokio::test]
@@ -3723,7 +4567,7 @@ mod tests {
             Ok::<Bytes, std::io::Error>(Bytes::from_static(b"world")),
         ]);
 
-        let mut reader = read_zero_copy_put_body_exact(body, 11)
+        let mut reader = read_zero_copy_put_body_exact(body, 11, false)
             .await
             .expect("zero-copy eager body read should succeed");
         let mut out = Vec::new();
@@ -3742,12 +4586,12 @@ mod tests {
             Ok::<Bytes, std::io::Error>(Bytes::from_static(b"!")),
         ]);
 
-        let err = match read_zero_copy_put_body_exact(body, 5).await {
+        let err = match read_zero_copy_put_body_exact(body, 5, false).await {
             Ok(_) => panic!("extra bytes should fail"),
             Err(err) => err,
         };
 
-        assert_eq!(err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::UnexpectedContent);
     }
 
     #[tokio::test]
@@ -3776,79 +4620,116 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_put_object_rejects_post_object_etag_if_none_match_header() {
-        let input = PutObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .build()
-            .expect("POST-to-PUT input should build without conditional DTO fields");
-        let mut req = build_request(input, Method::POST);
-        req.extensions.insert(PostObjectRequestMarker);
-        req.headers
-            .insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("\"different-etag\""));
+    async fn post_object_metadata_cannot_dispatch_legacy_archive_extraction() {
+        let input = PutObjectWriteInput::default();
+        let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), HeaderMap::new(), http::Extensions::new());
+        let err = Box::pin(DefaultObjectUsecase::without_context().execute_put_object_extract_owned(envelope, input))
+            .await
+            .expect_err("a legacy form cannot authorize archive replay");
+        assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
+    }
 
+    #[tokio::test]
+    async fn execute_put_object_rejects_post_object_etag_if_none_match_header() {
+        let input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "test-key".to_owned(),
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("\"different-etag\""));
+
+        let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
-        let err = Box::pin(usecase.execute_put_object(&FS::new(), req))
+        let err = Box::pin(usecase.execute_put_object(envelope, input))
             .await
             .expect_err("POST header-only ETag precondition must fail before storage access");
-        assert_eq!(err.code(), &S3ErrorCode::NotImplemented);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
+    }
+
+    #[tokio::test]
+    async fn gateway_post_archive_is_refused_before_body_on_both_internal_paths() {
+        for direct_extract in [false, true] {
+            let (body, polls) = PollCountingBody::native_body();
+            let input = PutObjectWriteInput {
+                bucket: "test-bucket".to_owned(),
+                key: "archive.tar".to_owned(),
+                body: Some(body),
+                ..Default::default()
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
+            // POST `/`, the snowball header, and the post-object marker. Credentials, region, and service stay absent.
+            let mut envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers, http::Extensions::new());
+            assert!(!envelope.is_gateway_post(), "legacy provenance must remain distinct");
+            envelope.mark_gateway_post();
+            assert!(envelope.fork_for_authorization().is_gateway_post());
+            let usecase = DefaultObjectUsecase::without_context();
+            let result = if direct_extract {
+                Box::pin(usecase.execute_put_object_extract_owned(envelope, input)).await
+            } else {
+                Box::pin(usecase.execute_put_object(envelope, input)).await
+            };
+            let error = result.expect_err("unbound gateway archive must be refused");
+            assert_eq!(error.code().as_str(), "NotImplemented", "direct={direct_extract}");
+            assert_eq!(
+                polls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "direct={direct_extract}: refused archive must not poll its body"
+            );
+        }
     }
 
     #[tokio::test]
     async fn execute_put_object_rejects_post_object_sse_kms_from_input() {
-        let input = PutObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .server_side_encryption(Some(ServerSideEncryption::from_static(ServerSideEncryption::AWS_KMS)))
-            .build()
-            .unwrap();
+        let input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "test-key".to_owned(),
+            server_side_encryption: Some("aws:kms".to_owned()),
+            ..Default::default()
+        };
 
-        let mut req = build_request(input, Method::POST);
-        req.extensions.insert(PostObjectRequestMarker);
-
+        let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), HeaderMap::new(), http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
-        let fs = FS::new();
 
-        let err = Box::pin(usecase.execute_put_object(&fs, req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::NotImplemented);
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
+        assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
     }
 
     #[tokio::test]
     async fn execute_put_object_rejects_extract_sse_kms() {
-        let input = PutObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("archive.tar".to_string())
-            .server_side_encryption(Some(ServerSideEncryption::from_static(ServerSideEncryption::AWS_KMS)))
-            .build()
-            .unwrap();
+        let input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "archive.tar".to_owned(),
+            server_side_encryption: Some("aws:kms".to_owned()),
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
 
-        let mut req = build_request(input, Method::PUT);
-        req.headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
-
+        let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
-        let fs = FS::new();
 
-        let err = Box::pin(usecase.execute_put_object(&fs, req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::NotImplemented);
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
+        assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
     }
 
     #[tokio::test]
     async fn execute_put_object_extract_rejects_invalid_storage_class() {
-        let input = PutObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("archive.tar".to_string())
-            .storage_class(Some(StorageClass::from_static("INVALID")))
-            .build()
-            .unwrap();
+        let input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "archive.tar".to_owned(),
+            storage_class: Some("INVALID".to_owned()),
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
 
-        let mut req = build_request(input, Method::PUT);
-        req.headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
-
+        let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
-        let fs = FS::new();
 
-        let err = Box::pin(usecase.execute_put_object(&fs, req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidStorageClass);
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
+        assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidStorageClass);
     }
 
     /// issue #7596: a single PUT whose declared length exceeds the 5 GiB
@@ -3857,21 +4738,26 @@ mod tests {
     #[tokio::test]
     async fn execute_put_object_rejects_oversize_content_length_before_reading_the_body() {
         let ceiling = i64::try_from(rustfs_config::MAX_SINGLE_PUT_OBJECT_SIZE).expect("ceiling fits i64");
-        let (body, polls) = PollCountingBody::streaming_blob();
-        let input = PutObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("huge.bin".to_string())
-            .body(Some(body))
-            .content_length(Some(ceiling + 1))
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::PUT);
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body_polls = std::sync::Arc::clone(&polls);
+        let body = super::super::native_body::from_io_stream(futures::stream::repeat_with(move || {
+            body_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Bytes::from_static(b"x"))
+        }));
+        // Same facts `from_legacy` carried. Checksums, SSE, metadata, and trailers stay absent.
+        let input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "huge.bin".to_owned(),
+            body: Some(body),
+            content_length: Some(ceiling + 1),
+            ..Default::default()
+        };
         let usecase = DefaultObjectUsecase::without_context();
-        let fs = FS::new();
 
-        let err = Box::pin(usecase.execute_put_object(&fs, req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge);
+        let err = Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), &OwnedS3ErrorCode::EntityTooLarge);
         assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0, "body must not be polled");
     }
 
@@ -3885,37 +4771,40 @@ mod tests {
         let framing_overhead = 1_000_000;
 
         for (decoded, expect_too_large) in [(ceiling, false), (ceiling + 1, true)] {
-            let (body, polls) = PollCountingBody::streaming_blob();
-            let input = PutObjectInput::builder()
-                .bucket("test-bucket".to_string())
-                .key("huge.bin".to_string())
-                .body(Some(body))
-                .content_length(Some(decoded + framing_overhead))
-                .build()
-                .unwrap();
-
-            let mut req = build_request(input, Method::PUT);
-            req.headers
-                .insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("aws-chunked"));
-            req.headers.insert(
+            let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let body_polls = Arc::clone(&polls);
+            let body = super::super::native_body::from_io_stream(futures::stream::repeat_with(move || {
+                body_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Bytes::from_static(b"x"))
+            }));
+            let input = PutObjectWriteInput {
+                bucket: "test-bucket".to_owned(),
+                key: "huge.bin".to_owned(),
+                body: Some(body),
+                content_length: Some(decoded + framing_overhead),
+                ..Default::default()
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("aws-chunked"));
+            headers.insert(
                 HeaderName::from_static("x-amz-content-sha256"),
                 HeaderValue::from_static("STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
             );
-            req.headers.insert(
+            headers.insert(
                 HeaderName::from_static("x-amz-decoded-content-length"),
                 HeaderValue::from_str(&decoded.to_string()).unwrap(),
             );
+            let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new());
             let usecase = DefaultObjectUsecase::without_context();
-            let fs = FS::new();
 
-            let err = Box::pin(usecase.execute_put_object(&fs, req)).await.unwrap_err();
+            let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
             if expect_too_large {
-                assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge, "decoded {decoded}");
+                assert_eq!(err.code(), &OwnedS3ErrorCode::EntityTooLarge, "decoded {decoded}");
                 assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0, "body must not be polled");
             } else {
                 assert_ne!(
                     err.code(),
-                    &S3ErrorCode::EntityTooLarge,
+                    &OwnedS3ErrorCode::EntityTooLarge,
                     "framed wire length above the cap must not reject a decoded length at the cap"
                 );
             }
@@ -3924,59 +4813,212 @@ mod tests {
 
     #[tokio::test]
     async fn execute_put_object_rejects_post_object_sse_kms_from_headers() {
-        let input = PutObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .build()
-            .unwrap();
+        let input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "test-key".to_owned(),
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(AMZ_SERVER_SIDE_ENCRYPTION, HeaderValue::from_static("aws:kms"));
 
-        let mut req = build_request(input, Method::POST);
-        req.extensions.insert(PostObjectRequestMarker);
-        req.headers
-            .insert(AMZ_SERVER_SIDE_ENCRYPTION, HeaderValue::from_static("aws:kms"));
-
+        let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
-        let fs = FS::new();
 
-        let err = Box::pin(usecase.execute_put_object(&fs, req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::NotImplemented);
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
+        assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
     }
 
     #[tokio::test]
     async fn execute_put_object_rejects_post_object_sse_kms_key_id_header() {
-        let input = PutObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .build()
-            .unwrap();
+        let input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "test-key".to_owned(),
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID, HeaderValue::from_static("test-kms-key-id"));
 
-        let mut req = build_request(input, Method::POST);
-        req.extensions.insert(PostObjectRequestMarker);
-        req.headers
-            .insert(AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID, HeaderValue::from_static("test-kms-key-id"));
-
+        let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
-        let fs = FS::new();
 
-        let err = Box::pin(usecase.execute_put_object(&fs, req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::NotImplemented);
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
+        assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
+    }
+
+    #[tokio::test]
+    async fn execute_put_object_rejects_post_object_unsigned_wire_sse_headers() {
+        let key_b64 = base64_simd::STANDARD.encode_to_string([0x11_u8; 32]);
+        let key_md5 = base64_simd::STANDARD.encode_to_string(Md5::digest([0x11_u8; 32]));
+        let cases: &[(&str, Vec<(&str, &str)>)] = &[
+            ("sse-s3", vec![("x-amz-server-side-encryption", "AES256")]),
+            (
+                "sse-c",
+                vec![
+                    ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+                    ("x-amz-server-side-encryption-customer-key", key_b64.as_str()),
+                    ("x-amz-server-side-encryption-customer-key-md5", key_md5.as_str()),
+                ],
+            ),
+            ("sse-context", vec![("x-amz-server-side-encryption-context", "e30=")]),
+            ("sse-bucket-key", vec![("x-amz-server-side-encryption-bucket-key-enabled", "true")]),
+        ];
+        let usecase = DefaultObjectUsecase::without_context();
+
+        for (label, wire_headers) in cases {
+            let mut headers = HeaderMap::new();
+            for (name, value) in wire_headers {
+                headers.insert(
+                    HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                    HeaderValue::from_str(value).expect("header value"),
+                );
+            }
+            let input = PutObjectWriteInput {
+                bucket: "test-bucket".to_owned(),
+                key: "test-key".to_owned(),
+                ..Default::default()
+            };
+            let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers.clone(), http::Extensions::new());
+            let err = Box::pin(usecase.execute_put_object(envelope, input))
+                .await
+                .expect_err("unsigned wire SSE on POST must be rejected, not downgraded");
+            assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied, "{label}");
+
+            // Even when the form specifies SSE-S3, additional unsigned wire SSE headers must be rejected.
+            let combined_input = PutObjectWriteInput {
+                bucket: "test-bucket".to_owned(),
+                key: "test-key".to_owned(),
+                server_side_encryption: Some("AES256".to_owned()),
+                ..Default::default()
+            };
+            let mut gateway_envelope = RequestEnvelope::from_parts(
+                crate::app::RequestHead {
+                    method: Method::POST,
+                    uri: http::Uri::from_static("/"),
+                    headers,
+                    credentials: None,
+                    region: None,
+                    service: None,
+                },
+                http::Extensions::new(),
+            );
+            gateway_envelope.mark_gateway_post();
+            let err = Box::pin(usecase.execute_put_object(gateway_envelope, combined_input))
+                .await
+                .expect_err("wire SSE alongside form SSE must be rejected");
+            assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied, "{label} (gateway)");
+        }
+
+        // Positive control: form-supplied SSE-S3 without wire SSE headers passes the POST wire-SSE guard.
+        let form_sse_input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "test-key".to_owned(),
+            server_side_encryption: Some("AES256".to_owned()),
+            ..Default::default()
+        };
+        let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), HeaderMap::new(), http::Extensions::new());
+        let err = Box::pin(usecase.execute_put_object(envelope, form_sse_input))
+            .await
+            .expect_err("without_context stops at missing body");
+        assert_eq!(err.code(), &OwnedS3ErrorCode::IncompleteBody);
+
+        // Positive control: PUT keeps honoring signed wire SSE headers.
+        let mut put_headers = HeaderMap::new();
+        put_headers.insert(AMZ_SERVER_SIDE_ENCRYPTION, HeaderValue::from_static("AES256"));
+        let put_input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "test-key".to_owned(),
+            ..Default::default()
+        };
+        let put_envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), put_headers, http::Extensions::new());
+        let err = Box::pin(usecase.execute_put_object(put_envelope, put_input))
+            .await
+            .expect_err("without_context stops at missing body");
+        assert_eq!(err.code(), &OwnedS3ErrorCode::IncompleteBody);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn execute_put_object_post_ignores_wire_lock_and_content_headers_without_projection() {
+        use crate::app::storage_api::test::bucket::metadata::OBJECT_LOCK_CONFIG;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+
+        let (store, context) = real_store_test_context().await;
+        let bucket = format!("post-wire-lock-{}", Uuid::new_v4());
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    lock_enabled: true,
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create object-lock bucket");
+        metadata_sys::update(
+            &bucket,
+            OBJECT_LOCK_CONFIG,
+            b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>".to_vec(),
+        )
+        .await
+        .expect("install bucket default retention");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(AMZ_OBJECT_LOCK_MODE_LOWER, HeaderValue::from_static("GOVERNANCE"));
+        headers.insert(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, HeaderValue::from_static("2000-01-01T00:00:00Z"));
+        headers.insert(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, HeaderValue::from_static("ON"));
+        headers.insert("content-disposition", HeaderValue::from_static("inline"));
+        headers.insert("cache-control", HeaderValue::from_static("no-store"));
+        headers.insert("x-amz-tagging", HeaderValue::from_static("injected=wire"));
+
+        let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers, http::Extensions::new());
+        let input = put_bytes(bucket.clone(), "post-object.txt", Bytes::from_static(b"hello"));
+        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        Box::pin(usecase.execute_put_object(envelope, input))
+            .await
+            .expect("POST upload should commit with bucket defaults");
+
+        let stored = store
+            .get_object_info(&bucket, "post-object.txt", &ObjectOptions::default())
+            .await
+            .expect("read stored POST object");
+        assert!(!stored.user_defined.contains_key("content-disposition"));
+        assert!(!stored.user_defined.contains_key("cache-control"));
+        assert!(!stored.user_defined.contains_key(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER));
+        assert!(stored.user_tags.is_empty(), "wire tags must not persist: {}", stored.user_tags);
+        assert_eq!(
+            stored.user_defined.get(AMZ_OBJECT_LOCK_MODE_LOWER).map(String::as_str),
+            Some("COMPLIANCE"),
+            "bucket default retention mode must not be suppressed by wire headers"
+        );
+        let retain_until = stored
+            .user_defined
+            .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
+            .expect("bucket default retain-until date");
+        let parsed = time::OffsetDateTime::parse(retain_until, &time::format_description::well_known::Rfc3339)
+            .expect("valid RFC3339 default retain-until date");
+        assert!(
+            parsed > time::OffsetDateTime::now_utc(),
+            "wire past retain-until date must not suppress bucket default retention: {retain_until}"
+        );
     }
 
     #[tokio::test]
     async fn execute_put_object_rejects_invalid_storage_class() {
-        let input = PutObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .storage_class(Some(StorageClass::from_static("INVALID-STORAGE-CLASS")))
-            .build()
-            .unwrap();
+        // Same facts `from_legacy` carried. Body, checksums, SSE, metadata, and trailers stay absent.
+        let input = PutObjectWriteInput {
+            bucket: "test-bucket".to_owned(),
+            key: "test-key".to_owned(),
+            storage_class: Some("INVALID-STORAGE-CLASS".to_owned()),
+            ..Default::default()
+        };
 
-        let req = build_request(input, Method::PUT);
         let usecase = DefaultObjectUsecase::without_context();
-        let fs = FS::new();
 
-        let err = Box::pin(usecase.execute_put_object(&fs, req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidStorageClass);
+        let err = Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidStorageClass);
     }
 
     // https://github.com/rustfs/backlog/issues/1311 — bucket-quota admission must run against the authoritative
@@ -4046,12 +5088,12 @@ mod tests {
         let headers = streaming_headers(None);
         let err = resolve_put_object_authoritative_size(&headers, Some(1088))
             .expect_err("framed upload without decoded length must be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::UnexpectedContent);
 
         // ... even when the wire Content-Length is also absent.
         let err =
             resolve_put_object_authoritative_size(&headers, None).expect_err("framed upload without any length must be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::UnexpectedContent);
     }
 
     #[test]
@@ -4075,7 +5117,7 @@ mod tests {
         let headers = aws_chunked_headers(None);
         let err = resolve_put_object_authoritative_size(&headers, None)
             .expect_err("declared-only aws-chunked with no length at all must be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::UnexpectedContent);
     }
 
     #[test]
@@ -4101,7 +5143,9 @@ mod tests {
     fn authoritative_size_rejects_unknown_length() {
         let headers = HeaderMap::new();
         let err = resolve_put_object_authoritative_size(&headers, None).expect_err("no length information must be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::UnexpectedContent);
+        assert_eq!(err.message(), Some("This request does not support content."));
+        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
     }
 
     #[test]
@@ -4110,12 +5154,12 @@ mod tests {
         let headers = aws_chunked_headers(Some("-1"));
         let err =
             resolve_put_object_authoritative_size(&headers, Some(64)).expect_err("negative decoded length must be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::UnexpectedContent);
 
         let plain = HeaderMap::new();
         let err =
             resolve_put_object_authoritative_size(&plain, Some(-100)).expect_err("negative Content-Length must be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::UnexpectedContent);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::UnexpectedContent);
     }
 
     #[test]
@@ -4172,8 +5216,8 @@ mod tests {
         );
 
         for (algorithm, kms_key_id, prefix) in [
-            (ServerSideEncryption::AES256, None, "ssec-over-aes256-default"),
-            (ServerSideEncryption::AWS_KMS, Some("bucket-key"), "ssec-over-kms-default"),
+            ("AES256", None, "ssec-over-aes256-default"),
+            ("aws:kms", Some("bucket-key"), "ssec-over-kms-default"),
         ] {
             let (store, bucket) = crate::app::gating_test_env::durable_quota_test_bucket(prefix, 1 << 20).await;
             install_bucket_default_sse_for_test(&bucket, algorithm, kms_key_id).await;
@@ -4185,25 +5229,20 @@ mod tests {
                 base64_simd::STANDARD.encode_to_string(hasher.finalize())
             };
             let payload = Bytes::from_static(b"customer-key protected payload");
-            let input = PutObjectInput::builder()
-                .bucket(bucket.clone())
-                .key("ledger.csv".to_string())
-                .body(Some(StreamingBlob::from(s3s::Body::from(payload.clone()))))
-                .content_length(Some(i64::try_from(payload.len()).expect("test payload length must fit i64")))
-                .sse_customer_algorithm(Some("AES256".to_string()))
-                .sse_customer_key(Some(base64_simd::STANDARD.encode_to_string(customer_key)))
-                .sse_customer_key_md5(Some(key_md5.clone()))
-                .build()
-                .expect("SSE-C PUT input must build");
+            let input = PutObjectWriteInput {
+                sse_customer_algorithm: Some("AES256".to_string()),
+                sse_customer_key: Some(base64_simd::STANDARD.encode_to_string(customer_key)),
+                sse_customer_key_md5: Some(key_md5.clone()),
+                ..put_bytes(bucket.clone(), "ledger.csv", payload.clone())
+            };
 
             let usecase = DefaultObjectUsecase::from_global();
-            let response = usecase
-                .execute_put_object(&FS::new(), build_request(input, Method::PUT))
+            let response = Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
                 .await
                 .unwrap_or_else(|err| panic!("a {algorithm} default bucket must accept an SSE-C PUT: {err:?}"));
-            assert_eq!(response.output.server_side_encryption, None);
-            assert_eq!(response.output.sse_customer_algorithm.as_deref(), Some("AES256"));
-            assert_eq!(response.output.sse_customer_key_md5.as_deref(), Some(key_md5.as_str()));
+            assert_eq!(response.server_side_encryption, None);
+            assert_eq!(response.sse_customer_algorithm.as_deref(), Some("AES256"));
+            assert_eq!(response.sse_customer_key_md5.as_deref(), Some(key_md5.as_str()));
 
             let encoded_key = base64_simd::STANDARD.encode_to_string(customer_key);
             let mut read_headers = HeaderMap::new();
@@ -4216,44 +5255,41 @@ mod tests {
                 "x-amz-server-side-encryption-customer-key-md5",
                 HeaderValue::from_str(&key_md5).expect("customer key MD5 is a valid header"),
             );
-            let head_input = HeadObjectInput::builder()
-                .bucket(bucket.clone())
-                .key("ledger.csv".to_string())
-                .sse_customer_algorithm(Some("AES256".to_string()))
-                .sse_customer_key(Some(encoded_key.clone()))
-                .sse_customer_key_md5(Some(key_md5.clone()))
-                .build()
-                .expect("SSE-C HEAD input must build");
-            let mut head_request = build_request(head_input, Method::HEAD);
-            head_request.headers = read_headers.clone();
-            let head = Box::pin(crate::app::test_seams::head_object(&usecase, head_request))
-                .await
-                .expect("matching SSE-C key must authorize HEAD");
-            assert_eq!(head.output.server_side_encryption, None);
-            assert_eq!(head.output.sse_customer_algorithm.as_deref(), Some("AES256"));
-            assert_eq!(head.output.sse_customer_key_md5.as_deref(), Some(key_md5.as_str()));
+            let head_input = rustfs_gateway_types::dto::HeadObjectInput {
+                sse_customer_algorithm: Some("AES256".to_owned()),
+                sse_customer_key: Some(SseCustomerKey::new(encoded_key.clone())),
+                sse_customer_key_md5: Some(key_md5.clone()),
+                ..head_object_input(&bucket, "ledger.csv", None)
+            };
+            let head = Box::pin(crate::app::test_seams::head_object_gateway(
+                &usecase,
+                head_envelope(read_headers.clone(), http::Extensions::new()),
+                head_input,
+            ))
+            .await
+            .expect("matching SSE-C key must authorize HEAD");
+            assert_eq!(head.output.dto.server_side_encryption, None);
+            assert_eq!(head.output.dto.sse_customer_algorithm.as_deref(), Some("AES256"));
+            assert_eq!(head.output.dto.sse_customer_key_md5.as_deref(), Some(key_md5.as_str()));
 
-            let get_input = GetObjectInput::builder()
-                .bucket(bucket.clone())
-                .key("ledger.csv".to_string())
-                .sse_customer_algorithm(Some("AES256".to_string()))
-                .sse_customer_key(Some(encoded_key))
-                .sse_customer_key_md5(Some(key_md5.clone()))
-                .build()
-                .expect("SSE-C GET input must build");
-            let mut get_request = build_request(get_input, Method::GET);
-            get_request.headers = read_headers;
-            let get = Box::pin(crate::app::test_seams::get_object(&usecase, get_request))
-                .await
-                .expect("matching SSE-C key must authorize GET");
-            assert_eq!(get.output.server_side_encryption, None);
-            assert_eq!(get.output.sse_customer_algorithm.as_deref(), Some("AES256"));
-            assert_eq!(get.output.sse_customer_key_md5.as_deref(), Some(key_md5.as_str()));
-            let mut body = get.output.body.expect("SSE-C GET must include the decrypted body");
-            let mut plaintext = Vec::new();
-            while let Some(chunk) = body.next().await {
-                plaintext.extend_from_slice(&chunk.expect("SSE-C body must decrypt completely"));
-            }
+            let get_input = rustfs_gateway_types::dto::GetObjectInput {
+                sse_customer_algorithm: Some("AES256".to_owned()),
+                sse_customer_key: Some(SseCustomerKey::new(encoded_key)),
+                sse_customer_key_md5: Some(key_md5.clone()),
+                ..get_object_input(&bucket, "ledger.csv", None)
+            };
+            let get = Box::pin(get_object_gateway(
+                &usecase,
+                get_envelope(read_headers, http::Extensions::new()),
+                get_input,
+            ))
+            .await
+            .expect("matching SSE-C key must authorize GET");
+            assert_eq!(get.output.dto.server_side_encryption, None);
+            assert_eq!(get.output.dto.sse_customer_algorithm.as_deref(), Some("AES256"));
+            assert_eq!(get.output.dto.sse_customer_key_md5.as_deref(), Some(key_md5.as_str()));
+            let body = get.output.body.expect("SSE-C GET must include the decrypted body");
+            let plaintext = read_get_body(body).await;
             assert_eq!(plaintext, payload, "header classification must preserve the complete decrypted payload");
 
             let stored = store
@@ -4277,13 +5313,328 @@ mod tests {
                 stored.user_defined
             );
             assert!(
-                !stored
-                    .user_defined
-                    .values()
-                    .any(|value| value == ServerSideEncryption::AWS_KMS),
+                !stored.user_defined.values().any(|value| value == "aws:kms"),
                 "the bucket default must not claim managed encryption on an SSE-C object: {:?}",
                 stored.user_defined
             );
+        }
+    }
+
+    /// The stored ETag form of a single-part customer-key object on an imported
+    /// drive set; a response shows its last 32 characters.
+    #[cfg(feature = "m-compatible")]
+    const SEALED_ETAG: &str = "20000f00ae1b28a996b85ecef920fb8da6843e2838328dbfef3a9a266201f27ee3f8c64555ea36a2196275c2261d745d";
+
+    #[cfg(feature = "m-compatible")]
+    struct SealedEtagObject {
+        store: Arc<ECStore>,
+        bucket: String,
+        encoded_key: String,
+        key_md5: String,
+        payload: Bytes,
+    }
+
+    /// Writes `ledger.csv` under a customer key and gives it [`SEALED_ETAG`]
+    /// as its stored ETag, the way such an object arrives on an imported
+    /// drive set.
+    #[cfg(feature = "m-compatible")]
+    async fn customer_key_object_with_sealed_etag(bucket_prefix: &str) -> SealedEtagObject {
+        use md5::{Digest as _, Md5};
+
+        let context = crate::storage::storage_api::bootstrap_instance_ctx();
+        assert!(
+            context.object_encryption_resolver().is_some(),
+            "real SSE-C reads need the production encryption resolver"
+        );
+        let (store, bucket) = crate::app::gating_test_env::durable_quota_test_bucket(bucket_prefix, 1 << 20).await;
+        let object = "ledger.csv";
+
+        let customer_key = [0x2a_u8; 32];
+        let encoded_key = base64_simd::STANDARD.encode_to_string(customer_key);
+        let key_md5 = {
+            let mut hasher = Md5::new();
+            hasher.update(customer_key);
+            base64_simd::STANDARD.encode_to_string(hasher.finalize())
+        };
+        let payload = Bytes::from_static(b"customer-key protected payload");
+        Box::pin(DefaultObjectUsecase::from_global().execute_put_object(
+            method_only_put_envelope(),
+            PutObjectWriteInput {
+                sse_customer_algorithm: Some("AES256".to_string()),
+                sse_customer_key: Some(encoded_key.clone()),
+                sse_customer_key_md5: Some(key_md5.clone()),
+                ..put_bytes(bucket.clone(), object, payload.clone())
+            },
+        ))
+        .await
+        .expect("SSE-C PUT");
+        store
+            .put_object_metadata(
+                &bucket,
+                object,
+                &ObjectOptions {
+                    eval_metadata: Some(HashMap::from([("etag".to_owned(), SEALED_ETAG.to_owned())])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("store the sealed ETag form");
+        let stored = store
+            .get_object_info(&bucket, object, &ObjectOptions::default())
+            .await
+            .expect("stored object");
+        assert_eq!(stored.etag.as_deref(), Some(SEALED_ETAG), "the fixture must reach the read path sealed");
+
+        SealedEtagObject {
+            store,
+            bucket,
+            encoded_key,
+            key_md5,
+            payload,
+        }
+    }
+
+    /// A client can only send back the ETag a read answered with. Where the
+    /// stored ETag is sealed that is not the stored one, and a conditional GET
+    /// or HEAD has to compare the one the client holds: the ETag from HEAD
+    /// must satisfy `If-Match` and turn `If-None-Match` into a 304.
+    #[cfg(feature = "m-compatible")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn etag_answered_by_head_round_trips_through_conditional_reads_of_a_sealed_etag() {
+        const SEALED: &str = SEALED_ETAG;
+        let SealedEtagObject {
+            bucket,
+            encoded_key,
+            key_md5,
+            payload,
+            ..
+        } = customer_key_object_with_sealed_etag("sealed-etag-round-trip").await;
+        let object = "ledger.csv";
+        let usecase = DefaultObjectUsecase::from_global();
+
+        let read_headers = |condition: Option<(http::HeaderName, &str)>| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-amz-server-side-encryption-customer-algorithm", HeaderValue::from_static("AES256"));
+            headers.insert(
+                "x-amz-server-side-encryption-customer-key",
+                HeaderValue::from_str(&encoded_key).expect("encoded customer key is a valid header"),
+            );
+            headers.insert(
+                "x-amz-server-side-encryption-customer-key-md5",
+                HeaderValue::from_str(&key_md5).expect("customer key MD5 is a valid header"),
+            );
+            if let Some((name, value)) = condition {
+                let value = if name == http::header::IF_MATCH || name == http::header::IF_NONE_MATCH {
+                    format!("\"{value}\"")
+                } else {
+                    value.to_owned()
+                };
+                headers.insert(name, HeaderValue::from_str(&value).expect("condition header"));
+            }
+            headers
+        };
+        let head = |condition: Option<(http::HeaderName, &'static str)>| {
+            let input = rustfs_gateway_types::dto::HeadObjectInput {
+                sse_customer_algorithm: Some("AES256".to_owned()),
+                sse_customer_key: Some(SseCustomerKey::new(encoded_key.clone())),
+                sse_customer_key_md5: Some(key_md5.clone()),
+                ..head_object_input(&bucket, object, None)
+            };
+            let envelope = head_envelope(read_headers(condition), http::Extensions::new());
+            let usecase = &usecase;
+            async move { Box::pin(crate::app::test_seams::head_object_gateway(usecase, envelope, input)).await }
+        };
+        let get = |condition: Option<(http::HeaderName, &'static str)>| {
+            let input = rustfs_gateway_types::dto::GetObjectInput {
+                sse_customer_algorithm: Some("AES256".to_owned()),
+                sse_customer_key: Some(SseCustomerKey::new(encoded_key.clone())),
+                sse_customer_key_md5: Some(key_md5.clone()),
+                ..get_object_input(&bucket, object, None)
+            };
+            let envelope = get_envelope(read_headers(condition), http::Extensions::new());
+            let usecase = &usecase;
+            async move { Box::pin(get_object_gateway(usecase, envelope, input)).await }
+        };
+
+        let answered: &'static str = Box::leak(
+            head(None)
+                .await
+                .expect("unconditional HEAD")
+                .output
+                .etag
+                .expect("HEAD answers with an ETag")
+                .opaque
+                .into_boxed_str(),
+        );
+        assert_eq!(
+            answered,
+            &SEALED[SEALED.len() - 32..],
+            "HEAD answers with the presented ETag, not the stored form"
+        );
+
+        // If-Match with the ETag HEAD answered with: both reads go through.
+        head(Some((http::header::IF_MATCH, answered)))
+            .await
+            .expect("HEAD If-Match with the ETag HEAD answered with");
+        let matched = get(Some((http::header::IF_MATCH, answered)))
+            .await
+            .expect("GET If-Match with the ETag HEAD answered with");
+        assert_eq!(matched.output.etag.as_ref().map(|etag| etag.opaque.as_str()), Some(answered));
+        assert_eq!(read_get_body(matched.output.body.expect("GET body")).await, payload);
+
+        // If-None-Match with it: both reads are a 304 that carries the same ETag.
+        let quoted = format!("\"{answered}\"");
+        for not_modified in [
+            head(Some((http::header::IF_NONE_MATCH, answered))).await.err(),
+            get(Some((http::header::IF_NONE_MATCH, answered))).await.err(),
+        ] {
+            let not_modified = not_modified.expect("If-None-Match with the ETag HEAD answered with is a 304");
+            assert_eq!(not_modified.code(), &OwnedS3ErrorCode::NotModified);
+            assert_eq!(not_modified.headers().expect("304 validators")["etag"], quoted.as_str());
+        }
+
+        // A date condition names no ETag, and its 304 still carries the ETag
+        // HEAD answers with, not the stored form.
+        let last_modified = head(None)
+            .await
+            .expect("unconditional HEAD")
+            .output
+            .dto
+            .last_modified
+            .expect("HEAD answers with Last-Modified");
+        let http_date: &'static str = Box::leak(
+            time::OffsetDateTime::from_unix_timestamp(last_modified.secs())
+                .expect("Last-Modified is a valid time")
+                .format(&super::super::RFC1123)
+                .expect("HTTP date")
+                .into_boxed_str(),
+        );
+        for not_modified in [
+            head(Some((http::header::IF_MODIFIED_SINCE, http_date))).await.err(),
+            get(Some((http::header::IF_MODIFIED_SINCE, http_date))).await.err(),
+        ] {
+            let not_modified = not_modified.expect("If-Modified-Since with the Last-Modified HEAD answered with is a 304");
+            assert_eq!(not_modified.code(), &OwnedS3ErrorCode::NotModified);
+            assert_eq!(not_modified.headers().expect("304 validators")["etag"], quoted.as_str());
+        }
+
+        // The stored form was never shown to a client and matches nothing.
+        for precondition_failed in [
+            head(Some((http::header::IF_MATCH, SEALED))).await.err(),
+            get(Some((http::header::IF_MATCH, SEALED))).await.err(),
+        ] {
+            assert_eq!(
+                precondition_failed.expect("If-Match with the stored form fails").code(),
+                &OwnedS3ErrorCode::PreconditionFailed
+            );
+        }
+        let unmatched = get(Some((http::header::IF_NONE_MATCH, SEALED)))
+            .await
+            .expect("If-None-Match with the stored form reads the object");
+        assert_eq!(read_get_body(unmatched.output.body.expect("GET body")).await, payload);
+    }
+
+    /// The same holds for the source conditions of a copy: the ETag HEAD
+    /// answered with for the source satisfies `x-amz-copy-source-if-match` on
+    /// CopyObject and UploadPartCopy, and the stored form matches nothing.
+    #[cfg(feature = "m-compatible")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn etag_answered_by_head_satisfies_copy_source_conditions_on_a_sealed_etag() {
+        use super::super::{CopyObjectWriteInput, CopySourceCondition};
+        use crate::app::multipart_usecase::{DefaultMultipartUsecase, UploadPartCopyWriteInput, UploadPartTarget};
+        use crate::storage::storage_api::contract::multipart::MultipartOperations as _;
+        use rustfs_gateway_types::CopySourceValue;
+
+        let SealedEtagObject {
+            store,
+            bucket,
+            encoded_key,
+            key_md5,
+            payload,
+        } = customer_key_object_with_sealed_etag("sealed-etag-copy-source").await;
+        let answered = &SEALED_ETAG[SEALED_ETAG.len() - 32..];
+        let source = || CopySourceValue::Bucket {
+            bucket: bucket.clone(),
+            key: "ledger.csv".to_owned(),
+            version_id: None,
+        };
+        let strong = |etag: &str| Some(CopySourceCondition::Strong(etag.to_owned()));
+
+        let usecase = DefaultObjectUsecase::from_global();
+        let copy =
+            |destination: &'static str, if_match: Option<CopySourceCondition>, if_none_match: Option<CopySourceCondition>| {
+                let input = CopyObjectWriteInput {
+                    bucket: bucket.clone(),
+                    key: destination.to_owned(),
+                    copy_source: Some(source()),
+                    copy_source_sse_customer_algorithm: Some("AES256".to_owned()),
+                    copy_source_sse_customer_key: Some(encoded_key.clone()),
+                    copy_source_sse_customer_key_md5: Some(key_md5.clone()),
+                    copy_source_if_match: if_match,
+                    copy_source_if_none_match: if_none_match,
+                    ..Default::default()
+                };
+                usecase.execute_copy_object_owned(method_only_put_envelope(), input)
+            };
+        copy("copied.csv", strong(answered), None)
+            .await
+            .expect("CopyObject with the ETag HEAD answered with for the source");
+        let mut copied = store
+            .get_object_reader(&bucket, "copied.csv", None, HeaderMap::new(), &ObjectOptions::default())
+            .await
+            .expect("copied object");
+        let mut plaintext = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut copied.stream, &mut plaintext)
+            .await
+            .expect("copied body");
+        assert_eq!(plaintext, payload, "the copy reads the source plaintext");
+        for (refused, why) in [
+            (copy("refused.csv", strong(SEALED_ETAG), None).await, "if-match with the stored form"),
+            (copy("refused.csv", None, strong(answered)).await, "if-none-match with the answered ETag"),
+        ] {
+            let error = refused.err().unwrap_or_else(|| panic!("CopyObject must refuse {why}"));
+            assert_eq!(error.code(), &OwnedS3ErrorCode::PreconditionFailed, "{why}");
+        }
+
+        let multipart = DefaultMultipartUsecase::from_global();
+        let upload = store
+            .new_multipart_upload(&bucket, "assembled.csv", &ObjectOptions::default())
+            .await
+            .expect("multipart upload");
+        let copy_part = |if_match: Option<CopySourceCondition>, if_none_match: Option<CopySourceCondition>| {
+            let input = UploadPartCopyWriteInput {
+                target: UploadPartTarget::Legacy {
+                    bucket: bucket.clone(),
+                    key: "assembled.csv".to_owned(),
+                    upload_id: upload.upload_id.clone(),
+                },
+                part_number: 1,
+                copy_source: source(),
+                copy_source_range: None,
+                copy_source_if_match: if_match,
+                copy_source_if_none_match: if_none_match,
+                copy_source_dates: Default::default(),
+                sse_customer_algorithm: None,
+                sse_customer_key: None,
+                sse_customer_key_md5: None,
+                copy_source_sse_customer_algorithm: Some("AES256".to_owned()),
+                copy_source_sse_customer_key: Some(encoded_key.clone()),
+                copy_source_sse_customer_key_md5: Some(key_md5.clone()),
+            };
+            let multipart = &multipart;
+            async move { Box::pin(multipart.execute_upload_part_copy_owned(method_only_put_envelope(), input)).await }
+        };
+        copy_part(strong(answered), None)
+            .await
+            .expect("UploadPartCopy with the ETag HEAD answered with for the source");
+        for (refused, why) in [
+            (copy_part(strong(SEALED_ETAG), None).await, "if-match with the stored form"),
+            (copy_part(None, strong(answered)).await, "if-none-match with the answered ETag"),
+        ] {
+            let error = refused.err().unwrap_or_else(|| panic!("UploadPartCopy must refuse {why}"));
+            assert_eq!(error.code(), &OwnedS3ErrorCode::PreconditionFailed, "{why}");
         }
     }
 
@@ -4296,32 +5647,31 @@ mod tests {
             crate::app::gating_test_env::durable_quota_test_bucket("ciphertext-replication-early-reject", 4096).await;
         let body_polled = Arc::new(AtomicBool::new(false));
         let body_polled_in_stream = Arc::clone(&body_polled);
-        let body = StreamingBlob::wrap(futures::stream::once(async move {
+        let body = super::super::native_body::from_io_stream(futures::stream::once(async move {
             body_polled_in_stream.store(true, Ordering::Release);
             Ok::<Bytes, std::io::Error>(Bytes::from_static(b"ciphertext"))
         }));
-        let input = PutObjectInput::builder()
-            .bucket(bucket)
-            .key("object".to_string())
-            .body(Some(body))
-            .content_length(Some(10))
-            .build()
-            .expect("ciphertext replication PUT input should build");
-        let mut request = build_request(input, Method::PUT);
-        insert_header(&mut request.headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
-        request
-            .headers
-            .insert(rustfs_utils::http::REPLICATION_SSEC_ALGORITHM_HEADER, HeaderValue::from_static("AES256"));
-        request.extensions.insert(crate::storage::access::ReqInfo {
+        let input = PutObjectWriteInput {
+            bucket,
+            key: "object".to_owned(),
+            body: Some(body),
+            content_length: Some(10),
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+        headers.insert(rustfs_utils::http::REPLICATION_SSEC_ALGORITHM_HEADER, HeaderValue::from_static("AES256"));
+        let mut extensions = http::Extensions::new();
+        extensions.insert(crate::storage::req_info::ReqInfo {
             replication_request_authorized: true,
             ..Default::default()
         });
 
-        let err = DefaultObjectUsecase::from_global()
-            .execute_put_object(&FS::new(), request)
+        let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, extensions);
+        let err = Box::pin(DefaultObjectUsecase::from_global().execute_put_object(envelope, input))
             .await
             .expect_err("quota-enabled ciphertext replication should fail at ingress");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidRequest);
         assert!(!body_polled.load(Ordering::Acquire), "rejected ciphertext body must not be consumed");
     }
 
@@ -4356,20 +5706,19 @@ mod tests {
 
         let body_polled = Arc::new(AtomicBool::new(false));
         let body_polled_in_stream = Arc::clone(&body_polled);
-        let body = StreamingBlob::wrap(futures::stream::once(async move {
+        let body = super::super::native_body::from_io_stream(futures::stream::once(async move {
             body_polled_in_stream.store(true, Ordering::Release);
             Ok::<Bytes, std::io::Error>(Bytes::new())
         }));
-        let input = PutObjectInput::builder()
-            .bucket(bucket)
-            .key("object".to_string())
-            .body(Some(body))
-            .content_length(Some(i64::try_from(2 * GI_B).expect("test size should fit i64")))
-            .build()
-            .expect("legacy quota PUT input should build");
+        let input = PutObjectWriteInput {
+            bucket,
+            key: "object".to_string(),
+            body: Some(body),
+            content_length: Some(i64::try_from(2 * GI_B).expect("test size should fit i64")),
+            ..Default::default()
+        };
 
-        let err = DefaultObjectUsecase::from_global()
-            .execute_put_object(&FS::new(), build_request(input, Method::PUT))
+        let err = put_method_only(&DefaultObjectUsecase::from_global(), input)
             .await
             .expect_err("4 GiB used plus a 2 GiB PUT must exceed a 5 GiB legacy quota");
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
@@ -4408,31 +5757,17 @@ mod tests {
             .expect("bootstrap authoritative quota usage");
 
         let payload = Bytes::from(vec![0x42; 1024]);
-        let input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key("fits".to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(payload.clone()))))
-            .content_length(Some(i64::try_from(payload.len()).expect("test payload length must fit i64")))
-            .build()
-            .expect("PUT input should build");
-        DefaultObjectUsecase::from_global()
-            .execute_put_object(&FS::new(), build_request(input, Method::PUT))
+        let input = put_bytes(bucket.clone(), "fits", payload.clone());
+        Box::pin(DefaultObjectUsecase::from_global().execute_put_object(method_only_put_envelope(), input))
             .await
             .expect("a ledger-admitted bucket must accept a write without scanner usage");
 
         let too_large = Bytes::from(vec![0x42; (LIMIT + 1) as usize]);
-        let input = PutObjectInput::builder()
-            .bucket(bucket)
-            .key("too-large".to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(too_large.clone()))))
-            .content_length(Some(i64::try_from(too_large.len()).expect("test payload length must fit i64")))
-            .build()
-            .expect("PUT input should build");
-        let err = DefaultObjectUsecase::from_global()
-            .execute_put_object(&FS::new(), build_request(input, Method::PUT))
+        let input = put_bytes(bucket, "too-large", too_large.clone());
+        let err = Box::pin(DefaultObjectUsecase::from_global().execute_put_object(method_only_put_envelope(), input))
             .await
             .expect_err("the ledger must still reject a write above the quota limit");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidRequest);
     }
 
     #[tokio::test]
@@ -4823,20 +6158,14 @@ mod tests {
         install_unreadable_bucket_sse_config(&bucket).await;
 
         let payload = Bytes::from_static(b"an operator mandated encryption for this bucket");
-        let input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key(object.to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(payload.clone()))))
-            .content_length(Some(i64::try_from(payload.len()).expect("test payload length must fit i64")))
-            .build()
-            .expect("PUT input must build");
+        let input = put_bytes(bucket.clone(), object, payload.clone());
         let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
 
-        let err = Box::pin(usecase.execute_put_object(&FS::new(), build_request(input, Method::PUT)))
+        let err = Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
             .await
             .expect_err("an unreadable bucket encryption configuration must refuse the write");
 
-        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::ServiceUnavailable);
         let lookup_err = store
             .get_object_info(&bucket, object, &ObjectOptions::default())
             .await
@@ -4852,6 +6181,27 @@ mod tests {
         use metrics_util::debugging::{DebugValue, DebuggingRecorder};
         use rustfs_io_metrics::s3_http_metrics::{S3HttpRequestGuard, current_s3_http_operation_name};
 
+        const TEST: &str = "app::object::put::tests::diagnostic_s3_put_preserves_api_through_app_owner_and_tier_lookup";
+        const CHILD: &str = "RUSTFS_TEST_PUT_DIAGNOSTIC_TIER_LOOKUP_CHILD";
+        // Local disks normally reuse the rename result. Select the separate source lookup
+        // before ecstore caches the setting, without changing other tests' write paths.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", TEST, "--test-threads=1", "--color=never"])
+                .env(CHILD, "1")
+                .env("RUSTFS_PUT_TIER_FREE_VERSION_SOURCE_REUSE_RENAME_DATA", "false")
+                .env("RUSTFS_PUT_TIER_FREE_VERSION_SOURCE_LOOKUP_COUNTERFACTUAL_SKIP", "false")
+                .output()
+                .expect("run isolated tier lookup");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed;")),
+                "isolated tier lookup failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -4862,14 +6212,8 @@ mod tests {
             .block_on(Box::pin(store.make_bucket(&bucket, &MakeBucketOptions::default())))
             .expect("test bucket");
         let payload = Bytes::from_static(b"diagnostic PUT context");
-        let input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key("object.bin".to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(payload.clone()))))
-            .content_length(Some(i64::try_from(payload.len()).expect("payload length")))
-            .build()
-            .expect("PUT input");
-        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        let slot = crate::app::runtime_sources::ServerContextSlot::new();
+        assert!(slot.install(Arc::clone(&context)));
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         rustfs_io_metrics::set_get_stage_metrics_enabled(true);
@@ -4877,9 +6221,12 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             request.in_scope(|| {
                 runtime.block_on(async {
-                    Box::pin(usecase.execute_put_object(&FS::new(), build_request(input, Method::PUT)))
-                        .await
-                        .expect("S3 PUT must commit");
+                    let gateway = crate::server::TestGateway::over(&context, slot);
+                    let response =
+                        Box::pin(gateway.signed(Method::PUT, &format!("/{bucket}/object.bin"), vec![], payload.clone()))
+                            .await
+                            .expect("signed PUT request");
+                    assert_eq!(response.status(), http::StatusCode::OK, "S3 PUT must commit");
                     assert_eq!(current_s3_http_operation_name(), Some("s3:PutObject"));
                     assert_eq!(crate::app::storage_api::diagnostic::current_read_version_entry_source(), None);
                 })
@@ -4935,16 +6282,10 @@ mod tests {
             .expect("plaintext PUT bucket must be created");
 
         let payload = Bytes::from_static(b"no default encryption is configured for this bucket");
-        let input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key(object.to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(payload.clone()))))
-            .content_length(Some(i64::try_from(payload.len()).expect("test payload length must fit i64")))
-            .build()
-            .expect("PUT input must build");
+        let input = put_bytes(bucket.clone(), object, payload.clone());
         let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
 
-        Box::pin(usecase.execute_put_object(&FS::new(), build_request(input, Method::PUT)))
+        Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
             .await
             .expect("a bucket without default encryption must still accept a plaintext write");
 
@@ -4979,27 +6320,340 @@ mod tests {
         install_unreadable_bucket_sse_config(&bucket).await;
 
         let payload = Bytes::from_static(b"archive bytes that must never be unpacked in plaintext");
-        let input = PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key("archive.tar".to_string())
-            .body(Some(StreamingBlob::from(s3s::Body::from(payload.clone()))))
-            .content_length(Some(i64::try_from(payload.len()).expect("test payload length must fit i64")))
-            .build()
-            .expect("extract PUT input must build");
-        let mut req = build_request(input, Method::PUT);
-        req.headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
+        let input = put_bytes(bucket.clone(), "archive.tar", payload.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
         let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
 
-        let err = Box::pin(usecase.execute_put_object(&FS::new(), req))
-            .await
-            .expect_err("an unreadable bucket encryption configuration must refuse the extract upload");
+        let err = Box::pin(usecase.execute_put_object(
+            write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new()),
+            input,
+        ))
+        .await
+        .expect_err("an unreadable bucket encryption configuration must refuse the extract upload");
 
-        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        assert_eq!(err.code(), &OwnedS3ErrorCode::ServiceUnavailable);
         let lookup_err = store
             .get_object_info(&bucket, "archive.tar", &ObjectOptions::default())
             .await
             .expect_err("a refused extract upload must not leave an object behind");
         assert!(is_err_object_not_found(&lookup_err), "{lookup_err}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn forged_replication_put_cannot_unlock_or_overwrite_locked_version() {
+        crate::app::gating_test_env::run_large_stack_test("forged-replication-put-worm", || async {
+            use crate::app::storage_api::object_usecase::StoragePutObjReader;
+            use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use crate::app::storage_api::test::contract::object::ObjectIO as _;
+            use rustfs_utils::http::metadata_compat::{
+                SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, insert_str,
+            };
+            use rustfs_utils::http::{
+                SUFFIX_SOURCE_ETAG, SUFFIX_SOURCE_MTIME, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP,
+                SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP,
+            };
+            use tokio::io::AsyncReadExt as _;
+
+            async fn set_policy(bucket: &str, statements: &str) {
+                let policy_json = format!(r#"{{"Version":"2012-10-17","Statement":[{statements}]}}"#).replace("BUCKET", bucket);
+                let mut metadata = (*crate::storage::get_bucket_metadata(bucket)
+                    .await
+                    .expect("load bucket metadata"))
+                .clone();
+                metadata.policy_config = Some(serde_json::from_str(&policy_json).expect("parse bucket policy"));
+                metadata.policy_config_json = policy_json.into_bytes();
+                crate::storage::storage_api::set_bucket_metadata(bucket.to_owned(), metadata)
+                    .await
+                    .expect("publish bucket policy");
+            }
+
+            async fn read_version_bytes(store: &Arc<ECStore>, bucket: &str, key: &str, version_id: &str) -> Vec<u8> {
+                let opts = ObjectOptions {
+                    versioned: true,
+                    version_id: Some(version_id.to_owned()),
+                    ..Default::default()
+                };
+                let mut reader = store
+                    .get_object_reader(bucket, key, None, HeaderMap::new(), &opts)
+                    .await
+                    .expect("read locked object version");
+                let mut bytes = Vec::new();
+                reader.stream.read_to_end(&mut bytes).await.expect("read object bytes");
+                bytes
+            }
+
+            fn replication_put_envelope(bucket: &str, key: &str, version_id: &str, headers: HeaderMap) -> RequestEnvelope {
+                let mut envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new());
+                envelope.install_req_info(crate::storage::req_info::ReqInfo {
+                    bucket: Some(bucket.to_owned()),
+                    object: Some(key.to_owned()),
+                    version_id: Some(version_id.to_owned()),
+                    replication_request_authorized: true,
+                    ..Default::default()
+                });
+                envelope
+            }
+
+            const T_OLD: &str = "2026-01-01T00:00:00Z";
+            const T_STALE: &str = "2025-01-01T00:00:00Z";
+            const T_NEW: &str = "2099-01-01T00:00:00Z";
+            const ALLOW_PUT_AND_REPLICATE: &str = r#"{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:PutObject","s3:ReplicateObject"],"Resource":["arn:aws:s3:::BUCKET/*"]}"#;
+            const ALLOW_ALL: &str =
+                r#"{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:*"],"Resource":["arn:aws:s3:::BUCKET/*"]}"#;
+            const DENY_BYPASS: &str = r#"{"Effect":"Deny","Principal":{"AWS":"*"},"Action":["s3:BypassGovernanceRetention"],"Resource":["arn:aws:s3:::BUCKET/*"]}"#;
+
+            let (store, context) = real_store_test_context().await;
+            let bucket = format!("forged-repl-worm-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(
+                    &bucket,
+                    &MakeBucketOptions {
+                        lock_enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create Object Lock bucket");
+            let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+
+            // Seed a COMPLIANCE + LegalHold ON version.
+            let compliance_key = "compliance-evidence.bin";
+            let compliance_payload = b"original compliance evidence";
+            let mut compliance_meta = HashMap::new();
+            compliance_meta.insert(AMZ_OBJECT_LOCK_MODE_LOWER.to_owned(), "COMPLIANCE".to_owned());
+            compliance_meta.insert(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), "2099-01-01T00:00:00Z".to_owned());
+            compliance_meta.insert(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER.to_owned(), "ON".to_owned());
+            insert_str(&mut compliance_meta, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, T_OLD.to_owned());
+            insert_str(&mut compliance_meta, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, T_OLD.to_owned());
+            let mut compliance_reader = StoragePutObjReader::from_vec(compliance_payload.to_vec());
+            let seeded_compliance = store
+                .put_object(
+                    &bucket,
+                    compliance_key,
+                    &mut compliance_reader,
+                    &ObjectOptions {
+                        versioned: true,
+                        user_defined: compliance_meta,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed COMPLIANCE + LegalHold version");
+            let compliance_vid = seeded_compliance.version_id.expect("compliance version id").to_string();
+
+            // Seed a GOVERNANCE-retained version.
+            let governance_key = "governance-evidence.bin";
+            let governance_payload = b"original governance evidence";
+            let mut governance_meta = HashMap::new();
+            governance_meta.insert(AMZ_OBJECT_LOCK_MODE_LOWER.to_owned(), "GOVERNANCE".to_owned());
+            governance_meta.insert(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), "2099-01-01T00:00:00Z".to_owned());
+            insert_str(&mut governance_meta, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, T_OLD.to_owned());
+            let mut governance_reader = StoragePutObjReader::from_vec(governance_payload.to_vec());
+            let seeded_governance = store
+                .put_object(
+                    &bucket,
+                    governance_key,
+                    &mut governance_reader,
+                    &ObjectOptions {
+                        versioned: true,
+                        user_defined: governance_meta,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed GOVERNANCE version");
+            let governance_vid = seeded_governance.version_id.expect("governance version id").to_string();
+
+            // 1. Caller with only PutObject + ReplicateObject cannot send source lock timestamp headers
+            //    (via either x-rustfs-* or x-minio-* alias) without PutObjectRetention / PutObjectLegalHold.
+            set_policy(&bucket, ALLOW_PUT_AND_REPLICATE).await;
+            for (header_name, header_val) in [
+                ("x-rustfs-source-replication-retention-timestamp", T_NEW),
+                ("x-minio-source-replication-legalhold-timestamp", T_NEW),
+            ] {
+                let mut headers = HeaderMap::new();
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+                headers.insert(HeaderName::from_static(header_name), HeaderValue::from_static(header_val));
+                let mut input = put_bytes(bucket.clone(), compliance_key, Bytes::from_static(b"forged"));
+                input.version_id = Some(compliance_vid.clone());
+                let err = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
+                .await
+                .expect_err("source lock timestamp headers must require PutObjectRetention/PutObjectLegalHold");
+                assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied, "{header_name}");
+            }
+
+            // 2. Even with full s3:* permissions, forged future timestamps omitting lock headers or
+            //    attempting to downgrade/shorten COMPLIANCE retention must be rejected.
+            set_policy(&bucket, ALLOW_ALL).await;
+            {
+                let mut headers = HeaderMap::new();
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, T_NEW);
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP, T_NEW);
+                let mut input = put_bytes(bucket.clone(), compliance_key, Bytes::from_static(b"forged"));
+                input.version_id = Some(compliance_vid.clone());
+                let err = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
+                .await
+                .expect_err("forged future timestamps must not clear COMPLIANCE or LegalHold");
+                assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied);
+            }
+            {
+                let mut headers = HeaderMap::new();
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, T_NEW);
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP, T_NEW);
+                let mut input = put_bytes(bucket.clone(), compliance_key, Bytes::from_static(b"forged"));
+                input.version_id = Some(compliance_vid.clone());
+                input.object_lock_mode = Some("GOVERNANCE".to_owned());
+                input.object_lock_retain_until_date = Some(
+                    time::OffsetDateTime::parse("2099-01-01T00:00:00Z", &time::format_description::well_known::Rfc3339)
+                        .expect("valid RFC3339 date"),
+                );
+                input.object_lock_legal_hold_status = Some("ON".to_owned());
+                let err = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
+                .await
+                .expect_err("replication PUT must not downgrade COMPLIANCE to GOVERNANCE");
+                assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied);
+            }
+
+            // 3. Stale timestamps and legitimate COMPLIANCE extension + LegalHold OFF updates must
+            //    never overwrite payload bytes, ETag, or mod_time on the locked version.
+            {
+                let mut headers = HeaderMap::new();
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, T_STALE);
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP, T_STALE);
+                insert_header(&mut headers, SUFFIX_SOURCE_MTIME, "2001-01-01T00:00:00Z");
+                insert_header(&mut headers, SUFFIX_SOURCE_ETAG, "deadbeefdeadbeefdeadbeefdeadbeef");
+                let mut input = put_bytes(bucket.clone(), compliance_key, Bytes::from_static(b"forged stale body 28 bytes!!"));
+                input.version_id = Some(compliance_vid.clone());
+                let out = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
+                .await
+                .expect("stale replication PUT stays idempotent without mutating locked bytes");
+                assert_eq!(out.e_tag.as_deref().map(|s| s.trim_matches('"')), seeded_compliance.etag.as_deref());
+                assert_eq!(
+                    read_version_bytes(&store, &bucket, compliance_key, &compliance_vid).await,
+                    compliance_payload
+                );
+            }
+            {
+                let mut headers = HeaderMap::new();
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, T_NEW);
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP, T_NEW);
+                insert_header(&mut headers, SUFFIX_SOURCE_MTIME, "2001-01-01T00:00:00Z");
+                insert_header(&mut headers, SUFFIX_SOURCE_ETAG, "0123456789abcdef0123456789abcdef");
+                let mut input = put_bytes(bucket.clone(), compliance_key, Bytes::from_static(b"forged same-len payload!!!!!"));
+                input.version_id = Some(compliance_vid.clone());
+                input.object_lock_mode = Some("COMPLIANCE".to_owned());
+                input.object_lock_retain_until_date = Some(
+                    time::OffsetDateTime::parse("2100-01-01T00:00:00Z", &time::format_description::well_known::Rfc3339)
+                        .expect("valid RFC3339 date"),
+                );
+                input.object_lock_legal_hold_status = Some("OFF".to_owned());
+                let out = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
+                .await
+                .expect("authorized COMPLIANCE extension + LegalHold release updates metadata only");
+                assert_eq!(out.e_tag.as_deref().map(|s| s.trim_matches('"')), seeded_compliance.etag.as_deref());
+
+                let info = store
+                    .get_object_info(
+                        &bucket,
+                        compliance_key,
+                        &ObjectOptions {
+                            versioned: true,
+                            version_id: Some(compliance_vid.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("load updated compliance object info");
+                assert_eq!(info.etag, seeded_compliance.etag);
+                assert_eq!(info.mod_time, seeded_compliance.mod_time);
+                assert_eq!(info.size, seeded_compliance.size);
+                assert_eq!(info.user_defined.get(AMZ_OBJECT_LOCK_MODE_LOWER).map(String::as_str), Some("COMPLIANCE"));
+                assert_eq!(
+                    info.user_defined
+                        .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
+                        .map(String::as_str),
+                    Some("2100-01-01T00:00:00Z")
+                );
+                assert_eq!(info.user_defined.get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER).map(String::as_str), Some("OFF"));
+                assert_eq!(
+                    read_version_bytes(&store, &bucket, compliance_key, &compliance_vid).await,
+                    compliance_payload,
+                    "locked version payload bytes must remain byte-for-byte immutable"
+                );
+            }
+
+            // 4. Clearing/weakening active GOVERNANCE via replication PUT requires s3:BypassGovernanceRetention.
+            set_policy(&bucket, &format!("{ALLOW_ALL},{DENY_BYPASS}")).await;
+            {
+                let mut headers = HeaderMap::new();
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, T_NEW);
+                let mut input = put_bytes(bucket.clone(), governance_key, Bytes::from_static(b"forged"));
+                input.version_id = Some(governance_vid.clone());
+                let err = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, governance_key, &governance_vid, headers), input),
+                )
+                .await
+                .expect_err("clearing GOVERNANCE via replication PUT without BypassGovernanceRetention must be denied");
+                assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied);
+            }
+            set_policy(&bucket, ALLOW_ALL).await;
+            {
+                let mut headers = HeaderMap::new();
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+                insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, T_NEW);
+                let mut input = put_bytes(bucket.clone(), governance_key, Bytes::from_static(b"forged"));
+                input.version_id = Some(governance_vid.clone());
+                Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, governance_key, &governance_vid, headers), input),
+                )
+                .await
+                .expect("clearing GOVERNANCE via replication PUT with BypassGovernanceRetention updates metadata only");
+                let info = store
+                    .get_object_info(
+                        &bucket,
+                        governance_key,
+                        &ObjectOptions {
+                            versioned: true,
+                            version_id: Some(governance_vid.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("load updated governance object info");
+                assert_eq!(info.etag, seeded_governance.etag);
+                assert_eq!(info.mod_time, seeded_governance.mod_time);
+                assert_eq!(info.user_defined.get(AMZ_OBJECT_LOCK_MODE_LOWER).map(String::as_str), None);
+                assert_eq!(
+                    read_version_bytes(&store, &bucket, governance_key, &governance_vid).await,
+                    governance_payload,
+                    "governance-locked version payload bytes must remain immutable on metadata-only LWW clear"
+                );
+            }
+        });
     }
 }
 
@@ -5012,11 +6666,13 @@ pub(crate) struct PollCountingBody {
 
 #[cfg(test)]
 impl PollCountingBody {
-    pub(crate) fn streaming_blob() -> (StreamingBlob, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    pub(crate) fn native_body() -> (NativeBody, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let body = StreamingBlob::new(Self {
-            polls: std::sync::Arc::clone(&polls),
-        });
+        let body_polls = std::sync::Arc::clone(&polls);
+        let body = super::native_body::from_io_stream(futures::stream::repeat_with(move || {
+            body_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Bytes::from_static(b"x"))
+        }));
         (body, polls)
     }
 }
@@ -5032,9 +6688,6 @@ impl Stream for PollCountingBody {
 }
 
 #[cfg(test)]
-impl ByteStream for PollCountingBody {}
-
-#[cfg(test)]
 mod oversize_single_upload_tests {
     use super::*;
 
@@ -5047,10 +6700,98 @@ mod oversize_single_upload_tests {
         assert!(reject_oversize_single_upload(-1).is_ok(), "unknown length is left to later validation");
 
         let err = reject_oversize_single_upload(ceiling + 1).expect_err("one byte over must be rejected");
-        assert_eq!(*err.code(), S3ErrorCode::EntityTooLarge);
-        assert_eq!(
-            err.message(),
-            Some(ApiError::error_code_to_message(&S3ErrorCode::EntityTooLarge).as_str())
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::EntityTooLarge);
+        assert_eq!(err.message(), Some("Your proposed upload exceeds the maximum allowed object size."));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn put_object_echoes_and_verifies_hoisted_checksum_headers() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+        let (store, context) = crate::app::object::test_support::real_store_test_context().await;
+        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        let bucket = format!("put-hoisted-checksum-{}", Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+
+        let payload = b"hoisted-put-checksum-payload";
+        let expected_sha256 = {
+            use sha2::{Digest, Sha256};
+            base64_simd::STANDARD.encode_to_string(Sha256::digest(payload))
+        };
+
+        // 1. Hoisted checksum + algorithm in headers (with DTO checksum fields None) succeeds and echoes checksum.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-checksum-sha256",
+            http::HeaderValue::from_str(&expected_sha256).expect("sha256 header"),
         );
+        headers.insert("x-amz-sdk-checksum-algorithm", http::HeaderValue::from_static("SHA256"));
+        let envelope = crate::app::RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: http::Method::PUT,
+                uri: http::Uri::from_static("/bucket/checked.txt"),
+                headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            http::Extensions::new(),
+        );
+        let input = PutObjectWriteInput {
+            bucket: bucket.clone(),
+            key: "checked.txt".to_owned(),
+            body: Some(NativeBody::from_bytes(Bytes::from_static(payload))),
+            content_length: Some(payload.len() as i64),
+            ..Default::default()
+        };
+        let output = Box::pin(usecase.execute_put_object(envelope, input))
+            .await
+            .expect("PUT with hoisted checksum should succeed");
+        assert_eq!(output.checksum_sha256.as_deref(), Some(expected_sha256.as_str()));
+
+        // 2. Mismatched hoisted checksum fails validation.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(
+            "x-amz-checksum-sha256",
+            http::HeaderValue::from_static("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        );
+        bad_headers.insert("x-amz-sdk-checksum-algorithm", http::HeaderValue::from_static("SHA256"));
+        let bad_envelope = crate::app::RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: http::Method::PUT,
+                uri: http::Uri::from_static("/bucket/bad.txt"),
+                headers: bad_headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            http::Extensions::new(),
+        );
+        let bad_input = PutObjectWriteInput {
+            bucket: bucket.clone(),
+            key: "bad.txt".to_owned(),
+            body: Some(NativeBody::from_bytes(Bytes::from_static(payload))),
+            content_length: Some(payload.len() as i64),
+            ..Default::default()
+        };
+        let err = Box::pin(usecase.execute_put_object(bad_envelope, bad_input))
+            .await
+            .expect_err("PUT with mismatched hoisted checksum must fail");
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::BadDigest);
+
+        store
+            .delete_bucket(
+                &bucket,
+                &DeleteBucketOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clean up hoisted checksum bucket");
     }
 }

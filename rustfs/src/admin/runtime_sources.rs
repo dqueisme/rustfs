@@ -20,7 +20,6 @@ pub(crate) use crate::app::admin_usecase::{
     AdminPoolStatus, DefaultAdminUsecase, QueryPoolStatusRequest, QueryServerInfoRequest,
 };
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
-use crate::app::object_usecase::DefaultObjectUsecase;
 use crate::runtime_sources as root_runtime_sources;
 pub(crate) use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_action_credentials, current_boot_time, current_bucket_metadata_handle,
@@ -45,10 +44,6 @@ pub(crate) fn default_admin_usecase() -> DefaultAdminUsecase {
     DefaultAdminUsecase::from_global()
 }
 
-pub(crate) fn default_object_usecase() -> DefaultObjectUsecase {
-    DefaultObjectUsecase::from_global()
-}
-
 pub(crate) fn current_app_context() -> Option<Arc<AppContext>> {
     crate::runtime_sources::current_app_context()
 }
@@ -66,10 +61,6 @@ pub(crate) fn current_object_data_cache() -> Option<Arc<ObjectDataCacheAdapter>>
     current_object_data_cache_handle_for_context(context.as_deref())
 }
 
-pub(crate) fn app_context_from_req<B>(req: &s3s::S3Request<B>) -> Option<Arc<AppContext>> {
-    app_context_from_extensions(&req.extensions)
-}
-
 pub(crate) fn app_context_from_envelope(envelope: &RequestEnvelope) -> Option<Arc<AppContext>> {
     match envelope.server_context() {
         Some(slot) => slot.installed_app_context(),
@@ -85,27 +76,6 @@ pub(crate) fn object_store_from_envelope(envelope: &RequestEnvelope) -> Option<A
     match envelope.server_context() {
         Some(slot) => slot.installed_object_store(),
         None => current_object_store_handle(),
-    }
-}
-
-/// Resolve an application context from request extensions.
-///
-/// An injected slot identifies the server that owns the request. If that
-/// server has not finished startup yet, returning its ambient global context
-/// could select a different server, so this fails closed. Only requests with
-/// no slot retain the legacy ambient fallback.
-/// [`object_store_from_envelope`] for handlers still on the s3s request.
-pub(crate) fn object_store_from_req<B>(req: &s3s::S3Request<B>) -> Option<Arc<ECStore>> {
-    match req.extensions.get::<Arc<ServerContextSlot>>() {
-        Some(slot) => slot.installed_object_store(),
-        None => current_object_store_handle(),
-    }
-}
-
-pub(crate) fn app_context_from_extensions(extensions: &http::Extensions) -> Option<Arc<AppContext>> {
-    match extensions.get::<Arc<ServerContextSlot>>() {
-        Some(slot) => slot.installed_app_context(),
-        None => current_app_context(),
     }
 }
 
@@ -167,19 +137,17 @@ pub(crate) fn publish_storage_class_config(config: StorageClassConfig) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppContext, IamInterface, KmsInterface, ServerContextSlot, app_context_from_envelope, app_context_from_extensions,
-        app_context_from_req, current_app_context, object_store_from_envelope, publish_test_app_context,
+        AppContext, IamInterface, KmsInterface, ServerContextSlot, app_context_from_envelope, current_app_context,
+        object_store_from_envelope, publish_test_app_context,
     };
     use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-    use crate::admin::router::S3Router;
-    use crate::app::RequestEnvelope;
+    use crate::admin::router::{S3Router, call_legacy};
+    use crate::app::{RequestEnvelope, RequestHead};
     use hyper::{Method, StatusCode};
     use matchit::Params;
     use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
     use rustfs_kms::KmsServiceManager;
-    use rustfs_s3_types::{S3ErrorCode, s3_error};
-    use s3s::route::S3Route;
-    use s3s::{Body, S3Request};
+    use rustfs_s3_types::s3_error;
     use std::sync::Arc;
 
     struct UnreadyIam;
@@ -222,22 +190,18 @@ mod tests {
         Arc::new(AppContext::new(context.object_store(), Arc::new(UnreadyIam), Arc::new(TestKms)))
     }
 
-    fn request(extensions: http::Extensions) -> S3Request<Body> {
-        S3Request {
-            input: Body::empty(),
-            method: Method::GET,
-            uri: "/context-probe".parse().expect("test URI"),
-            headers: http::HeaderMap::new(),
-            extensions,
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
-    }
-
     fn envelope(extensions: http::Extensions) -> RequestEnvelope {
-        RequestEnvelope::from_s3s(&request(extensions))
+        RequestEnvelope::from_parts(
+            RequestHead {
+                method: Method::GET,
+                uri: "/context-probe".parse().expect("test URI"),
+                headers: http::HeaderMap::new(),
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        )
     }
 
     #[tokio::test]
@@ -248,9 +212,8 @@ mod tests {
         let mut extensions = http::Extensions::new();
         extensions.insert(slot);
 
-        assert!(app_context_from_extensions(&extensions).is_none());
-        assert!(object_store_from_envelope(&envelope(extensions.clone())).is_none());
-        assert!(app_context_from_req(&request(extensions)).is_none());
+        assert!(app_context_from_envelope(&envelope(extensions.clone())).is_none());
+        assert!(object_store_from_envelope(&envelope(extensions)).is_none());
         assert!(Arc::ptr_eq(
             &current_app_context().expect("ambient context must remain available"),
             &ambient
@@ -267,7 +230,7 @@ mod tests {
         let mut extensions = http::Extensions::new();
         extensions.insert(slot);
 
-        let resolved = app_context_from_extensions(&extensions).expect("installed slot must resolve");
+        let resolved = app_context_from_envelope(&envelope(extensions)).expect("installed slot must resolve");
         assert!(Arc::ptr_eq(&resolved, &installed));
         assert!(!Arc::ptr_eq(&resolved, &ambient));
     }
@@ -278,7 +241,7 @@ mod tests {
         let ambient = ambient_context().await;
         let extensions = http::Extensions::new();
 
-        let resolved = app_context_from_extensions(&extensions).expect("legacy request must use ambient context");
+        let resolved = app_context_from_envelope(&envelope(extensions.clone())).expect("legacy request must use ambient context");
         assert!(Arc::ptr_eq(&resolved, &ambient));
         assert!(object_store_from_envelope(&envelope(extensions)).is_some());
     }
@@ -360,15 +323,13 @@ mod tests {
             .insert(Method::GET, "/context-probe", ContextDependentAdminRoute)
             .expect("register test route");
 
-        let err = router
-            .call(request(http::Extensions::new()))
+        let err = call_legacy(&router, Method::GET, "/context-probe", http::Extensions::new())
             .await
             .expect_err("empty slot must fail closed");
-        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable.into());
+        assert_eq!(err.code().as_str(), rustfs_s3_types::S3ErrorCode::ServiceUnavailable.as_str());
 
         assert!(slot.install(distinct_context(&ambient)));
-        let response = router
-            .call(request(http::Extensions::new()))
+        let response = call_legacy(&router, Method::GET, "/context-probe", http::Extensions::new())
             .await
             .expect("installed slot must serve request");
         assert_eq!(response.status, Some(StatusCode::NO_CONTENT));

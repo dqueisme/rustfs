@@ -25,13 +25,47 @@ use super::super::{
     reduce_write_quorum_errs,
 };
 use crate::api::bucket::metadata_sys;
-use crate::disk::DiskAPI;
+use crate::disk::{DiskAPI, DiskStore, VolumeInfo};
+use futures::{Stream, StreamExt, stream::FuturesUnordered};
 
 #[derive(Clone, Copy)]
 pub(crate) enum BucketInfoQuorum {
     Read,
     Write,
     HealCandidates,
+}
+
+async fn stat_bucket_volume(disk: Option<DiskStore>, bucket: &str) -> crate::disk::error::Result<VolumeInfo> {
+    match disk {
+        Some(disk) => disk.stat_volume(bucket).await,
+        None => Err(DiskError::DiskNotFound),
+    }
+}
+
+async fn collect_bucket_presence(
+    mut probes: impl Stream<Item = crate::disk::error::Result<()>> + Unpin,
+    disk_count: usize,
+) -> Result<()> {
+    let required = disk_count.div_ceil(2).max(1);
+    let mut successes = 0;
+    let mut errors = Vec::new();
+    while let Some(result) = probes.next().await {
+        match result {
+            Ok(()) => {
+                successes += 1;
+                // The reducer favors success on ties, so the remaining disks
+                // cannot change this decision. Presence doesn't use timestamps.
+                if successes == required {
+                    return Ok(());
+                }
+            }
+            Err(err) => errors.push(Some(err)),
+        }
+    }
+    errors.resize_with(errors.len() + successes, || None);
+    Err(reduce_read_quorum_errs(&errors, BUCKET_OP_IGNORED_ERRS, required)
+        .unwrap_or(DiskError::ErasureReadQuorum)
+        .into())
 }
 
 impl SetDisks {
@@ -43,12 +77,9 @@ impl SetDisks {
             return Err(Error::ErasureReadQuorum);
         }
 
-        let futures = disks.into_iter().map(|disk| async move {
-            match disk {
-                Some(disk) => disk.stat_volume(bucket).await.map(|_| ()),
-                None => Err(DiskError::DiskNotFound),
-            }
-        });
+        let futures = disks
+            .into_iter()
+            .map(|disk| async move { stat_bucket_volume(disk, bucket).await.map(|_| ()) });
         let results = join_all(futures).await;
         let mut volume_present = false;
         let mut first_unknown = None;
@@ -70,53 +101,82 @@ impl SetDisks {
         Ok(())
     }
 
+    pub(crate) async fn check_bucket_presence_at_read_quorum(&self, bucket: &str) -> Result<()> {
+        let disks = self.disk_inventory().await;
+        let disk_count = disks.len();
+        let probes = disks
+            .into_iter()
+            .map(|disk| async move { stat_bucket_volume(disk, bucket).await.map(|_| ()) })
+            .collect::<FuturesUnordered<_>>();
+        collect_bucket_presence(probes, disk_count).await
+    }
+
     pub(crate) async fn stat_bucket_with_quorum(&self, bucket: &str, quorum: BucketInfoQuorum) -> Result<BucketInfo> {
         let disks = self.disk_inventory().await;
         let disk_count = disks.len();
-        let mut futures = Vec::with_capacity(disk_count);
-        for disk in disks {
-            let bucket = bucket.to_string();
-            futures.push(async move {
-                match disk {
-                    Some(disk) => disk.stat_volume(&bucket).await,
-                    None => Err(DiskError::DiskNotFound),
-                }
-            });
-        }
-
-        let results = join_all(futures).await;
-        let mut infos = Vec::with_capacity(results.len());
-        let mut errs = Vec::with_capacity(results.len());
-        for result in results {
+        let required = match quorum {
+            // Bucket mutations use a majority regardless of object storage
+            // class. A namespace read must intersect that majority; object
+            // readers still enforce the persisted layout's data-shard quorum.
+            BucketInfoQuorum::Read => disk_count.div_ceil(2).max(1),
+            BucketInfoQuorum::Write | BucketInfoQuorum::HealCandidates => disk_count / 2 + 1,
+        };
+        let strict_majority = disk_count / 2 + 1;
+        let mut probes = disks
+            .into_iter()
+            .map(|disk| stat_bucket_volume(disk, bucket))
+            .collect::<FuturesUnordered<_>>();
+        let mut first_info = None;
+        let mut errs = Vec::with_capacity(disk_count);
+        let mut successes = 0usize;
+        let mut not_found = 0usize;
+        let mut remaining = disk_count;
+        while let Some(result) = probes.next().await {
+            remaining = remaining.saturating_sub(1);
             match result {
                 Ok(info) => {
-                    infos.push(Some(info));
+                    successes += 1;
+                    if first_info.is_none() {
+                        first_info = Some(info);
+                    }
                     errs.push(None);
+                    // Once enough disks confirm the bucket exists, remaining hung
+                    // peers (e.g. SIGSTOP grey failure) cannot overturn quorum.
+                    if successes >= required {
+                        return first_info
+                            .map(|info| BucketInfo {
+                                name: info.name,
+                                created: info.created,
+                                ..Default::default()
+                            })
+                            .ok_or(Error::VolumeNotFound);
+                    }
                 }
                 Err(err) => {
-                    infos.push(None);
+                    if matches!(err, DiskError::VolumeNotFound) {
+                        not_found += 1;
+                    }
                     errs.push(Some(err));
+                    // If a strict majority reports VolumeNotFound and remaining
+                    // disks can no longer reach success quorum, absence is decisive.
+                    if not_found >= strict_majority && successes + remaining < required {
+                        return Err(Error::VolumeNotFound);
+                    }
                 }
             }
         }
 
         let error = match quorum {
-            // Bucket mutations use a majority regardless of object storage
-            // class. A namespace read must intersect that majority; object
-            // readers still enforce the persisted layout's data-shard quorum.
-            BucketInfoQuorum::Read => reduce_read_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, disk_count.div_ceil(2).max(1)),
+            BucketInfoQuorum::Read => reduce_read_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, required),
             BucketInfoQuorum::Write | BucketInfoQuorum::HealCandidates => {
-                reduce_write_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, disk_count / 2 + 1)
+                reduce_write_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, required)
             }
         };
         if let Some(err) = error {
             return Err(err.into());
         }
 
-        infos
-            .into_iter()
-            .flatten()
-            .next()
+        first_info
             .map(|info| BucketInfo {
                 name: info.name,
                 created: info.created,
@@ -240,7 +300,7 @@ impl SetDisks {
 impl BucketOperations for SetDisks {
     type Error = Error;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
         let disks = self.disk_inventory().await;
         let write_quorum = (disks.len() / 2) + 1;
@@ -274,7 +334,7 @@ impl BucketOperations for SetDisks {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_bucket_info(&self, bucket: &str, _opts: &BucketOptions) -> Result<BucketInfo> {
         let mut info = self.stat_bucket_with_quorum(bucket, BucketInfoQuorum::Write).await?;
         if let Ok(sys) = metadata_sys::get(bucket).await {
@@ -284,12 +344,12 @@ impl BucketOperations for SetDisks {
         Ok(info)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
         Ok(self.list_bucket_for_scanner(opts).await?.0)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
         let disks = self.disk_inventory().await;
         let write_quorum = (disks.len() / 2) + 1;
@@ -339,5 +399,48 @@ impl BucketOperations for SetDisks {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{FutureExt, stream};
+
+    #[test]
+    fn bucket_presence_returns_with_a_silent_peer() {
+        let probes = stream::iter([Err(DiskError::VolumeNotFound), Ok(()), Ok(())]).chain(stream::pending());
+
+        collect_bucket_presence(probes, 4)
+            .now_or_never()
+            .expect("read quorum must return before the fourth probe replies")
+            .expect("two successes win even if both other disks report a missing volume");
+    }
+
+    #[tokio::test]
+    async fn bucket_presence_preserves_absence_and_read_quorum_errors() {
+        let probes = stream::iter([Ok(()), Err(DiskError::VolumeNotFound), Err(DiskError::DiskNotFound)]);
+        assert!(
+            collect_bucket_presence(probes.chain(stream::pending()), 4)
+                .now_or_never()
+                .is_none(),
+            "the last disk can still prove either presence or absence"
+        );
+
+        let missing = stream::iter([
+            Ok(()),
+            Err(DiskError::VolumeNotFound),
+            Err(DiskError::DiskNotFound),
+            Err(DiskError::VolumeNotFound),
+        ]);
+        assert!(matches!(collect_bucket_presence(missing, 4).await, Err(Error::VolumeNotFound)));
+
+        let unavailable = stream::iter([
+            Ok(()),
+            Err(DiskError::VolumeNotFound),
+            Err(DiskError::DiskNotFound),
+            Err(DiskError::DiskNotFound),
+        ]);
+        assert!(matches!(collect_bucket_presence(unavailable, 4).await, Err(Error::ErasureReadQuorum)));
     }
 }

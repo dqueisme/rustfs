@@ -27,7 +27,7 @@ documentation = "https://docs.rs/rustfs-s3-client/latest/rustfs_s3_client/"
 
 [features]
 default = []
-fips = ["rustfs-tls-runtime/fips"]
+fips = ["rustfs-signer/fips", "rustfs-tls-runtime/fips"]
 
 [dependencies]
 rustfs-checksums.workspace = true
@@ -69,10 +69,6 @@ tracing.workspace = true
 url.workspace = true
 urlencoding = { workspace = true }
 uuid = { workspace = true, features = ["v4", "fast-rng", "serde", "macro-diagnostics"] }
-
-# The remote error code table is checked against the legacy client's.
-[dev-dependencies]
-s3s = { workspace = true, features = ["minio"] }
 
 [lints]
 workspace = true

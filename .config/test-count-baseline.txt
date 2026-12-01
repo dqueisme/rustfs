@@ -22,7 +22,7 @@ rustfs-connect-symbol-catalog	6	0
 rustfs-credentials	24	0
 rustfs-crypto	67	0
 rustfs-data-usage	58	0
-rustfs-ecstore	7858	2
+rustfs-ecstore	7858	3
 rustfs-extension-schema	23	0
 rustfs-filemeta	361	0
 rustfs-gateway-adapter	74	0
@@ -57,6 +57,7 @@ rustfs-scanner	1392	20
 rustfs-scanner-metrics	90	0
 rustfs-security-governance	20	0
 rustfs-signer	34	0
+rustfs-sse	145	0
 rustfs-storage-api	34	0
 rustfs-targets	612	26
 rustfs-test-utils	1	0

@@ -12,68 +12,51 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The s3s compatibility patch layers of the external HTTP stack, one file per
-//! layer, grouped so that T2.12 (rustfs/backlog#2771) can delete them together
-//! once the gateway stack replaces the s3s edge.
+//! Compatibility layers retained on the external HTTP stack after the gateway
+//! cutover, one file per layer.
 //!
-//! Every module here patches a behaviour of the s3s edge rather than owning a
-//! RustFS behaviour of its own. None of them is installed from here:
-//! `server::http::external_service_stack!` installs them in the canonical
-//! order documented beside it, and `server::http::tests::stack_census` pins
-//! that order. Each file header names the s3s behaviour it patches, the
-//! gateway mechanism that replaces it, and the task that removes it.
+//! None of them is installed from here: `server::http::external_service_stack!`
+//! installs them in the canonical order documented beside it, and
+//! `server::http::tests::stack_census` / `middleware_matrix_census` pin that
+//! order.
 //!
-//! Replaced by: the per-layer gateway mechanisms below (gateway
-//! `docs/middleware.md`, "The nine RustFS tower patch layers"; the two layers
-//! outside that table name their replacement in their own header).
-//! Removed by: T2.12 (rustfs/backlog#2771).
+//! T2.12 (`rustfs/backlog#2771`, 2026-11-11 ruling and 2026-11-24 audit):
 //!
-//! | Layer | Replaced by |
+//! - Deleted outright (replaced by the gateway edge): `DoubleSlashListBucketsCompatLayer`,
+//!   `VirtualHostStyleHintLayer`, `S3ErrorMessageCompatLayer`, `ObjectAttributesEtagFixLayer`,
+//!   and `SigV4HeaderGuardLayer`. `server::gateway_stack::tests::legacy_layers` pins what each
+//!   of them made the legacy stack answer against the gateway stack alone.
+//! - Retained on the outer stack for active non-S3 or shared outer-edge responsibilities until
+//!   each remaining non-S3 route has an equivalent post-cutover replacement:
+//!
+//! | Layer | Active outer-edge responsibility |
 //! | --- | --- |
-//! | `BodylessStatusFixLayer` | the gateway response invariants (row 1) |
-//! | `HeadRequestBodyFixLayer` | the same invariants on the refusal path (row 2) |
-//! | `DoubleSlashListBucketsCompatLayer` | the route table: `//` and `/` both name `ListBuckets` (row 3) |
-//! | `VirtualHostStyleHintLayer` | `HostResolver`'s diagnostic (row 4) |
-//! | `EmptyBodyContentLengthCompatLayer` | `StageFilter::on_wire` (row 5) |
-//! | `S3ErrorMessageCompatLayer` | the dialect error-render policy, `StageFilter::on_response` as the escape hatch (row 6) |
-//! | `ObjectAttributesEtagFixLayer` | the quirk table (`q-mpu-attributes-etag-0036`), `OpLayer<GetObjectAttributes>` to override (row 7) |
-//! | `StsQueryApiCompatLayer` | STS extension operations behind a `QueryPresent` route predicate (row 8) |
-//! | `IcebergRestErrorCompatLayer` | the `rustfs` dialect's claimed table-catalog surface (gateway ADR-0031) |
-//! | `SigV4HeaderGuardLayer` | `rustfs-gateway-sig` signed-header enforcement (`SignedHeaderSet::parse_and_enforce`) |
+//! | `BodylessStatusFixLayer` | enforces bodyless `1xx`/`204`/`205`/`304` across gateway, website, console, and outer layers |
+//! | `HeadRequestBodyFixLayer` | strips `HEAD` response bodies across gateway, website, console, and outer layers |
+//! | `EmptyBodyContentLengthCompatLayer` | S3 half retired; keeps admin, console, and internode `Content-Length: 0` handling |
+//! | `StsQueryApiCompatLayer` | wraps outer short-circuit STS errors in XML and marks requests for compression |
+//! | `IcebergRestErrorCompatLayer` | converts table-catalog XML errors into Iceberg REST JSON envelopes |
 //!
-//! `ConditionalCorsLayer` (row 9) is outside the list rustfs/backlog#2787
-//! moves and stays in `server/layer.rs`.
+//! `ConditionalCorsLayer` is outside this module and stays in `server/layer.rs`.
 //!
 //! This file also holds the three helpers shared by more than one patch layer
 //! (`SerializedS3Error`, `xml_escape`, `is_xml_response`) and, under test, the
 //! fixed-response fixture shared by the response-rewriting layers' tests.
 
 mod bodyless_status_fix;
-mod double_slash_list_buckets_compat;
 mod empty_body_content_length_compat;
 mod head_request_body_fix;
 mod iceberg_rest_error_compat;
-mod object_attributes_etag_fix;
-mod s3_error_message_compat;
-mod sigv4_header_guard;
 mod sts_query_api_compat;
-mod virtual_host_style_hint;
 
 pub(crate) use bodyless_status_fix::BodylessStatusFixLayer;
-pub(crate) use double_slash_list_buckets_compat::DoubleSlashListBucketsCompatLayer;
 pub(crate) use empty_body_content_length_compat::EmptyBodyContentLengthCompatLayer;
 pub(crate) use head_request_body_fix::HeadRequestBodyFixLayer;
 pub(crate) use iceberg_rest_error_compat::IcebergRestErrorCompatLayer;
-pub(crate) use object_attributes_etag_fix::ObjectAttributesEtagFixLayer;
-pub(crate) use s3_error_message_compat::S3ErrorMessageCompatLayer;
-pub(crate) use sigv4_header_guard::SigV4HeaderGuardLayer;
 pub(crate) use sts_query_api_compat::{StsQueryApiCompatLayer, StsQueryRequest};
-pub(crate) use virtual_host_style_hint::VirtualHostStyleHintLayer;
 
 #[cfg(test)]
 pub(super) use empty_body_content_length_compat::is_empty_body_console_path;
-#[cfg(test)]
-pub(super) use object_attributes_etag_fix::is_object_attributes_request;
 
 use http::HeaderMap;
 use http_body::Body;

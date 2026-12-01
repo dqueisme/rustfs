@@ -20,6 +20,8 @@ use crate::test_metrics::CapturingRecorder;
 use rustfs_data_usage::{BucketUsageInfo, DataUsageInfo};
 use std::time::SystemTime;
 
+mod native_compatibility;
+
 async fn stop_reporting_fixture(store: &crate::store::ECStore) {
     if let Some(cancel) = store.ctx.background_cancel_token() {
         cancel.cancel();
@@ -90,6 +92,10 @@ async fn install_reporting_snapshot(
 #[tokio::test(flavor = "current_thread")]
 #[serial]
 async fn durable_quota_reporting_retires_degraded_floors_without_changing_ledger_admission() {
+    assert_durable_quota_reporting_preserves_admission().await;
+}
+
+async fn assert_durable_quota_reporting_preserves_admission() {
     let recorder = CapturingRecorder::default();
     let _recorder = metrics::set_default_local_recorder(&recorder);
     for protocol in [1, 2] {
@@ -196,6 +202,11 @@ async fn durable_quota_reporting_retires_degraded_floors_without_changing_ledger
                 .expect("fixture cache cleanup");
             crate::data_usage::invalidate_data_usage_snapshot_cache().await;
             stop_reporting_fixture(&store).await;
+            for dir in _dirs {
+                let path = dir.path().to_path_buf();
+                dir.close().expect("remove durable quota reporting fixture");
+                assert!(!path.exists());
+            }
         }
     }
 }
@@ -203,6 +214,10 @@ async fn durable_quota_reporting_retires_degraded_floors_without_changing_ledger
 #[tokio::test]
 #[serial]
 async fn snapshot_quota_admission_retains_degraded_floors_until_migration() {
+    assert_snapshot_quota_preserves_degraded_floors().await;
+}
+
+async fn assert_snapshot_quota_preserves_degraded_floors() {
     for source in ["missing", "legacy", "incomplete", "observed"] {
         let (_dirs, store, _) = isolated_durable_quota_store().await;
         let bucket = format!("quota-compat-{}", Uuid::new_v4().simple());
@@ -233,12 +248,21 @@ async fn snapshot_quota_admission_retains_degraded_floors_until_migration() {
             .expect("fixture cache cleanup");
         crate::data_usage::invalidate_data_usage_snapshot_cache().await;
         stop_reporting_fixture(&store).await;
+        for dir in _dirs {
+            let path = dir.path().to_path_buf();
+            dir.close().expect("remove legacy quota reporting fixture");
+            assert!(!path.exists());
+        }
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[serial]
 async fn quota_without_limit_keeps_the_zero_usage_io_fast_path() {
+    assert_unlimited_quota_preserves_fast_path().await;
+}
+
+async fn assert_unlimited_quota_preserves_fast_path() {
     let (_dirs, store, sys) = isolated_durable_quota_store().await;
     let bucket = format!("quota-unlimited-{}", Uuid::new_v4().simple());
     create_bucket_with_quota_json(
@@ -259,6 +283,11 @@ async fn quota_without_limit_keeps_the_zero_usage_io_fast_path() {
     assert_eq!(recorder.counter_value(METRIC_QUOTA_USAGE_REPORT_UNAVAILABLE_TOTAL, &[]), 0);
     assert_eq!(crate::data_usage::reload_unknown_bucket_usage_calls_for_test(&bucket), 0);
     stop_reporting_fixture(&store).await;
+    for dir in _dirs {
+        let path = dir.path().to_path_buf();
+        dir.close().expect("remove unlimited quota reporting fixture");
+        assert!(!path.exists());
+    }
 }
 
 #[tokio::test]
@@ -322,6 +351,41 @@ async fn quota_statistics_remain_available_without_a_complete_scanner_snapshot()
             );
         }
     }
+}
+
+#[tokio::test]
+#[serial]
+async fn quota_statistics_exclude_local_deletes_while_snapshot_admission_retains_them() {
+    let (_dirs, store, _) = isolated_durable_quota_store().await;
+    let bucket = format!("quota-delete-report-{}", Uuid::new_v4().simple());
+    create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(100)).await;
+    // Keep the snapshot-protocol control from initiating a background migration.
+    let metadata_sys = BucketMetadataSys::new(store.clone());
+    let (metadata, _) = metadata_sys.get_config(&bucket).await.expect("load quota metadata");
+    metadata_sys.set(bucket.clone(), metadata).await;
+    let checker = QuotaChecker::new(Arc::new(RwLock::new(metadata_sys)));
+    install_reporting_snapshot(store.clone(), &bucket, "complete", 60).await;
+    crate::data_usage::record_bucket_object_write_memory(&bucket, None, 40).await;
+
+    for (deleted, expected) in [(60, 40), (40, 0)] {
+        crate::data_usage::record_bucket_object_delete_memory(&bucket, deleted, true).await;
+        let (quota, usage) = checker.get_quota_stats(&bucket).await.expect("read quota statistics");
+        assert_eq!(quota.quota, Some(100));
+        assert_eq!(usage, Some(expected), "read-only quota GETs must report the surviving bytes");
+
+        let check = checker
+            .check_quota(&bucket, QuotaOperation::PutObject, 1)
+            .await
+            .expect("check snapshot quota");
+        assert_eq!(check.current_usage, Some(100));
+        assert!(!check.allowed, "reading statistics must not release held bytes for writes");
+    }
+
+    crate::data_usage::prepare_bucket_usage_for_namespace_change(&bucket, None)
+        .await
+        .expect("fixture cache cleanup");
+    crate::data_usage::invalidate_data_usage_snapshot_cache().await;
+    stop_reporting_fixture(&store).await;
 }
 
 #[tokio::test]

@@ -15,23 +15,15 @@
 //! Test-only scaffolding shared by the object use-case test modules.
 
 use super::*;
-use http::{Extensions, HeaderMap, Method, Uri};
 use std::sync::Arc;
 
-pub(super) use crate::app::storage_api::s3::UploadStreamError;
-
-pub(super) fn build_request<T>(input: T, method: Method) -> S3Request<T> {
-    S3Request {
-        input,
-        method,
-        uri: Uri::from_static("/"),
-        headers: HeaderMap::new(),
-        extensions: Extensions::new(),
-        credentials: None,
-        region: None,
-        service: None,
-        trailing_headers: None,
-    }
+/// User metadata `key` as a client reads it back from stored `metadata`.
+///
+/// Tests assert on this rather than on a stored key: the key user metadata is
+/// stored under differs between build variants, the value a client reads back
+/// does not.
+pub(super) fn visible_user_metadata(metadata: &HashMap<String, String>, key: &str) -> Option<String> {
+    filter_object_metadata(metadata).and_then(|visible| visible.get(key).cloned())
 }
 
 pub(super) async fn real_cold_fill_test_context() -> (Arc<ECStore>, Arc<AppContext>) {

@@ -1164,25 +1164,80 @@ fn capacity_target_physical_bytes(data_bytes: usize, layout: DecommissionErasure
     Ok(capacity_mul_div_ceil(data_bytes, layout.width(), layout.data))
 }
 
+fn directory_owned_bytes_excluding_meta_sync(root: &std::path::Path) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if dir == root && name.to_string_lossy() == crate::disk::RUSTFS_META_BUCKET {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(usize::try_from(meta.len()).unwrap_or(usize::MAX));
+            }
+        }
+    }
+    total
+}
+
 async fn decommission_owned_physical_usage(sets: &Sets, layout: DecommissionErasureLayout) -> HashMap<i32, usize> {
+    let bypass_shared_mount_check = rustfs_utils::get_env_bool_with_aliases(
+        rustfs_config::ENV_UNSAFE_BYPASS_DISK_CHECK,
+        &[rustfs_config::ENV_MINIO_CI],
+        rustfs_config::DEFAULT_UNSAFE_BYPASS_DISK_CHECK,
+    );
     let mut usage = HashMap::with_capacity(sets.disk_set.len());
     for (set_index, set) in sets.disk_set.iter().enumerate() {
-        let Ok(cache) = load_data_usage_cache(set.as_ref(), DATA_USAGE_CACHE_NAME).await else {
+        let Ok(set_index_i32) = i32::try_from(set_index) else {
             continue;
         };
-        let data_usage = cache.dui(DATA_USAGE_ROOT, &[]);
-        if !data_usage.is_complete_bucket_usage_snapshot() {
-            continue;
+        if let Ok(cache) = load_data_usage_cache(set.as_ref(), DATA_USAGE_CACHE_NAME).await {
+            let data_usage = cache.dui(DATA_USAGE_ROOT, &[]);
+            if data_usage.is_complete_bucket_usage_snapshot()
+                && let Ok(logical_bytes) = usize::try_from(data_usage.objects_total_size)
+            {
+                // The data-usage snapshot excludes unrelated files on a shared mount.
+                // Convert logical object bytes to the source set's physical EC footprint.
+                usage.insert(set_index_i32, capacity_mul_div_ceil(logical_bytes, layout.width(), layout.data));
+                continue;
+            }
         }
-        let Ok(logical_bytes) = usize::try_from(data_usage.objects_total_size) else {
-            continue;
-        };
-        let Ok(set_index) = i32::try_from(set_index) else {
-            continue;
-        };
-        // The data-usage snapshot excludes unrelated files on a shared mount.
-        // Convert logical object bytes to the source set's physical EC footprint.
-        usage.insert(set_index, capacity_mul_div_ceil(logical_bytes, layout.width(), layout.data));
+        if bypass_shared_mount_check {
+            let local_roots: Vec<std::path::PathBuf> = sets
+                .endpoints
+                .endpoints
+                .as_ref()
+                .iter()
+                .filter(|ep| ep.is_local && ep.set_idx == set_index_i32)
+                .map(|ep| std::path::PathBuf::from(ep.get_file_path()))
+                .collect();
+            if !local_roots.is_empty()
+                && let Ok(max_drive_bytes) = tokio::task::spawn_blocking(move || {
+                    local_roots
+                        .iter()
+                        .map(|root| directory_owned_bytes_excluding_meta_sync(root))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .await
+            {
+                usage.insert(set_index_i32, max_drive_bytes.saturating_mul(layout.width()));
+            }
+        }
     }
     usage
 }
@@ -3821,7 +3876,7 @@ where
     usize::try_from(size).unwrap_or_default()
 }
 
-fn is_decommission_set_local_usage_cache(bucket: &str, object: &str) -> bool {
+fn is_decommission_set_local_scanner_object(bucket: &str, object: &str) -> bool {
     if bucket != RUSTFS_META_BUCKET {
         return false;
     }
@@ -3831,8 +3886,11 @@ fn is_decommission_set_local_usage_cache(bucket: &str, object: &str) -> bool {
     else {
         return false;
     };
-    let name = match path.rsplit_once('/') {
-        Some((bucket, name)) if !bucket.is_empty() && !bucket.contains('/') && bucket != "." && bucket != ".." => name,
+    let name = match path.split_once('/') {
+        Some((bucket, rustfs_data_usage::BUCKET_SCAN_PROGRESS_OBJECT_NAME)) => {
+            return !crate::store::utils::is_reserved_or_invalid_bucket(bucket, false);
+        }
+        Some((bucket, name)) if !bucket.is_empty() && bucket != "." && bucket != ".." => name,
         Some(_) => return false,
         None => path,
     };
@@ -6400,7 +6458,7 @@ pub(crate) struct PoolMetaWriteState {
     pool_meta_absent: bool,
     bootstrap_authority: PoolMetaBootstrapAuthority,
     /// First-hand bootstrap authority this process holds for each pool
-    /// (index = pool index): `Fresh` only for pools it formatted itself,
+    /// (index = pool index): `Fresh` for pools it formatted or resumed from a complete durable plan,
     /// `LegacyAdoption` only for pools whose migration it verified. Empty when
     /// the caller tracks deployment-wide authority only.
     pool_bootstrap_authorities: Vec<PoolMetaBootstrapAuthority>,
@@ -6478,8 +6536,7 @@ impl PoolMetaWriteState {
     }
 
     /// Startup state for a process that loaded every pool format itself and
-    /// remembers, per pool, whether it created (or adopted) that pool
-    /// first-hand. Deployment-wide authority is the conjunction across pools:
+    /// remembers, per pool, whether it created, durably resumed, or adopted that pool. Deployment-wide authority is the conjunction across pools:
     /// any pool this process merely read yields `None`, exactly as before.
     pub(crate) fn for_startup_with_pool_bootstrap_authorities(
         cluster_id: uuid::Uuid,
@@ -6510,7 +6567,7 @@ impl PoolMetaWriteState {
             .is_some_and(|authority| authority.is_proven())
     }
 
-    /// Pools this process formatted or adopted first-hand during this startup.
+    /// Pools this process formatted, durably resumed, or adopted during startup.
     pub(crate) fn attested_pool_indices(&self) -> Vec<usize> {
         self.pool_bootstrap_authorities
             .iter()
@@ -6527,7 +6584,7 @@ impl PoolMetaWriteState {
     /// [`PoolMetaIdentityWriteScope::Pools`]), so a complete, agreeing pending
     /// set proves that every pool joined this bootstrap fresh. A missing,
     /// corrupt, or disagreeing replica keeps the writer fail-closed, and a
-    /// restart without first-hand proof never reopens bootstrap on its own.
+    /// restart requires a complete durable format plan to recover creator proof.
     fn pending_identity_attested_by_every_pool(&self) -> bool {
         self.elected_bootstrap_writer == Some(true)
             && self.pool_bootstrap_authority_proven(0)
@@ -6757,6 +6814,27 @@ impl PoolMetaWriteState {
 
     pub(crate) fn identity_requires_repair(&self) -> bool {
         self.expected_cluster_id.is_some() && (self.identity_needs_repair || self.identity_initialized != Some(true))
+    }
+
+    /// A committed predecessor authorizes repairing an established identity
+    /// before the next metadata write. A pending fresh identity must remain
+    /// pending until its initial metadata commit is recoverable.
+    pub(crate) fn startup_identity_precedes_metadata_write(&self) -> bool {
+        !self.pool_meta_absent && !self.identity_is_pending()
+    }
+
+    pub(crate) fn ensure_startup_identity_initialized(&self) -> Result<()> {
+        if self.expected_cluster_id.is_none()
+            || (self.identity_initialized == Some(true)
+                && !self.identity_needs_repair
+                && !self.identity_replicas_missing
+                && !self.identity_replicas_invalid)
+        {
+            return Ok(());
+        }
+        Err(Error::other(
+            "pool metadata bootstrap pending: waiting for the elected writer to initialize the identity on every pool",
+        ))
     }
 
     pub(crate) fn ensure_write_safe(&self, operation: &str) -> Result<()> {
@@ -10146,6 +10224,8 @@ impl PoolMeta {
         self.save_for_startup_observing(pools, &mut write_state).await.map(|_| ())
     }
 
+    /// Commits a complete startup snapshot while leaving identity finalization
+    /// to the caller, after durable format-bootstrap authority is retired.
     pub(crate) async fn save_for_startup_observing<S>(
         &self,
         pools: Vec<Arc<S>>,
@@ -10160,6 +10240,8 @@ impl PoolMeta {
         Ok(outcome.into_committed())
     }
 
+    /// Commits a complete startup snapshot under the writer fence. The caller
+    /// retires format-bootstrap authority before finalizing initialized identity.
     pub(crate) async fn save_for_startup_guarded<S>(
         &self,
         pools: Vec<Arc<S>>,
@@ -10362,7 +10444,10 @@ impl PoolMeta {
                     selection.revision.epoch, identity.epoch
                 )));
             }
-            if !selection.absent && write_state.identity_requires_repair() {
+            // Full-snapshot saves belong to startup. Their caller retires
+            // durable format authority before publishing initialized identity.
+            // Runtime scoped saves retain their existing identity repair.
+            if indices.is_some() && !selection.absent && write_state.identity_requires_repair() {
                 let initialized = write_state.identity_initialized != Some(false) || selection.revision.is_generation_protocol();
                 persist_pool_meta_identity(
                     pools.clone(),
@@ -10640,7 +10725,10 @@ impl PoolMeta {
             confirmed
         };
         if confirmed.revision == revision && confirmed.canonical.as_ref() == Some(&durable) {
-            persist_pool_meta_identity(pools, write_state, true, PoolMetaIdentityWriteScope::All, fence, transaction_arm).await?;
+            if indices.is_some() {
+                persist_pool_meta_identity(pools, write_state, true, PoolMetaIdentityWriteScope::All, fence, transaction_arm)
+                    .await?;
+            }
             #[cfg(feature = "e2e-test-hooks")]
             startup_cas_test_observe(serde_json::json!({
                 "kind": "confirmed", "object": POOL_META_NAME,
@@ -12348,6 +12436,7 @@ struct DecommissionCapacityLockOrderBarrierState {
     external_heal_target_lock_attempted: tokio::sync::Notify,
     target_gate_retry_entered: tokio::sync::Notify,
     target_gate_retry_entries: AtomicUsize,
+    target_gate_retry_pause: std::sync::OnceLock<tokio::sync::Semaphore>,
     target_gate_inline_retry_entered: tokio::sync::Notify,
     target_gate_inline_retry_entries: AtomicUsize,
     target_gate_exact_reloads: AtomicUsize,
@@ -12395,6 +12484,7 @@ impl DecommissionCapacityLockOrderBarrier {
             external_heal_target_lock_attempted: tokio::sync::Notify::new(),
             target_gate_retry_entered: tokio::sync::Notify::new(),
             target_gate_retry_entries: AtomicUsize::new(0),
+            target_gate_retry_pause: std::sync::OnceLock::new(),
             target_gate_inline_retry_entered: tokio::sync::Notify::new(),
             target_gate_inline_retry_entries: AtomicUsize::new(0),
             target_gate_exact_reloads: AtomicUsize::new(0),
@@ -12488,6 +12578,13 @@ impl DecommissionCapacityLockOrderBarrier {
         })
         .await
         .expect("decommission entries should observe target gate contention");
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn pause_target_gate_retries(&self) -> &tokio::sync::Semaphore {
+        self.state
+            .target_gate_retry_pause
+            .get_or_init(|| tokio::sync::Semaphore::new(0))
     }
 
     #[cfg(feature = "test-util")]
@@ -12600,6 +12697,9 @@ impl DecommissionCapacityLockOrderBarrier {
 #[cfg(test)]
 impl Drop for DecommissionCapacityLockOrderBarrier {
     fn drop(&mut self) {
+        if let Some(pause) = self.state.target_gate_retry_pause.get() {
+            pause.close();
+        }
         self.state.owner_release.notify_one();
         self.state.external_object_capacity_probe_release.notify_one();
         self.state.external_object_commit_phase_release.notify_one();
@@ -12728,7 +12828,7 @@ async fn pause_decommission_cancel_target_timeout(store_id: uuid::Uuid) {
 }
 
 #[cfg(test)]
-fn notify_decommission_target_gate_retry(store_id: uuid::Uuid) {
+async fn observe_decommission_target_gate_retry(store_id: uuid::Uuid) {
     let barrier = DECOMMISSION_CAPACITY_LOCK_ORDER_BARRIER
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
@@ -12739,6 +12839,11 @@ fn notify_decommission_target_gate_retry(store_id: uuid::Uuid) {
     if let Some(barrier) = barrier {
         barrier.target_gate_retry_entries.fetch_add(1, Ordering::AcqRel);
         barrier.target_gate_retry_entered.notify_one();
+        if let Some(pause) = barrier.target_gate_retry_pause.get()
+            && let Ok(permit) = pause.acquire().await
+        {
+            permit.forget();
+        }
     }
 }
 
@@ -15116,6 +15221,31 @@ impl ECStore {
         ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata save failed")?;
         publish_pool_meta_updates(&mut pool_meta, &outcome.committed, indices);
         ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata save failed")?;
+        drop(pool_meta);
+        outcome.disarm();
+        Ok(())
+    }
+
+    pub(crate) async fn rollback_pool_meta_after_failed_reload(&self, previous: &PoolMeta) -> Result<()> {
+        let mut save_guard = self.pool_meta_save_gate.write().await;
+        let (pool_meta_guard, _current_on_disk) = self
+            .acquire_pool_meta_write_guard(&mut save_guard, "pool metadata rollback failed")
+            .await?;
+        let mut restored = previous.clone();
+        restored.dont_save = false;
+        let indices: Vec<usize> = (0..restored.pools.len()).collect();
+        let outcome = restored
+            .save_no_lock_armed(
+                self.pools.clone(),
+                &mut save_guard,
+                PoolMetaPersistenceFence::Owned(Arc::clone(&pool_meta_guard)),
+                &indices,
+            )
+            .await?;
+        let mut pool_meta = self.pool_meta.write().await;
+        ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata rollback failed")?;
+        *pool_meta = outcome.committed.clone();
+        ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata rollback failed")?;
         drop(pool_meta);
         outcome.disarm();
         Ok(())
@@ -17608,7 +17738,7 @@ impl ECStore {
         target_busy_attempt: usize,
     ) -> Result<Option<DecommissionCapacityTargetPermit>> {
         #[cfg(test)]
-        notify_decommission_target_gate_retry(self.id);
+        observe_decommission_target_gate_retry(self.id).await;
         let mut wait_attempt = target_busy_attempt;
         let target_guard = loop {
             let retry_delay =
@@ -18226,10 +18356,10 @@ impl ECStore {
             max_attempts = DECOMMISSION_ENTRY_MAX_ATTEMPTS,
             "Decommission entry started"
         );
-        // Scanner caches describe their own erasure set and are rebuilt there.
+        // Scanner caches and progress samples describe their own erasure set and are rebuilt there.
         // Copying one onto another set can overwrite unrelated cache contents or
         // leave an unresolvable target-capacity intent after a conditional PUT.
-        if is_decommission_set_local_usage_cache(&bucket, &entry.name) {
+        if is_decommission_set_local_scanner_object(&bucket, &entry.name) {
             return Ok(DecommissionEntryAttemptOutcome::Complete);
         }
         let durable_ilm_record = if bucket == RUSTFS_META_BUCKET {
@@ -20328,9 +20458,14 @@ impl ECStore {
 
         #[cfg(test)]
         pause_decommission_start_for_test(self.id, DecommissionStartPausePoint::StartGate).await;
+        let movement_start_gate = self.ctx.movement_start_gate();
+        let _instance_start_guard = budget
+            .acquire(DECOMMISSION_ACTIVATION_START_GATE, movement_start_gate.lock())
+            .await?;
         let _start_guard = budget
             .acquire(DECOMMISSION_ACTIVATION_START_GATE, self.start_gate.lock())
             .await?;
+        self.ensure_not_retired()?;
         self.ensure_decommission_rebalance_idle_after_refresh_under_start_gate(budget)
             .await?;
         // Another start may have activated these pools since the unlocked
@@ -20945,12 +21080,12 @@ impl ECStore {
         let locator = parse_decommission_durable_ilm_receipt_path(&receipt_path)?;
         let mut proof = None::<DecommissionDurableIlmReceipt>;
         let mut nonterminal_receipt_found = false;
-        for pool_idx in 0..self.pools.len() {
+        for (pool_idx, pool) in self.pools.iter().enumerate() {
             if pool_idx == source_pool_idx {
                 continue;
             }
             let data = match read_config_limited_preserve_empty(
-                self.pools[pool_idx].clone(),
+                pool.clone(),
                 &receipt_path,
                 DECOMMISSION_DURABLE_ILM_RECEIPT_MAX_SIZE,
             )
@@ -22012,7 +22147,13 @@ impl ECStore {
                             return;
                         }
 
-                        if is_decommission_set_local_usage_cache(&bucket_name, &entry.name) {
+                        let unresolved_entry = if require_all_disks {
+                            unresolved_entries_by_identity.get(&(set_index, bucket_name.clone(), entry.name.clone()))
+                        } else {
+                            None
+                        };
+                        let set_local = is_decommission_set_local_scanner_object(&bucket_name, &entry.name);
+                        if set_local && unresolved_entry.is_none() {
                             return;
                         }
 
@@ -22075,6 +22216,23 @@ impl ECStore {
                             }
                         };
 
+                        let record_resolved = async || {
+                            if let Some(unresolved_entry) = unresolved_entry {
+                                let mut resolved = resolved_unresolved_entries.lock().await;
+                                if !resolved.contains(unresolved_entry) {
+                                    resolved.push(unresolved_entry.clone());
+                                }
+                            }
+                        };
+                        if set_local {
+                            // A tracked local object needs a readable source version. A vanished
+                            // object is verified separately on every source disk.
+                            if !fivs.versions.is_empty() || !fivs.free_versions.is_empty() {
+                                record_resolved().await;
+                            }
+                            return;
+                        }
+
                         fivs.versions
                             .sort_by_key(|version| (version.mod_time.is_none(), std::cmp::Reverse(version.mod_time)));
 
@@ -22136,13 +22294,7 @@ impl ECStore {
                                 *first_path = Some(format!("{bucket_name}/{}", entry.name));
                             }
                         } else {
-                            let identity = (set_index, bucket_name.clone(), entry.name.clone());
-                            if let Some(unresolved_entry) = unresolved_entries_by_identity.get(&identity) {
-                                let mut resolved = resolved_unresolved_entries.lock().await;
-                                if !resolved.contains(unresolved_entry) {
-                                    resolved.push(unresolved_entry.clone());
-                                }
-                            }
+                            record_resolved().await;
                         }
 
                         versions_found.fetch_add(remaining, Ordering::Relaxed);
@@ -22258,7 +22410,7 @@ impl ECStore {
             .map(|_| ())
     }
 
-    #[tracing::instrument(skip(self, rd))]
+    #[tracing::instrument(level = "trace", skip(self, rd))]
     async fn decommission_object(
         self: Arc<Self>,
         pool_idx: usize,
@@ -22410,19 +22562,31 @@ mod tests {
     }
 
     #[test]
-    fn decommission_set_local_usage_cache_classification_is_exact() {
+    fn decommission_set_local_scanner_object_classification_is_exact() {
         for object in [
             "buckets/.usage-cache.bin",
             "buckets/.usage-cache.bin.bkp",
             "buckets/photos/.usage-cache.bin",
             "buckets/photos/.usage-cache.bin.bkp",
+            "buckets/photos/.usage-progress.json",
         ] {
-            assert!(is_decommission_set_local_usage_cache(RUSTFS_META_BUCKET, object), "{object}");
-            assert!(!is_decommission_set_local_usage_cache("user-bucket", object), "{object}");
+            assert!(is_decommission_set_local_scanner_object(RUSTFS_META_BUCKET, object), "{object}");
+            assert!(!is_decommission_set_local_scanner_object("user-bucket", object), "{object}");
         }
         for object in [
             "buckets/.usage.v2.json",
             "buckets/.usage.v2.json.bkp",
+            "buckets/.usage.observed.json",
+            "buckets/.usage-progress.json",
+            "buckets/photos/.usage-progress.json.bkp",
+            "buckets/photos/.usage-progress.json.extra",
+            "buckets/photos/nested/.usage-progress.json",
+            "buckets/photos/.usage-progress.json/child",
+            "buckets//.usage-progress.json",
+            "buckets/./.usage-progress.json",
+            "buckets/../.usage-progress.json",
+            "buckets/.rustfs.sys/.usage-progress.json",
+            "config/photos/.usage-progress.json",
             "buckets/.usage-cache.bin.extra",
             "buckets/.usage-cache.bin.bkp.extra",
             "buckets/prefix.usage-cache.bin",
@@ -22436,13 +22600,13 @@ mod tests {
             "buckets-other/.usage-cache.bin",
             ".usage-cache.bin",
         ] {
-            assert!(!is_decommission_set_local_usage_cache(RUSTFS_META_BUCKET, object), "{object}");
+            assert!(!is_decommission_set_local_scanner_object(RUSTFS_META_BUCKET, object), "{object}");
         }
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn decommission_keeps_set_local_usage_caches_out_of_target_capacity() {
+    async fn decommission_keeps_set_local_scanner_objects_out_of_target_capacity() {
         use crate::object_api::PutObjReader;
         use tokio::io::AsyncReadExt as _;
 
@@ -22463,6 +22627,7 @@ mod tests {
             "buckets/.usage-cache.bin.bkp",
             "buckets/photos/.usage-cache.bin",
             "buckets/photos/.usage-cache.bin.bkp",
+            "buckets/photos/.usage-progress.json",
         ];
         let conflict_object = "buckets/.usage-cache.bin.conflict";
         let source_read_failure_object = "buckets/.usage-cache.bin.read-error";
@@ -22491,9 +22656,12 @@ mod tests {
         }
         let controls = [
             (RUSTFS_META_BUCKET, "buckets/.usage.v2.json"),
+            (RUSTFS_META_BUCKET, "buckets/.usage.observed.json"),
+            (RUSTFS_META_BUCKET, "buckets/photos/.usage-progress.json.bkp"),
             (RUSTFS_META_BUCKET, "buckets/photos/.usage-cache.bin.extra"),
             (user_bucket, "ordinary-object"),
             (user_bucket, "buckets/.usage-cache.bin"),
+            (user_bucket, "buckets/photos/.usage-progress.json"),
         ];
         for (bucket, object) in controls {
             store.pools[0]
@@ -22692,7 +22860,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn decommission_final_sweep_excludes_only_set_local_usage_caches() {
+    async fn decommission_final_sweep_excludes_only_set_local_scanner_objects() {
         use crate::object_api::PutObjReader;
 
         let (_temp_dirs, store, _other_store) =
@@ -22702,6 +22870,7 @@ mod tests {
             "buckets/.usage-cache.bin.bkp",
             "buckets/photos/.usage-cache.bin",
             "buckets/photos/.usage-cache.bin.bkp",
+            "buckets/photos/.usage-progress.json",
         ] {
             store.pools[0]
                 .get_disks_by_key(object)
@@ -22730,12 +22899,14 @@ mod tests {
         store
             .check_after_decommission(0, &CancellationToken::new(), generation)
             .await
-            .expect("the four set-local cache forms must not block the final sweep");
+            .expect("set-local scanner objects must not block the final sweep");
 
         for object in [
             "buckets/.usage-cache.bin.extra",
             "buckets/photos/.usage-cache.bin.bkp.extra",
             "buckets/.usage.v2.json",
+            "buckets/.usage.observed.json",
+            "buckets/photos/.usage-progress.json.bkp",
         ] {
             let source_set = store.pools[0].get_disks_by_key(object);
             source_set
@@ -22761,7 +22932,7 @@ mod tests {
         store
             .check_after_decommission(0, &CancellationToken::new(), generation)
             .await
-            .expect("only the four set-local caches remain after removing the controls");
+            .expect("only the set-local scanner objects remain after removing the controls");
     }
 
     #[test]
@@ -28413,7 +28584,7 @@ mod tests {
             for wrapped in [
                 err.clone(),
                 data_movement::data_movement_stage_error_for_test("decommission_object", "put_object", "b", "o", err.clone()),
-                with_decommission_entry_context("migrate_object", "b", "o", err.clone()),
+                with_decommission_entry_context("migrate_object", "b", "o", err),
             ] {
                 assert_eq!(
                     classify_decommission_capacity_failure(&wrapped),
@@ -30581,7 +30752,7 @@ impl SetDisks {
         Ok(!found)
     }
 
-    #[tracing::instrument(skip(self, store, rx, cb_func, entry_error))]
+    #[tracing::instrument(level = "trace", skip(self, store, rx, cb_func, entry_error))]
     #[allow(clippy::too_many_arguments)]
     async fn list_objects_to_decommission(
         self: &Arc<Self>,
@@ -36785,6 +36956,98 @@ mod pools_tests {
     }
 
     #[tokio::test]
+    async fn final_sweep_reconciles_retried_scan_progress_only_after_metadata_recovers() {
+        let (dirs, store) = temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_POOL_META_V2_WRITE, Some("true")),
+                (rustfs_config::ENV_POOL_META_V2_FLEET_CONFIRMED, Some("true")),
+            ],
+            metadata_sys::test_support::isolated_store_over_temp_disks(),
+        )
+        .await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let object = rustfs_data_usage::bucket_scan_progress_path("photos");
+        let previous_generation = OffsetDateTime::UNIX_EPOCH;
+        let previous_entry = DecommissionUnresolvedEntry {
+            bucket: RUSTFS_META_BUCKET.to_owned(),
+            object: object.clone(),
+            pool_index: 0,
+            set_index: 0,
+            source_generation: previous_generation,
+            candidate_count: dirs.len(),
+            disk_error_count: 0,
+            observed_at: previous_generation,
+            reason: "metadata_resolution_failed".to_owned(),
+        };
+        {
+            let mut meta = store.pool_meta.write().await;
+            meta.dont_save = false;
+            meta.pools[0].decommission = Some(PoolDecommissionInfo {
+                failed: true,
+                unresolved_entries: vec![previous_entry],
+                ..Default::default()
+            });
+            meta.decommission(
+                0,
+                PoolSpaceInfo {
+                    free: 100,
+                    total: 100,
+                    used: 0,
+                },
+            )
+            .expect("retry the failed generation with its unresolved entry");
+        }
+        store
+            .save_current_pool_meta_for_test(&[0])
+            .await
+            .expect("persist the retry before running the final sweep");
+        let generation = store
+            .active_decommission_generation(0)
+            .await
+            .expect("active retry generation");
+
+        let mut heads = Vec::new();
+        for (index, dir) in dirs.iter().enumerate() {
+            let path = dir.path().join(RUSTFS_META_BUCKET).join(&object);
+            tokio::fs::create_dir_all(&path)
+                .await
+                .expect("create progress object directory");
+            let head = path.join(STORAGE_FORMAT_FILE);
+            tokio::fs::write(&head, format!("corrupt-xl-meta-{index}"))
+                .await
+                .expect("seed unresolved metadata on every disk");
+            heads.push(head);
+        }
+        let err = store
+            .check_after_decommission(0, &CancellationToken::new(), generation)
+            .await
+            .expect_err("the reserved progress path alone cannot verify an unresolved entry");
+        assert!(err.to_string().contains(&object), "unexpected final-sweep error: {err:?}");
+
+        let entries = store.pool_meta.read().await.pools[0]
+            .decommission
+            .as_ref()
+            .expect("active retry")
+            .unresolved_entries
+            .clone();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source_generation, generation);
+        assert_eq!(entries[0].object, object);
+
+        for head in heads {
+            tokio::fs::remove_file(head).await.expect("remove damaged test metadata");
+        }
+        crate::config::com::save_config(store.pools[0].get_disks_by_key(&object), &object, b"{}".to_vec())
+            .await
+            .expect("rebuild a readable set-local progress object");
+        let verified = store
+            .check_after_decommission(0, &CancellationToken::new(), generation)
+            .await
+            .expect("a recovered progress object should reconcile during the retry");
+        assert_eq!(verified, entries);
+    }
+
+    #[tokio::test]
     async fn decommission_listing_skips_node_local_heal_journal_prefix() {
         let (dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
         metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
@@ -40281,7 +40544,7 @@ mod pools_tests {
             )
             .expect("finalize records the completion");
 
-            let mut adopted = meta.clone();
+            let mut adopted = meta;
             let plan = decommission_capacity_intent_adoption_plan(&adopted, 0, generation)
                 .expect("plan adoption")
                 .expect("the interrupted completion should be planned");

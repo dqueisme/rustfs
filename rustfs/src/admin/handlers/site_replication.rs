@@ -103,6 +103,11 @@ use uuid::Uuid;
 // paths keep resolving while this file keeps only the HTTP handlers.
 pub(crate) use crate::site_replication::*;
 
+mod removal;
+#[cfg(test)]
+mod removal_tests;
+use removal::{SiteRemovalV2CapabilitiesHandler, SiteRemovalV2Handler, SiteRemovalV2PeerHandler, resume_site_removal_v2};
+
 // Serializes peer-join admission (staleness check -> IAM upsert -> state
 // commit) across every node of this site; see admit_peer_join. Never an
 // actual object — only a namespace-lock key, like the repair execution lock.
@@ -494,6 +499,17 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
             "/v3/site-replication/remove",
             AdminOperation(&SiteReplicationRemoveHandler {}),
         ),
+        (Method::PUT, "/v3/site-replication/remove-v2", AdminOperation(&SiteRemovalV2Handler)),
+        (
+            Method::GET,
+            "/v3/site-replication/remove-v2/capabilities",
+            AdminOperation(&SiteRemovalV2CapabilitiesHandler),
+        ),
+        (
+            Method::PUT,
+            "/v3/site-replication/peer/remove-v2",
+            AdminOperation(&SiteRemovalV2PeerHandler),
+        ),
         (Method::GET, "/v3/site-replication/info", AdminOperation(&SiteReplicationInfoHandler {})),
         (
             Method::GET,
@@ -580,11 +596,70 @@ async fn validate_site_replication_admin_request(
     authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await
 }
 
-fn reject_site_replicator_on_public_admin(cred: &rustfs_credentials::Credentials) -> S3Result<()> {
+pub(crate) fn reject_site_replicator_on_public_admin(cred: &rustfs_credentials::Credentials) -> S3Result<()> {
     if cred.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT {
         return Err(s3_error!(
             AccessDenied,
             "site replicator service account cannot modify site replication state"
+        ));
+    }
+    Ok(())
+}
+
+/// Counterpart of [`reject_site_replicator_on_public_admin`] for internal peer
+/// routes (`peer/iam-item`, `peer/bucket-meta`, `peer/edit`, and steady-state
+/// `peer/bucket-ops`). Holding `admin:SiteReplicationOperation` alone is not
+/// proof of a peer — diagnostics and repair routes share that action — so these
+/// routes require site replication to be enabled and the caller to match the
+/// configured site replicator service account (or an in-flight rotation's
+/// target service account).
+fn require_site_replicator_on_peer_route(cred: &rustfs_credentials::Credentials, state: &SiteReplicationState) -> S3Result<()> {
+    if !state.enabled() {
+        return Err(s3_error!(InvalidRequest, "site replication is not enabled"));
+    }
+    let current_key = state.service_account_access_key.as_str();
+    let pending_key = state
+        .pending_rotation
+        .as_ref()
+        .map(|pending| pending.access_key.as_str())
+        .filter(|key| !key.is_empty());
+    if current_key.is_empty() && pending_key.is_none() {
+        return Err(s3_error!(InvalidRequest, "site replication is not enabled"));
+    }
+    let matches_current = !current_key.is_empty() && cred.access_key == current_key;
+    let matches_pending = pending_key.is_some_and(|key| cred.access_key == key);
+    if !matches_current && !matches_pending {
+        return Err(s3_error!(
+            AccessDenied,
+            "site replication peer routes accept only the site replicator service account"
+        ));
+    }
+    Ok(())
+}
+
+/// Caller and state guard for `SRPeerBucketOpsHandler`, preserving the
+/// bootstrap-token add window during an initial site add while restricting
+/// callbacks to the site replicator service account.
+fn require_site_replicator_on_peer_bucket_ops(
+    cred: &rustfs_credentials::Credentials,
+    state: &SiteReplicationState,
+    bucket: &str,
+    operation: &str,
+    bootstrap_token: Option<&str>,
+) -> S3Result<()> {
+    if state.removal_pending() {
+        return Err(s3_error!(InvalidRequest, "site replication is not enabled"));
+    }
+    if state.enabled() {
+        return require_site_replicator_on_peer_route(cred, state);
+    }
+    if !bootstrap_peer_bucket_operation_allowed(bucket, operation, bootstrap_token) {
+        return Err(s3_error!(InvalidRequest, "site replication is not enabled"));
+    }
+    if cred.access_key != SITE_REPLICATOR_SERVICE_ACCOUNT {
+        return Err(s3_error!(
+            AccessDenied,
+            "site replication peer routes accept only the site replicator service account"
         ));
     }
     Ok(())
@@ -1926,8 +2001,7 @@ fn reconcile_site_replication_retry_drain() -> std::pin::Pin<Box<dyn std::future
         }
         match load_site_replication_state().await {
             Ok(state) => {
-                if state.pending_endpoint_refresh.is_some() || state.pending_rotation.is_some() || state.pending_remove.is_some()
-                {
+                if state.pending_endpoint_refresh.is_some() || state.pending_rotation.is_some() || state.removal_pending() {
                     return;
                 }
             }
@@ -1987,6 +2061,14 @@ fn reconcile_site_replication_wiring() -> std::pin::Pin<Box<dyn std::future::Fut
                 // up the round (rustfs/rustfs#5963). The reconcilers below
                 // still skip this round either way: the topology is only
                 // settled once the removal clears, and the next tick sees it.
+                if let Some(pending) = state.pending_remove_v2.as_ref() {
+                    if let Err(err) = resume_site_removal_v2(pending).await {
+                        warn!(event = EVENT_ADMIN_SITE_REPLICATION_STATE, component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION, result = "decommission_resume_failed",
+                            error = %err, "site replication decommission resume failed");
+                    }
+                    return;
+                }
                 if let Some(pending_remove) = state.pending_remove.clone() {
                     resume_pending_remove(&state, &pending_remove).await;
                     return;
@@ -3041,7 +3123,16 @@ fn merge_add_sites(
     state.name = local_peer.name.clone();
     state.service_account_access_key = service_account_access_key;
     state.service_account_parent = service_account_parent;
-    state.updated_at = Some(OffsetDateTime::now_utc());
+    let now = OffsetDateTime::now_utc();
+    state.updated_at = Some(if !state.remove_v2_receipts.is_empty() {
+        state
+            .updated_at
+            .filter(|previous| *previous >= now)
+            .and_then(|previous| previous.checked_add(time::Duration::nanoseconds(1)))
+            .unwrap_or(now)
+    } else {
+        now
+    });
     state.peers = build_join_peers(&state, &local_peer, sites, replicate_ilm_expiry);
     // Every join must carry the verified identities, including peers that
     // have not joined yet. Fixing only the coordinator after each reply
@@ -3240,7 +3331,8 @@ fn ensure_edit_precondition(
     expected_pending_id: Option<&String>,
     stage: &str,
 ) -> S3Result<()> {
-    if state.updated_at != expected_updated_at
+    if state.pending_remove_v2.is_some()
+        || state.updated_at != expected_updated_at
         || pending_endpoint_refresh(state).as_ref().map(|pending| &pending.id) != expected_pending_id
     {
         return Err(s3_error!(InvalidRequest, "site replication state changed during {stage}"));
@@ -3933,6 +4025,21 @@ fn status_peer_error(peer: &PeerInfo, detail: String) -> SRPeerError {
 }
 
 fn pending_operation_for_state(state: &SiteReplicationState, local_peer: &PeerInfo) -> Option<SRPendingOperation> {
+    if let Some(pending) = &state.pending_remove_v2 {
+        let acked = if pending.commit_decided {
+            &pending.committed_peers
+        } else {
+            &pending.cleaned_peers
+        };
+        return Some(SRPendingOperation {
+            operation: "decommission".to_string(),
+            id: pending.plan.id.clone(),
+            pending_peers: required_removal_peers(&pending.plan).difference(acked).cloned().collect(),
+            acked_peers: acked.iter().cloned().collect(),
+            updated_at: Some(pending.plan.topology_at),
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        });
+    }
     if let Some(pending) = state.pending_remove.as_ref() {
         let pending_peers = pending_remote_peer_ids(&pending.original_peers, local_peer)
             .into_iter()
@@ -4534,13 +4641,18 @@ async fn drive_pending_remove(pending_remove: &PendingRemove, local_peer: &PeerI
         for peer in
             pending_peers_awaiting_notification(&pending_remove.original_peers, local_peer, &pending_remove.acked_deployment_ids)
         {
-            if let Err(err) = PeerAdminRequest::put(
-                &runtime_peer_connection(peer)?,
-                SITE_REPLICATION_PEER_REMOVE_PATH,
-                &pending_remove.service_account_access_key,
-            )
-            .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
-            .await
+            let remove_path = format!(
+                "{SITE_REPLICATION_PEER_REMOVE_PATH}?remove-id={}&remove-at={}",
+                pending_remove.id,
+                pending_remove
+                    .updated_at
+                    .map(|stamp| stamp.unix_timestamp_nanos())
+                    .unwrap_or_default()
+            );
+            if let Err(err) =
+                PeerAdminRequest::put(&runtime_peer_connection(peer)?, &remove_path, &pending_remove.service_account_access_key)
+                    .send_with_secret_candidates(&secret_candidates, &pending_remove.req)
+                    .await
             {
                 let err_detail = summarize_peer_error_detail(&format!("{}: {err}", peer.endpoint));
                 warn!(
@@ -5092,6 +5204,7 @@ fn prune_removed_site_replication_rules(
         return (Some(config), 0);
     }
 
+    let original_role = config.role.clone();
     if replication_target_arn_deployment_id(&config.role)
         .map(|deployment_id| removed_deployment_ids.contains(&deployment_id))
         .unwrap_or(false)
@@ -5105,7 +5218,9 @@ fn prune_removed_site_replication_rules(
             .map(|deployment_id| !removed_deployment_ids.contains(&deployment_id))
             .unwrap_or(true)
     });
-    let removed = original_len.saturating_sub(config.rules.len());
+    let removed = original_len
+        .saturating_sub(config.rules.len())
+        .saturating_add(usize::from(config.role != original_role));
 
     if removed == 0 {
         return (Some(config), 0);
@@ -5164,61 +5279,87 @@ async fn ensure_site_replication_bucket_setup_for_incarnation(bucket: &str, inca
 }
 
 async fn cleanup_removed_site_replication_bucket(bucket: &str, removed_deployment_ids: &HashSet<String>) -> S3Result<usize> {
-    let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(bucket)
+    let incarnation = metadata_sys::capture_bucket_metadata_incarnation(bucket)
         .await
         .map_err(ApiError::from)?;
-    let _targets_guard = lock_bucket_targets_metadata(bucket).await;
-    let mut removed = 0usize;
-
-    let config = match metadata_sys::get_replication_config(bucket).await {
-        Ok((config, _)) => Some(config),
-        Err(StorageError::ConfigNotFound) => None,
-        Err(err) => return Err(ApiError::from(err).into()),
+    let targets_guard = lock_bucket_targets_metadata(bucket).await;
+    let transaction = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, incarnation)
+        .await
+        .map_err(ApiError::from)?;
+    let metadata = metadata_sys::get_config_from_disk(bucket).await.map_err(ApiError::from)?;
+    if metadata.bucket_targets_unreadable()
+        || (!metadata.replication_config_xml.is_empty() && metadata.replication_config.is_none())
+    {
+        return Err(s3_error!(
+            InternalError,
+            "unreadable bucket replication metadata cannot be cleared by decommissioning"
+        ));
+    }
+    let config = metadata.replication_config;
+    let original_targets = metadata.bucket_target_config.unwrap_or_default();
+    let removed_arns = removed_site_replication_rule_arns(config.as_ref(), removed_deployment_ids);
+    let (mut targets, removed_targets) =
+        prune_removed_site_replication_bucket_targets(original_targets.clone(), bucket, removed_deployment_ids, &removed_arns);
+    let (updated_config, removed_rules) = match config {
+        Some(config) => prune_removed_site_replication_rules(config, removed_deployment_ids),
+        None => (None, 0),
     };
-    let removed_rule_arns = removed_site_replication_rule_arns(config.as_ref(), removed_deployment_ids);
-
-    match metadata_sys::list_bucket_targets(bucket).await {
-        Ok(targets) => {
-            let (updated_targets, removed_targets) =
-                prune_removed_site_replication_bucket_targets(targets, bucket, removed_deployment_ids, &removed_rule_arns);
-            if removed_targets > 0 {
-                let json_targets = serde_json::to_vec(&updated_targets).map_err(|e| {
-                    S3Error::with_message(S3ErrorCode::InternalError, format!("serialize bucket targets failed: {e}"))
-                })?;
-                metadata_sys::update_if_incarnation(bucket, BUCKET_TARGETS_FILE, json_targets, expected_incarnation_id)
-                    .await
-                    .map_err(ApiError::from)?;
-                removed = removed.saturating_add(removed_targets);
-            }
-        }
-        Err(StorageError::ConfigNotFound) => {}
-        Err(err) => return Err(ApiError::from(err).into()),
-    }
-
-    if let Some(config) = config {
-        {
-            let (updated_config, removed_rules) = prune_removed_site_replication_rules(config, removed_deployment_ids);
-            if removed_rules > 0 {
-                if let Some(updated_config) = updated_config {
-                    let data = serialize(&updated_config).map_err(|e| {
-                        S3Error::with_message(S3ErrorCode::InternalError, format!("serialize replication failed: {e}"))
-                    })?;
-                    metadata_sys::update_if_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-                } else {
-                    metadata_sys::delete_if_incarnation(bucket, BUCKET_REPLICATION_CONFIG, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-                }
-                removed = removed.saturating_add(removed_rules);
+    // A target shared with an operator rule remains operator-owned.
+    if let Some(remaining) = &updated_config {
+        let surviving_arns = remaining.filter_all_replication_target_arns();
+        for target in original_targets.targets.iter() {
+            if surviving_arns.contains(&target.arn) && !targets.targets.iter().any(|kept| kept.arn == target.arn) {
+                targets.targets.push(target.clone());
             }
         }
     }
-
+    // A shared target's operator resync remains live. Persist cancellation before
+    // either config write so a restart cannot resume a site-only target intent.
+    let surviving_arns = updated_config
+        .as_ref()
+        .map(|config| config.filter_all_replication_target_arns())
+        .unwrap_or_default();
+    let mut canceled_arns = removed_arns;
+    canceled_arns.extend(
+        original_targets
+            .targets
+            .iter()
+            .filter(|original| !targets.targets.iter().any(|remaining| remaining.arn == original.arn))
+            .map(|target| target.arn.clone()),
+    );
+    if let Some(pool) = current_replication_pool_handle() {
+        for arn in canceled_arns.iter().filter(|arn| !surviving_arns.contains(arn)) {
+            pool.cancel_bucket_resync_for_removed_target(bucket, arn)
+                .await
+                .map_err(ApiError::from)?;
+        }
+    }
+    if removed_targets > 0 {
+        let data = serde_json::to_vec(&targets).map_err(|_| s3_error!(InternalError, "cannot encode bucket targets"))?;
+        metadata_sys::update_bucket_targets_under_transaction_lock(&transaction, bucket, data)
+            .await
+            .map_err(ApiError::from)?;
+    }
+    if removed_rules > 0 {
+        if let Some(config) = updated_config {
+            let data = serialize(&config).map_err(|_| s3_error!(InternalError, "cannot encode bucket replication rules"))?;
+            metadata_sys::update_under_transaction_lock(&transaction, bucket, BUCKET_REPLICATION_CONFIG, data)
+                .await
+                .map_err(ApiError::from)?;
+        } else {
+            metadata_sys::delete_under_transaction_lock(&transaction, bucket, BUCKET_REPLICATION_CONFIG)
+                .await
+                .map_err(ApiError::from)?;
+        }
+    }
+    drop(transaction);
+    drop(targets_guard);
+    let removed = removed_targets.saturating_add(removed_rules);
     if removed > 0 {
         reload_bucket_metadata_on_peers(bucket, "site_replication_bucket_cleanup", true).await;
     }
+    // Also dirty an idempotent retry after a previous process persisted configuration.
+    rustfs_scanner::record_scanner_maintenance_change(bucket);
     Ok(removed)
 }
 
@@ -5227,9 +5368,8 @@ async fn cleanup_removed_site_replication_buckets(removed_deployment_ids: &HashS
         return Ok(0);
     }
 
-    let Some(store) = current_object_store_handle() else {
-        return Ok(0);
-    };
+    let store =
+        current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store is unavailable during cleanup"))?;
     let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
     let mut removed = 0usize;
 
@@ -5239,6 +5379,13 @@ async fn cleanup_removed_site_replication_buckets(removed_deployment_ids: &HashS
                 removed = removed.saturating_add(bucket_removed);
             }
             Err(err) => {
+                if store
+                    .get_bucket_info(&bucket.name, &BucketOptions::default())
+                    .await
+                    .is_err_and(|error| is_err_bucket_not_found(&error))
+                {
+                    continue;
+                }
                 warn!(
                     event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                     component = LOG_COMPONENT_ADMIN,
@@ -6898,6 +7045,9 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         resync_status: _,
         pending_rotation: _,
         pending_remove: _,
+        pending_remove_v2: _,
+        remove_v2_receipts: _,
+        removal_v2_fence: _,
         pending_endpoint_refresh: _,
         retry_queue: _,
         iam_deletion_replays: _,
@@ -6974,7 +7124,9 @@ impl Operation for SiteReplicationAddHandler {
         let admission_store = current_object_store_handle()
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
         let list_store = admission_store.clone();
+        let lifecycle_store = admission_store.clone();
         let (state, edit_generation, local_peer, service_account_secret_key, mut initial_sync_errors, _add_guard) =
+            with_config_object_write_lock(lifecycle_store, SITE_REMOVE_V2_ADMISSION_LOCK.to_string(), move |_guard| async move {
             with_site_replication_bucket_mutation_admission_lock(admission_store, move || async move {
                 // The writer starts before the local bucket snapshot and stays
                 // held through every peer join and the topology commit. A
@@ -6983,7 +7135,10 @@ impl Operation for SiteReplicationAddHandler {
                 // use their internal path and do not acquire this public-
                 // mutation admission lock.
                 let current_state = load_site_replication_state().await?;
-                if pending_endpoint_refresh(&current_state).is_some() {
+                if current_state.pending_remove_v2.is_some() {
+                return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
+            }
+            if pending_endpoint_refresh(&current_state).is_some() {
                     return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
                 }
                 let local_peer = local_peer_at_endpoint(local_endpoint, &current_state);
@@ -7131,7 +7286,7 @@ impl Operation for SiteReplicationAddHandler {
                     .collect::<HashSet<_>>();
                 ensure_add_bucket_set_matches_preflight(&expected_buckets, &present)?;
                 let (state, edit_generation) = update_site_replication_state(move |state| {
-                    if state.updated_at != expected_updated_at || pending_endpoint_refresh(state).is_some() {
+                    if state.updated_at != expected_updated_at || pending_endpoint_refresh(state).is_some() || state.pending_remove_v2.is_some() {
                         return Err(s3_error!(
                             InvalidRequest,
                             "site replication state changed during peer join; the peers may already be joined — re-run replicate add"
@@ -7151,7 +7306,8 @@ impl Operation for SiteReplicationAddHandler {
                     add_in_progress_guard,
                 ))
             })
-            .await?;
+            .await
+            }).await.map_err(|err| S3Error::from(ApiError::from(err)))??;
 
         // The finalize fan-out delivers peer-edit payloads, so it carries the
         // generation allocated in the commit above: the receiving site orders
@@ -7220,51 +7376,61 @@ impl Operation for SiteReplicationRemoveHandler {
         // would starve every bucket-operation hook in the meantime).
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
-        let (pending_remove, local_peer) = {
-            let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
-            update_site_replication_state_when_changed(move |state| {
-                let local_peer = local_peer_at_endpoint(local_endpoint, state);
-                if let Some(pending) = pending_endpoint_refresh(state)
-                    && !pending_endpoint_refresh_allows_remove(state, &pending, &local_peer, &remove_req)
-                {
-                    return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
-                }
-                if state.pending_rotation.is_some() {
-                    return Err(s3_error!(InvalidRequest, "service account rotation is pending"));
-                }
+        let admission_store =
+            current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store is unavailable"))?;
+        let (pending_remove, local_peer) =
+            with_config_object_write_lock(admission_store, SITE_REMOVE_V2_ADMISSION_LOCK.to_string(), move |_guard| async move {
+                let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
+                update_site_replication_state_when_changed(move |state| {
+                    let local_peer = local_peer_at_endpoint(local_endpoint, state);
+                    if let Some(pending) = pending_endpoint_refresh(state)
+                        && !pending_endpoint_refresh_allows_remove(state, &pending, &local_peer, &remove_req)
+                    {
+                        return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
+                    }
+                    if state.pending_rotation.is_some() {
+                        return Err(s3_error!(InvalidRequest, "service account rotation is pending"));
+                    }
 
-                // Resuming: the peers were already told about this pending
-                // removal, so re-persisting the same record buys nothing.
-                if let Some(pending) = state.pending_remove.clone() {
-                    return Ok(StateCommit::Unchanged((pending, local_peer)));
-                }
+                    if state.pending_remove_v2.is_some() {
+                        return Err(s3_error!(InvalidRequest, "durable decommission is pending; resume remove-v2"));
+                    }
+                    // Resuming: the peers were already told about this pending
+                    // removal, so re-persisting the same record buys nothing.
+                    if let Some(pending) = state.pending_remove.clone() {
+                        return Ok(StateCommit::Unchanged((pending, local_peer)));
+                    }
 
-                validate_remove_sites_req(state, &remove_req)?;
-                let service_account_access_key = state.service_account_access_key.clone();
-                let secret_candidates = legacy_site_replicator_state_secret(state).into_iter().collect();
-                let original_peers = state.peers.clone();
-                let mut peer_remove_req = remove_req.clone();
-                peer_remove_req.requesting_dep_id = local_peer.deployment_id.clone();
-                *state = remove_sites(std::mem::take(state), remove_req);
-                // A permitted remove can include the endpoint being edited.
-                // Drop that obsolete journal before recording the removal;
-                // otherwise its resume path would commit the edited peer back
-                // into the topology on the next heavyweight tick.
-                discard_endpoint_refresh_if_target_was_removed(state);
-                let pending = PendingRemove {
-                    id: Uuid::new_v4().to_string(),
-                    req: peer_remove_req,
-                    service_account_access_key,
-                    secret_candidates,
-                    original_peers,
-                    acked_deployment_ids: BTreeSet::new(),
-                    updated_at: state.updated_at,
-                };
-                state.pending_remove = Some(pending.clone());
-                Ok(StateCommit::Changed((pending, local_peer)))
+                    validate_remove_sites_req(state, &remove_req)?;
+                    let removal_at = next_site_removal_timestamp(state, OffsetDateTime::now_utc())?;
+                    let service_account_access_key = state.service_account_access_key.clone();
+                    let secret_candidates = legacy_site_replicator_state_secret(state).into_iter().collect();
+                    let original_peers = state.peers.clone();
+                    let mut peer_remove_req = remove_req.clone();
+                    peer_remove_req.requesting_dep_id = local_peer.deployment_id.clone();
+                    *state = remove_sites(std::mem::take(state), remove_req);
+                    state.updated_at = Some(removal_at);
+                    // A permitted remove can include the endpoint being edited.
+                    // Drop that obsolete journal before recording the removal;
+                    // otherwise its resume path would commit the edited peer back
+                    // into the topology on the next heavyweight tick.
+                    discard_endpoint_refresh_if_target_was_removed(state);
+                    let pending = PendingRemove {
+                        id: Uuid::new_v4().to_string(),
+                        req: peer_remove_req,
+                        service_account_access_key,
+                        secret_candidates,
+                        original_peers,
+                        acked_deployment_ids: BTreeSet::new(),
+                        updated_at: state.updated_at,
+                    };
+                    state.pending_remove = Some(pending.clone());
+                    Ok(StateCommit::Changed((pending, local_peer)))
+                })
+                .await
             })
-            .await?
-        };
+            .await
+            .map_err(|err| S3Error::from(ApiError::from(err)))??;
 
         let (mut peer_errors, complete) = drive_pending_remove(&pending_remove, &local_peer).await?;
         if !complete && peer_errors.is_empty() {
@@ -7392,7 +7558,7 @@ fn ensure_initial_sync_join_current(state: &SiteReplicationState, join_req: &SRP
         || state.updated_at != join_req.updated_at
         || state.service_account_access_key.is_empty()
         || state.service_account_access_key != join_req.svc_acct_access_key
-        || state.pending_remove.is_some()
+        || state.removal_pending()
         || state.pending_rotation.is_some()
         || pending_endpoint_refresh(state).is_some()
     {
@@ -7475,6 +7641,15 @@ where
         move |_write_guard| async move {
             let fresh = load_site_replication_state().await?;
             let fresh_local_peer = local_peer_at_endpoint(local_endpoint.clone(), &fresh);
+            if fresh.pending_remove_v2.is_some() {
+                return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
+            }
+            if !fresh.remove_v2_receipts.is_empty()
+                && !fresh.peers.contains_key(&fresh_local_peer.deployment_id)
+                && !join_req.peers.contains_key(&fresh_local_peer.deployment_id)
+            {
+                return Err(s3_error!(PreconditionFailed, "join does not include this deployment"));
+            }
             if join_request_is_superseded(&fresh, join_req.updated_at) {
                 let peer = fresh
                     .peers
@@ -7488,6 +7663,9 @@ where
 
             let incoming_updated_at = join_req.updated_at;
             update_site_replication_state_when_changed(move |state| {
+                if state.pending_remove_v2.is_some() {
+                    return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
+                }
                 let local_peer = local_peer_at_endpoint(local_endpoint, state);
                 if join_request_is_superseded(state, incoming_updated_at) {
                     let peer = state.peers.get(&local_peer.deployment_id).cloned().unwrap_or(local_peer);
@@ -7682,7 +7860,7 @@ pub struct SRPeerBucketOpsHandler {}
 #[async_trait::async_trait]
 impl Operation for SRPeerBucketOpsHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
+        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
         let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.read().await;
         let state = load_site_replication_state().await?;
         let queries = query_pairs(req.uri());
@@ -7696,16 +7874,13 @@ impl Operation for SRPeerBucketOpsHandler {
             .filter(|value| !value.is_empty())
             .cloned()
             .ok_or_else(|| s3_error!(InvalidRequest, "operation is required"))?;
-        if state.pending_remove.is_some()
-            || (!state.enabled()
-                && !bootstrap_peer_bucket_operation_allowed(
-                    &bucket,
-                    &operation,
-                    queries.get("bootstrapToken").map(String::as_str),
-                ))
-        {
-            return Err(s3_error!(InvalidRequest, "site replication is not enabled"));
-        }
+        require_site_replicator_on_peer_bucket_ops(
+            &cred,
+            &state,
+            &bucket,
+            &operation,
+            queries.get("bootstrapToken").map(String::as_str),
+        )?;
 
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
@@ -7802,7 +7977,8 @@ pub struct SRPeerReplicateIAMItemHandler {}
 #[async_trait::async_trait]
 impl Operation for SRPeerReplicateIAMItemHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
+        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
+        require_site_replicator_on_peer_route(&cred, &load_site_replication_state().await?)?;
         let item: SRIAMItem = read_site_replication_json(req, "", false).await?;
         apply_iam_item(item).await?;
         Ok(owned_empty_response(StatusCode::OK))
@@ -7814,7 +7990,8 @@ pub struct SRPeerReplicateBucketItemHandler {}
 #[async_trait::async_trait]
 impl Operation for SRPeerReplicateBucketItemHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
+        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
+        require_site_replicator_on_peer_route(&cred, &load_site_replication_state().await?)?;
         let item: SRBucketMeta = read_site_replication_json(req, "", false).await?;
         apply_bucket_meta_item(item).await?;
         Ok(owned_empty_response(StatusCode::OK))
@@ -7852,7 +8029,7 @@ impl Operation for SiteReplicationEditHandler {
         if !incoming.deployment_id.is_empty() || !incoming.endpoint.is_empty() || !incoming.name.is_empty() {
             validate_proposed_peer(&incoming)?;
         }
-        if current_state.pending_rotation.is_some() || current_state.pending_remove.is_some() {
+        if current_state.pending_rotation.is_some() || current_state.removal_pending() {
             return Err(s3_error!(InvalidRequest, "another site replication operation is pending"));
         }
         let persisted_pending = pending_endpoint_refresh(&current_state);
@@ -8165,7 +8342,8 @@ enum PeerEditOutcome {
 #[async_trait::async_trait]
 impl Operation for SRPeerEditHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
+        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
+        require_site_replicator_on_peer_route(&cred, &load_site_replication_state().await?)?;
         let queries = query_pairs(req.uri());
         let ilm_expiry_override = sr_edit_ilm_expiry_override(req.uri());
         let endpoint_refresh_requested = queries.get("refresh-targets").is_some_and(|value| value == "true");
@@ -8185,8 +8363,18 @@ impl Operation for SRPeerEditHandler {
         let commit_endpoint = local_endpoint.clone();
         let commit_refresh_id = refresh_id.clone();
         let outcome = update_site_replication_state_when_changed(move |state| {
+            require_site_replicator_on_peer_route(&cred, state)?;
             let mut incoming = incoming;
             let local_peer = local_peer_at_endpoint(commit_endpoint, state);
+            if state.pending_remove_v2.is_some() {
+                return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
+            }
+            if !state.remove_v2_receipts.is_empty()
+                && !state.peers.contains_key(&incoming.deployment_id)
+                && !same_identity_endpoint(&incoming.endpoint, &local_peer.endpoint)
+            {
+                return Err(s3_error!(PreconditionFailed, "removed deployments must rejoin through explicit site add"));
+            }
             // The fence is self-reported — the shared service account means
             // the sender cannot be identified — so it is honoured only after
             // the admissibility check, against the same state it will gate.
@@ -8208,7 +8396,7 @@ impl Operation for SRPeerEditHandler {
             {
                 return Ok(StateCommit::Unchanged(PeerEditOutcome::Acked));
             }
-            if endpoint_refresh_requested && (state.pending_rotation.is_some() || state.pending_remove.is_some()) {
+            if endpoint_refresh_requested && (state.pending_rotation.is_some() || state.removal_pending()) {
                 return Ok(StateCommit::Unchanged(PeerEditOutcome::Rejected(
                     "another site replication operation is pending",
                 )));
@@ -8344,10 +8532,25 @@ pub struct SRPeerRemoveHandler {}
 impl Operation for SRPeerRemoveHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
+        let query = query_pairs(req.uri());
+        let remove_id_valid = query.get("remove-id").is_some_and(|id| Uuid::parse_str(id).is_ok());
+        let remove_at = query
+            .get("remove-at")
+            .and_then(|stamp| stamp.parse::<i128>().ok())
+            .and_then(|stamp| OffsetDateTime::from_unix_timestamp_nanos(stamp).ok());
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
         let removed_deployment_ids = update_site_replication_state(move |state| {
+            if state.pending_remove_v2.is_some() {
+                return Err(s3_error!(InvalidRequest, "legacy peer removal cannot cross a durable decommission"));
+            }
+            if let Some(fence) = state.removal_v2_fence
+                && (!remove_id_valid
+                    || remove_at.is_none_or(|stamp| stamp <= fence || state.updated_at.is_some_and(|current| stamp < current)))
+            {
+                return Err(s3_error!(PreconditionFailed, "legacy removal predates the current topology"));
+            }
             if pending_endpoint_refresh(state).is_some() {
                 return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
             }
@@ -8357,6 +8560,9 @@ impl Operation for SRPeerRemoveHandler {
 
             let removed_deployment_ids = removed_deployment_ids_for_remove_req(state, &remove_req);
             *state = remove_sites(std::mem::take(state), remove_req);
+            if state.removal_v2_fence.is_some() {
+                state.updated_at = remove_at;
+            }
             Ok(removed_deployment_ids)
         })
         .await?;
@@ -8552,6 +8758,12 @@ impl Operation for SRStateEditHandler {
         reject_site_replicator_on_public_admin(&cred)?;
         let body: SRStateEditReq = read_site_replication_json(req, "", false).await?;
         update_site_replication_state(move |state| {
+            if state.pending_remove_v2.is_some() {
+                return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
+            }
+            if !state.remove_v2_receipts.is_empty() && body.peers.keys().any(|id| !state.peers.contains_key(id)) {
+                return Err(s3_error!(PreconditionFailed, "removed deployments must rejoin through explicit site add"));
+            }
             *state = apply_state_edit_req(std::mem::take(state), body);
             Ok(())
         })
@@ -8617,18 +8829,14 @@ impl Operation for SiteReplicationRepairHandler {
                 .to_string(),
             None => Uuid::new_v4().to_string(),
         };
-        let response = execute_site_replication_repair(SiteReplicationRepairExecutionRequest {
+        let (status, headers, body) = execute_site_replication_repair(SiteReplicationRepairExecutionRequest {
             local_peer,
             preflight_token: supplied_token.to_string(),
             operation_id,
             signing_key,
         })
         .await?;
-        // The repair executor still answers with the s3s response type; the
-        // router reads the status from the output tuple, so only the tuple and
-        // the headers carry over to the owned response.
-        let (status, body) = response.output;
-        Ok(AdminResponse::with_headers(status, body.into(), response.headers))
+        Ok(AdminResponse::with_headers(status, body, headers))
     }
 }
 
@@ -8699,7 +8907,7 @@ impl Operation for SRRotateServiceAccountHandler {
             if pending_endpoint_refresh(state).is_some() {
                 return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
             }
-            if state.pending_remove.is_some() {
+            if state.removal_pending() {
                 return Err(s3_error!(InvalidRequest, "site replication remove is pending"));
             }
             let local_peer = local_peer_at_endpoint(local_endpoint, state);
@@ -10926,6 +11134,381 @@ mod tests {
             sender_block.contains("Ok((next_peer_edit_generation(state), peers_to_send))"),
             "the edit handler must allocate the generation inside the committed state, not outside the lock"
         );
+    }
+
+    #[test]
+    fn test_peer_routes_accept_only_the_site_replicator_account() {
+        let operator = rustfs_credentials::Credentials {
+            access_key: "sr-operator".to_string(),
+            ..Default::default()
+        };
+        let replicator = rustfs_credentials::Credentials {
+            access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            ..Default::default()
+        };
+
+        // Disabled site: nobody is accepted, including the replicator account.
+        let unconfigured = SiteReplicationState::default();
+        assert_eq!(
+            require_site_replicator_on_peer_route(&operator, &unconfigured)
+                .expect_err("operator must be refused on an unconfigured site")
+                .code(),
+            &S3ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            require_site_replicator_on_peer_route(&replicator, &unconfigured)
+                .expect_err("replicator must be refused on an unconfigured site")
+                .code(),
+            &S3ErrorCode::InvalidRequest
+        );
+
+        let enabled_peers = BTreeMap::from([
+            (
+                "local".to_string(),
+                PeerInfo {
+                    deployment_id: "local".to_string(),
+                    ..peer("local", "http://local:9000")
+                },
+            ),
+            (
+                "remote".to_string(),
+                PeerInfo {
+                    deployment_id: "remote".to_string(),
+                    ..peer("remote", "http://remote:9000")
+                },
+            ),
+        ]);
+
+        // Enabled peers without a configured service account fail closed.
+        let missing_service_account = SiteReplicationState {
+            peers: enabled_peers.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            require_site_replicator_on_peer_route(&replicator, &missing_service_account)
+                .expect_err("empty service account must fail closed")
+                .code(),
+            &S3ErrorCode::InvalidRequest
+        );
+
+        let enabled = SiteReplicationState {
+            service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            peers: enabled_peers.clone(),
+            ..Default::default()
+        };
+        assert!(enabled.enabled());
+        assert_eq!(
+            require_site_replicator_on_peer_route(&operator, &enabled)
+                .expect_err("non-replicator user must be refused on an enabled site")
+                .code(),
+            &S3ErrorCode::AccessDenied
+        );
+        require_site_replicator_on_peer_route(&replicator, &enabled).expect("replicator account must be accepted");
+
+        // During a rotation window from a legacy access key, both the current
+        // and pending target replicator keys are accepted, while other callers stay denied.
+        let rotating = SiteReplicationState {
+            service_account_access_key: "legacy-replicator".to_string(),
+            peers: enabled_peers,
+            pending_rotation: Some(PendingRotation {
+                access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let legacy = rustfs_credentials::Credentials {
+            access_key: "legacy-replicator".to_string(),
+            ..Default::default()
+        };
+        require_site_replicator_on_peer_route(&legacy, &rotating).expect("current replicator key stays accepted");
+        require_site_replicator_on_peer_route(&replicator, &rotating).expect("pending rotation target key is accepted");
+        assert_eq!(
+            require_site_replicator_on_peer_route(&operator, &rotating)
+                .expect_err("unrelated operator stays denied during rotation")
+                .code(),
+            &S3ErrorCode::AccessDenied
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_peer_bucket_ops_guard_preserves_bootstrap_window_for_replicator_only() {
+        let operator = rustfs_credentials::Credentials {
+            access_key: "sr-operator".to_string(),
+            ..Default::default()
+        };
+        let replicator = rustfs_credentials::Credentials {
+            access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            ..Default::default()
+        };
+        let disabled = SiteReplicationState::default();
+
+        // Outside an add window, disabled sites refuse everyone.
+        assert_eq!(
+            require_site_replicator_on_peer_bucket_ops(&replicator, &disabled, "photos", "make-with-versioning", None)
+                .expect_err("disabled site outside add window must fail")
+                .code(),
+            &S3ErrorCode::InvalidRequest
+        );
+
+        // During an initial add window, valid bootstrap callbacks are allowed
+        // ONLY for the site replicator account, never for other callers.
+        {
+            let lifecycle = SiteReplicationLifecycleGuard::acquire()
+                .await
+                .expect("acquire lifecycle guard");
+            let guard = SiteReplicationAddInProgressGuard::start(lifecycle, HashSet::from(["legacy-bucket".to_string()]))
+                .expect("start add bootstrap guard");
+            let token = guard.token.to_string();
+
+            assert_eq!(
+                require_site_replicator_on_peer_bucket_ops(&operator, &disabled, "photos", "make-with-versioning", Some(&token))
+                    .expect_err("non-replicator caller must be denied even with bootstrap token")
+                    .code(),
+                &S3ErrorCode::AccessDenied
+            );
+            assert_eq!(
+                require_site_replicator_on_peer_bucket_ops(&operator, &disabled, "legacy-bucket", "make-with-versioning", None)
+                    .expect_err("non-replicator caller must be denied on legacy bootstrap fallback")
+                    .code(),
+                &S3ErrorCode::AccessDenied
+            );
+            require_site_replicator_on_peer_bucket_ops(&replicator, &disabled, "photos", "make-with-versioning", Some(&token))
+                .expect("replicator bootstrap callback with valid token must be accepted");
+            require_site_replicator_on_peer_bucket_ops(&replicator, &disabled, "legacy-bucket", "configure-replication", None)
+                .expect("replicator legacy bootstrap callback must be accepted");
+            assert_eq!(
+                require_site_replicator_on_peer_bucket_ops(&replicator, &disabled, "photos", "force-delete-bucket", Some(&token))
+                    .expect_err("destructive op must never pass bootstrap window")
+                    .code(),
+                &S3ErrorCode::InvalidRequest
+            );
+        }
+
+        // Enabled site rejects non-replicator callers with AccessDenied and accepts replicator.
+        let enabled = SiteReplicationState {
+            service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            peers: BTreeMap::from([
+                (
+                    "local".to_string(),
+                    PeerInfo {
+                        deployment_id: "local".to_string(),
+                        ..peer("local", "http://local:9000")
+                    },
+                ),
+                (
+                    "remote".to_string(),
+                    PeerInfo {
+                        deployment_id: "remote".to_string(),
+                        ..peer("remote", "http://remote:9000")
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            require_site_replicator_on_peer_bucket_ops(&operator, &enabled, "photos", "force-delete-bucket", None)
+                .expect_err("operator must be denied on enabled peer/bucket-ops")
+                .code(),
+            &S3ErrorCode::AccessDenied
+        );
+        require_site_replicator_on_peer_bucket_ops(&replicator, &enabled, "photos", "force-delete-bucket", None)
+            .expect("replicator must be accepted on enabled peer/bucket-ops");
+    }
+
+    #[test]
+    #[serial]
+    fn test_peer_handlers_reject_non_replicator_site_replication_operation_holder() {
+        crate::app::gating_test_env::run_large_stack_test("sr-peer-routes-authz", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let operator_key = "sr-operator";
+            let operator_secret = "sr-operator-secret";
+            iam.create_user(
+                operator_key,
+                &AddOrUpdateUserReq {
+                    secret_key: operator_secret.to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create operator");
+            iam.set_policy(
+                "sr-op-only",
+                Policy::parse_config(
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:SiteReplicationOperation"]}]}"#,
+                )
+                .expect("parse policy"),
+            )
+            .await
+            .expect("store policy");
+            iam.policy_db_set(operator_key, UserType::Reg, false, "sr-op-only")
+                .await
+                .expect("attach policy");
+
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "sr-test-root".to_owned(),
+                secret_key: "sr-test-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            let make_req = |uri: &str, body: &str| {
+                TestRequest::new(Method::PUT, uri)
+                    .credentials(operator_key, operator_secret, None)
+                    .body(body.to_owned())
+                    .build()
+            };
+
+            let iam_body = r#"{"type":"policy-mapping","policyMapping":{"userOrGroup":"sr-operator","userType":0,"isGroup":false,"policy":"consoleAdmin"}}"#;
+            let bucket_meta_body = r#"{"type":"policy","bucket":"private"}"#;
+            let peer_edit_body = r#"{"name":"remote","endpoint":"http://remote:9000","deploymentID":"remote"}"#;
+
+            // Phase 1: site replication disabled -> all four peer routes reject with InvalidRequest.
+            let err = SRPeerReplicateIAMItemHandler {}
+                .call(make_req("/rustfs/admin/v3/site-replication/peer/iam-item", iam_body), Params::new())
+                .await
+                .expect_err("peer/iam-item must refuse operator when disabled");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+            let err = SRPeerReplicateBucketItemHandler {}
+                .call(
+                    make_req("/rustfs/admin/v3/site-replication/peer/bucket-meta", bucket_meta_body),
+                    Params::new(),
+                )
+                .await
+                .expect_err("peer/bucket-meta must refuse operator when disabled");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+            let err = SRPeerEditHandler {}
+                .call(make_req("/rustfs/admin/v3/site-replication/peer/edit", peer_edit_body), Params::new())
+                .await
+                .expect_err("peer/edit must refuse operator when disabled");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+            let err = SRPeerBucketOpsHandler {}
+                .call(
+                    make_req(
+                        "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=private&operation=force-delete-bucket",
+                        "{}",
+                    ),
+                    Params::new(),
+                )
+                .await
+                .expect_err("peer/bucket-ops must refuse operator when disabled");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+            // Phase 2: site replication enabled with site-replicator-0 -> non-replicator
+            // caller with admin:SiteReplicationOperation is rejected with AccessDenied on all 4 routes.
+            let enabled_state = SiteReplicationState {
+                service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+                peers: BTreeMap::from([
+                    (
+                        "local".to_string(),
+                        PeerInfo {
+                            deployment_id: "local".to_string(),
+                            ..peer("local", "http://local:9000")
+                        },
+                    ),
+                    (
+                        "remote".to_string(),
+                        PeerInfo {
+                            deployment_id: "remote".to_string(),
+                            ..peer("remote", "http://remote:9000")
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            };
+            save_site_replication_state(&enabled_state)
+                .await
+                .expect("persist enabled site replication state");
+
+            let err = SRPeerReplicateIAMItemHandler {}
+                .call(make_req("/rustfs/admin/v3/site-replication/peer/iam-item", iam_body), Params::new())
+                .await
+                .expect_err("peer/iam-item must deny non-replicator when enabled");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            let err = SRPeerReplicateBucketItemHandler {}
+                .call(
+                    make_req("/rustfs/admin/v3/site-replication/peer/bucket-meta", bucket_meta_body),
+                    Params::new(),
+                )
+                .await
+                .expect_err("peer/bucket-meta must deny non-replicator when enabled");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            let err = SRPeerEditHandler {}
+                .call(make_req("/rustfs/admin/v3/site-replication/peer/edit", peer_edit_body), Params::new())
+                .await
+                .expect_err("peer/edit must deny non-replicator when enabled");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            let err = SRPeerBucketOpsHandler {}
+                .call(
+                    make_req(
+                        "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=private&operation=force-delete-bucket",
+                        "{}",
+                    ),
+                    Params::new(),
+                )
+                .await
+                .expect_err("peer/bucket-ops must deny non-replicator when enabled");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+            // Capabilities preflight remains callable by admin/operator identities.
+            let caps_resp = SRPeerEditCapabilitiesHandler {}
+                .call(
+                    make_req(
+                        "/rustfs/admin/v3/site-replication/peer/edit-capabilities?capability=endpoint-target-refresh",
+                        "",
+                    ),
+                    Params::new(),
+                )
+                .await
+                .expect("peer/edit-capabilities must remain accessible for add preflight");
+            assert_eq!(caps_resp.into_parts().0, StatusCode::OK);
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+        });
     }
 
     #[test]
@@ -13921,18 +14504,18 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../crates/ecstore/tests/fixtures/bucket-config-goldens/lifecycle/minio.in.xml"
         ));
-        let mut old_reader = s3s::xml::Deserializer::new(raw);
-        let old: s3s::dto::BucketLifecycleConfiguration =
-            s3s::xml::Deserialize::deserialize(&mut old_reader).expect("read the actual old lifecycle expiry axis");
-        old_reader.expect_eof().expect("the old expiry reader consumes the document");
-        let old_axis = OffsetDateTime::from(old.expiry_updated_at.expect("the old config contains its expiry axis"));
+        // Answer of s3s 5761ddfe (`Timestamp::parse(DateTime)` on this document's
+        // ExpiryUpdatedAt). The owned axis must keep that instant.
+        let legacy_axis =
+            parse_lifecycle_date("2026-07-07T15:58:57.337315Z").expect("the legacy expiry axis is the minio.in.xml value");
         let new = deserialize(raw).expect("read the persisted lifecycle expiry axis");
         let new_axis = local_lifecycle_staleness_axis(Some(&new), OffsetDateTime::UNIX_EPOCH)
             .expect("the parsed lifecycle axis is readable");
         let incoming = parse_lifecycle_date("2026-07-07T15:58:57.337100Z").expect("the incoming expiry axis is valid");
+        assert_eq!(new_axis, legacy_axis, "the parsed axis must keep the legacy submillisecond instant");
         assert_eq!(
             is_stale_update(new_axis, Some(incoming)),
-            is_stale_update(old_axis, Some(incoming)),
+            is_stale_update(legacy_axis, Some(incoming)),
             "a peer update older than the full-precision local axis must remain stale"
         );
     }
@@ -14346,7 +14929,7 @@ mod tests {
         let (updated, removed) = prune_removed_site_replication_rules(config, &removed_deployment_ids);
         let updated = updated.expect("config should keep non-removed rules");
 
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 2, "the removed legacy role and derived rule are both persisted changes");
         assert!(updated.role.is_empty());
         assert_eq!(updated.rules.len(), 2);
         assert_eq!(updated.rules[0].id.as_deref(), Some("user-managed-rule"));

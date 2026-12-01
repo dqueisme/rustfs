@@ -94,6 +94,10 @@ overflow remains covered by durable discovery, including after a restart.
 These limits bound background work, not the canonical rollback deadline or
 its durability checks.
 
+A key that repeatedly fails for the same transient reason waits 4–8 seconds on its first retry, then uses jittered exponential backoff capped at five minutes. A corrupt record is rechecked after 7.5–15 minutes. Rediscovery preserves the delay for retained hints, while a newer foreground delete generation becomes eligible immediately once any active attempt completes. When inventory observes a returning local drive, keys waiting for quorum in that pool/set become eligible at the next admission. A delayed key does not hold an execution slot. The delays are in memory; they do not change persisted decisions or postpone startup discovery. For exact-key diagnosis, the `heal_delete_recovery_blocked` debug event records the bucket, key, and counts for ambiguous legacy evidence and other safety blocks.
+
+When diagnosing high disk reads after a restart, separate raw discovery from settlement of already discovered keys. Sample the `delete_recovery` subsystem's discovery and settlement retry events alongside per-drive operations and foreground latency over the same time interval. These events report changes in retry state; their count is not a count of disk reads. The ECStore recovery worker runs independently of the scanner and HealManager switches. Stopping an admin heal or accepting a legacy MRF responsibility does not settle a delete transaction. Leave the on-disk records in place: they are the evidence recovery needs to finish or roll back that deletion.
+
 Corrupt record contents remain discoverable by their physical key; exact-key
 inspection rejects them without hiding later records. Unsafe paths, symlinks,
 and structural filesystem errors still stop that discovery scope.
@@ -222,17 +226,11 @@ Mixed-version stages verify that modern DELETE fails safely while older
 participants are online. They do not promise continuous DELETE availability or
 arbitrary downgrade while new recovery records exist.
 
-## Settlement deadline and durability
+## Batch preparation and settlement deadlines
 
-`RUSTFS_DELETE_RECOVERY_TIMEOUT_SECS` controls the settlement RPC deadline,
-including full shard verification during rollback. Key and bucket lifecycle
-ownership stay attached to late local filesystem operations after cancellation
-or timeout. The default is 900 seconds;
-valid values are 30 through 86400 seconds. Invalid values fail explicitly.
-Increase it when intact large objects need more verification time. It does not
-change normal object read or delete-apply deadlines. A timeout can conceal a
-completed mutation, so rerun inspection and recovery rather than guessing the
-outcome from the RPC error.
+`RUSTFS_DELETE_RECOVERY_TIMEOUT_SECS` controls the remote recoverable batch preparation and settlement RPC deadlines, including full shard verification during rollback. Batch preparation returns the per-object results together after the drive finishes staging the groups in the request. Key and bucket lifecycle ownership stay attached to late local filesystem operations after cancellation or timeout.
+
+The default is 900 seconds. Valid values are 30 through 86400 seconds. Invalid values fail explicitly. A stalled peer can hold the batch and its object locks until the preparation deadline because the coordinator waits for each drive’s reply. Ordinary reads, single-object preparation, and guarded batch preparation retain their existing deadlines. A timeout can conceal a completed mutation, so use the recovery records to inspect and settle the outcome.
 
 The records and restores follow the configured durability policy. Strict mode
 syncs the required metadata and directory changes. Process SIGKILL testing

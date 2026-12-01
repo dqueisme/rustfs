@@ -102,6 +102,11 @@ impl DavMetaData for WebDavMetaData {
         self.is_dir
     }
 
+    fn is_symlink(&self) -> bool {
+        // S3 represents these entries as regular objects or directory prefixes.
+        false
+    }
+
     fn created(&self) -> FsResult<SystemTime> {
         Ok(self.created)
     }
@@ -527,7 +532,6 @@ where
     }
 
     async fn prefix_has_entries(&self, bucket: &str, prefix: &str) -> FsResult<bool> {
-        let credentials = self.credentials();
         let list_input = ListObjectsV2Input::builder()
             .bucket(BucketName::new(bucket.to_string()).map_err(|_| FsError::GeneralFailure)?)
             .prefix(prefix.to_string())
@@ -539,18 +543,22 @@ where
             .await
             .map_err(|_| FsError::Forbidden)?;
 
-        let output = self.storage.list_objects_v2(list_input, credentials).await.map_err(|e| {
-            error!(
-                event = EVENT_WEBDAV_LIST_FAILED,
-                component = LOG_COMPONENT_PROTOCOLS,
-                subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                bucket = %bucket,
-                prefix = %prefix,
-                error = %e,
-                "webdav list failed"
-            );
-            FsError::GeneralFailure
-        })?;
+        let output = self
+            .storage
+            .list_objects_v2(&self.session_context, list_input)
+            .await
+            .map_err(|e| {
+                error!(
+                    event = EVENT_WEBDAV_LIST_FAILED,
+                    component = LOG_COMPONENT_PROTOCOLS,
+                    subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
+                    bucket = %bucket,
+                    prefix = %prefix,
+                    error = %e,
+                    "webdav list failed"
+                );
+                FsError::GeneralFailure
+            })?;
 
         Ok(!output.contents.is_empty() || !output.common_prefixes.is_empty())
     }
@@ -893,7 +901,7 @@ where
             .await
             .map_err(|_| FsError::Forbidden)?;
 
-        match self.storage.list_objects_v2(list_input, self.credentials()).await {
+        match self.storage.list_objects_v2(&self.session_context, list_input).await {
             Ok(output) => {
                 let mut entries = Vec::new();
 
@@ -1014,7 +1022,7 @@ where
                 .await
                 .map_err(|_| FsError::Forbidden)?;
 
-            if let Ok(output) = self.storage.list_objects_v2(list_input, self.credentials()).await {
+            if let Ok(output) = self.storage.list_objects_v2(&self.session_context, list_input).await {
                 // Delete all objects in this page
                 for obj in output.contents {
                     let obj_key = obj.key.as_str();
@@ -1233,6 +1241,10 @@ where
         .boxed()
     }
 
+    fn symlink_metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+        self.metadata(path)
+    }
+
     fn create_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
             let (bucket, key) = self.parse_path(path)?;
@@ -1372,7 +1384,7 @@ where
                         .await
                         .map_err(|_| FsError::Forbidden)?;
 
-                    if let Ok(output) = self.storage.list_objects_v2(list_input, self.credentials()).await {
+                    if let Ok(output) = self.storage.list_objects_v2(&self.session_context, list_input).await {
                         for obj in output.contents {
                             let obj_key = obj.key.as_str();
                             self.storage
@@ -1567,7 +1579,7 @@ where
 
                 let output = self
                     .storage
-                    .list_objects_v2(list_input.clone(), credentials)
+                    .list_objects_v2(&self.session_context, list_input.clone())
                     .await
                     .map_err(|e| {
                         error!(
@@ -1686,7 +1698,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{WebDavDriver, aggregate_session_capacity, copy_content_length};
-    use crate::common::client::s3::{BucketCapacity, SessionCapacityView, StorageBackend as S3StorageBackend};
+    use crate::common::client::s3::{BucketCapacity, MultipartRequest, SessionCapacityView, StorageBackend as S3StorageBackend};
     use crate::common::dummy_storage::DummyBackend;
     use crate::common::gateway::{S3Action, with_test_auth_override, with_test_iam_unavailable};
     use crate::common::session::{Protocol, ProtocolPrincipal, SessionContext, test_session};
@@ -1711,6 +1723,35 @@ mod tests {
         assert_eq!(copy_content_length(None, None), -1);
         assert_eq!(copy_content_length(None, Some(12)), 12);
         assert_eq!(copy_content_length(Some(8), Some(12)), 8);
+    }
+
+    #[tokio::test]
+    async fn symlink_metadata_reports_object_and_directory_types() {
+        let backend = DummyBackend::new();
+        backend.queue_head_object_ok(42, None);
+        let driver = WebDavDriver::new(backend, Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/file.txt").expect("object path");
+        let metadata = with_test_auth_override(|_, _, _| true, driver.symlink_metadata(&path))
+            .await
+            .expect("object metadata");
+        assert_eq!(metadata.len(), 42);
+        assert!(!metadata.is_dir());
+        assert!(!metadata.is_symlink());
+
+        let root = DavPath::new("/").expect("root path");
+        let metadata = driver.symlink_metadata(&root).await.expect("root directory metadata");
+        assert!(metadata.is_dir());
+        assert!(!metadata.is_symlink());
+    }
+
+    #[tokio::test]
+    async fn symlink_metadata_enforces_backend_authorization() {
+        let backend = DummyBackend::new().deny_authorization();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let path = DavPath::new("/bucket/secret.txt").expect("object path");
+        let result = with_test_auth_override(|_, _, _| true, driver.symlink_metadata(&path)).await;
+        assert!(matches!(result, Err(FsError::Forbidden)));
+        assert!(backend.head_object_calls().is_empty(), "denied metadata lookup must stop before storage");
     }
 
     #[tokio::test]
@@ -1814,8 +1855,8 @@ mod tests {
 
         async fn list_objects_v2(
             &self,
+            _session: &SessionContext,
             _input: ListObjectsV2Input,
-            _credentials: &Credentials,
         ) -> Result<ListObjectsV2Output, Self::Error> {
             unreachable!("parse_path tests should not hit storage")
         }
@@ -1850,7 +1891,7 @@ mod tests {
 
         async fn upload_part(
             &self,
-            _input: UploadPartInput,
+            _input: MultipartRequest<UploadPartInput>,
             _credentials: &Credentials,
         ) -> Result<UploadPartOutput, Self::Error> {
             unreachable!("parse_path tests should not hit storage")
@@ -1858,7 +1899,7 @@ mod tests {
 
         async fn complete_multipart_upload(
             &self,
-            _input: CompleteMultipartUploadInput,
+            _input: MultipartRequest<CompleteMultipartUploadInput>,
             _credentials: &Credentials,
         ) -> Result<CompleteMultipartUploadOutput, Self::Error> {
             unreachable!("parse_path tests should not hit storage")
@@ -1866,7 +1907,7 @@ mod tests {
 
         async fn abort_multipart_upload(
             &self,
-            _input: AbortMultipartUploadInput,
+            _input: MultipartRequest<AbortMultipartUploadInput>,
             _credentials: &Credentials,
         ) -> Result<AbortMultipartUploadOutput, Self::Error> {
             unreachable!("parse_path tests should not hit storage")
@@ -1874,7 +1915,7 @@ mod tests {
 
         async fn upload_part_copy(
             &self,
-            _input: UploadPartCopyInput,
+            _input: MultipartRequest<UploadPartCopyInput>,
             _credentials: &Credentials,
         ) -> Result<UploadPartCopyOutput, Self::Error> {
             unreachable!("parse_path tests should not hit storage")
@@ -2143,8 +2184,8 @@ mod tests {
 
         async fn list_objects_v2(
             &self,
+            _session: &SessionContext,
             input: ListObjectsV2Input,
-            _credentials: &Credentials,
         ) -> Result<ListObjectsV2Output, Self::Error> {
             let prefix = input.prefix.unwrap_or_default();
             let mut keys: Vec<String> = self
@@ -2206,7 +2247,7 @@ mod tests {
 
         async fn upload_part(
             &self,
-            _input: UploadPartInput,
+            _input: MultipartRequest<UploadPartInput>,
             _credentials: &Credentials,
         ) -> Result<UploadPartOutput, Self::Error> {
             unreachable!("upload_part is not used in rename regression tests")
@@ -2214,7 +2255,7 @@ mod tests {
 
         async fn complete_multipart_upload(
             &self,
-            _input: CompleteMultipartUploadInput,
+            _input: MultipartRequest<CompleteMultipartUploadInput>,
             _credentials: &Credentials,
         ) -> Result<CompleteMultipartUploadOutput, Self::Error> {
             unreachable!("complete_multipart_upload is not used in rename regression tests")
@@ -2222,7 +2263,7 @@ mod tests {
 
         async fn abort_multipart_upload(
             &self,
-            _input: AbortMultipartUploadInput,
+            _input: MultipartRequest<AbortMultipartUploadInput>,
             _credentials: &Credentials,
         ) -> Result<AbortMultipartUploadOutput, Self::Error> {
             unreachable!("abort_multipart_upload is not used in rename regression tests")
@@ -2230,7 +2271,7 @@ mod tests {
 
         async fn upload_part_copy(
             &self,
-            _input: UploadPartCopyInput,
+            _input: MultipartRequest<UploadPartCopyInput>,
             _credentials: &Credentials,
         ) -> Result<UploadPartCopyOutput, Self::Error> {
             unreachable!("upload_part_copy is not used in rename regression tests")

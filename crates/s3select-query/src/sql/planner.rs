@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, convert::Infallible, ops::ControlFlow};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+    ops::ControlFlow,
+};
 
 use async_trait::async_trait;
 use datafusion::{
@@ -117,7 +121,7 @@ fn classify_planner_error(error: datafusion::common::DataFusionError) -> QueryEr
         &error,
         datafusion::common::DataFusionError::Plan(message)
             if message.starts_with("Failed to coerce arguments to satisfy a call to")
-                || (message.starts_with("Internal error: Function '")
+                || (message.starts_with("Function '")
                     && message.contains("' failed to match any signature, errors:"))
     ) {
         return SelectError::IncorrectSqlFunctionArgumentType.into();
@@ -171,6 +175,11 @@ pub(crate) fn prepare_s3_select_statement(statement: &mut Statement) -> QueryRes
         return Err(unsupported_structure("subqueries are not supported"));
     }
 
+    let mut field_depth = FieldAccessDepthValidator;
+    if Visit::visit(&*query, &mut field_depth).is_break() {
+        return Err(unsupported_structure("nested field access depth exceeds limit"));
+    }
+
     let source = {
         let SetExpr::Select(select) = query.body.as_mut() else {
             return Err(unsupported_structure("set operations and nested queries are not supported"));
@@ -201,30 +210,22 @@ fn alias_path_projections(select: &mut Select, order_by: Option<&OrderBy>) {
         return;
     };
     let normalizer = IdentNormalizer::default();
-    let names: Vec<Option<String>> = select
-        .projection
-        .iter()
-        .map(|item| {
-            let ident = match item {
-                SelectItem::UnnamedExpr(Expr::Nested(_)) => None,
-                SelectItem::UnnamedExpr(expr) => column_name(expr),
-                SelectItem::ExprWithAlias { alias, .. } => Some(alias),
-                _ => None,
-            };
-            ident.map(|ident| normalizer.normalize(ident.clone()))
-        })
-        .collect();
-    if names.iter().any(Option::is_none) {
-        return;
-    }
-    let mut counts = HashMap::<String, usize>::new();
-    for name in names.iter().flatten() {
-        *counts.entry(name.clone()).or_default() += 1;
-    }
-    // Retained paths have generated names that cannot be inferred from their last key.
-    // Keep the whole projection unchanged so a sibling alias cannot collide with them.
-    if names.iter().flatten().any(|name| counts.get(name) != Some(&1)) {
-        return;
+    let mut seen = HashSet::<String>::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let ident = match item {
+            SelectItem::UnnamedExpr(Expr::Nested(_)) => None,
+            SelectItem::UnnamedExpr(expr) => column_name(expr),
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+            _ => None,
+        };
+        let Some(ident) = ident else {
+            return;
+        };
+        if !seen.insert(normalizer.normalize(ident.clone())) {
+            // Retained paths have generated names that cannot be inferred from their last key.
+            // Keep the whole projection unchanged so a sibling alias cannot collide with them.
+            return;
+        }
     }
     for item in &mut select.projection {
         let SelectItem::UnnamedExpr(expr) = item else {
@@ -342,9 +343,12 @@ fn name_path_projections(plan: LogicalPlan, keys: &[Option<String>]) -> DFResult
         .zip(schema.fields())
         .map(|(key, field)| key.as_deref().filter(|key| key != field.name()))
         .collect();
+    if renames.iter().all(Option::is_none) {
+        return Ok(plan);
+    }
     // Dropping a rename brings back the generated name, which can collide with another rename.
     loop {
-        let mut counts = HashMap::<&str, usize>::new();
+        let mut counts = HashMap::<&str, usize>::with_capacity(schema.fields().len());
         for (rename, field) in renames.iter().zip(schema.fields()) {
             *counts.entry(rename.unwrap_or(field.name())).or_default() += 1;
         }
@@ -593,6 +597,27 @@ impl Visitor for SubqueryDetector {
             ControlFlow::Break(())
         } else {
             self.visited_root = true;
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+struct FieldAccessDepthValidator;
+
+impl Visitor for FieldAccessDepthValidator {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        let max_depth = rustfs_s3select_api::query::parser::MAX_SELECT_FIELD_ACCESS_DEPTH;
+        let exceeds = match expr {
+            Expr::CompoundIdentifier(parts) => parts.len() > max_depth,
+            Expr::CompoundFieldAccess { access_chain, .. } => access_chain.len() > max_depth,
+            Expr::JsonAccess { path, .. } => path.path.len() > max_depth,
+            _ => false,
+        };
+        if exceeds {
+            ControlFlow::Break(())
+        } else {
             ControlFlow::Continue(())
         }
     }
@@ -977,5 +1002,29 @@ mod tests {
                 "query should be rejected: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_excessive_compound_field_access_depth() {
+        let max_depth = rustfs_s3select_api::query::parser::MAX_SELECT_FIELD_ACCESS_DEPTH;
+        let allowed_path = format!("s.items{}", "[0]".repeat(max_depth));
+        let allowed_statement = parse_statement(&format!("SELECT {allowed_path} FROM S3Object AS s"));
+        assert!(validate_s3_select_statement(&allowed_statement).is_ok());
+
+        let deep_path = format!("s.items{}", "[0]".repeat(max_depth + 1));
+        let deep_statement = parse_statement(&format!("SELECT {deep_path} FROM S3Object AS s"));
+        assert!(matches!(
+            validate_s3_select_statement(&deep_statement),
+            Err(ref err) if matches!(err.s3_select_policy_error(), Some(SelectError::UnsupportedSqlStructure { .. }))
+        ));
+
+        // Dot chains are bounded before planning.
+        let allowed_dots = vec!["a"; max_depth].join(".");
+        assert!(ExtParser::parse_sql(&format!("SELECT {allowed_dots} FROM S3Object")).is_ok());
+        let deep_dots = vec!["a"; max_depth + 1].join(".");
+        assert_eq!(
+            ExtParser::parse_sql(&format!("SELECT {deep_dots} FROM S3Object")),
+            Err(datafusion::sql::sqlparser::parser::ParserError::RecursionLimitExceeded)
+        );
     }
 }

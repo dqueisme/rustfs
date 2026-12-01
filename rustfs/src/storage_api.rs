@@ -136,15 +136,15 @@ pub(crate) mod kms {
 
 pub(crate) mod protocols {
     pub(crate) mod client {
+        pub(crate) use crate::storage::storage_api::access_consumer::access_owned::listing_multipart::authorize_list_objects_v2;
         pub(crate) use crate::storage::storage_api::access_consumer::{MultipartStagingOperation, ReqInfo, authorize_request};
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, MakeBucketOptions};
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::contract::object::ObjectIO;
+        pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::{StorageObjectOptions, StoragePutObjReader};
-        pub(crate) type FS = crate::storage::storage_api::FS;
-        pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;
         #[cfg(test)]
         pub(crate) use rustfs_gateway_types::dto::ListObjectsV2Input;
         #[cfg(all(test, any(feature = "webdav", feature = "sftp")))]
@@ -169,6 +169,12 @@ pub(crate) mod protocols {
 }
 
 pub(crate) mod server {
+    #[cfg(test)]
+    pub(crate) mod gateway_stack {
+        pub(crate) use crate::storage::storage_api::contract::multipart::PartInfo;
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::get_object_lock_config;
+    }
+
     pub(crate) mod event {
         pub(crate) mod contract {
             #[cfg(test)]
@@ -193,12 +199,16 @@ pub(crate) mod server {
         pub(crate) use crate::storage::storage_api::{
             RemoteBackgroundIo, ServerContextSlot, TONIC_RPC_PREFIX, normalize_tonic_rpc_audience,
             rpc_auth_is_resource_exhausted, rpc_background_admission, tonic_boot_epoch_challenge,
-            tonic_boot_epoch_response_headers, tonic_rpc_auth_failure_reason, verify_tonic_rpc_signature_with_bootstrap,
-            with_remote_background_io,
+            tonic_boot_epoch_response_headers_with_msgpack_capability, tonic_msgpack_manifest_capability_requested,
+            tonic_rpc_auth_failure_reason, verify_tonic_rpc_signature_with_bootstrap_and_peer, with_remote_background_io,
         };
 
         pub(crate) fn try_current_local_node_name() -> Option<String> {
             crate::storage::storage_api::try_current_local_node_name()
+        }
+
+        pub(crate) fn get_global_endpoints_opt() -> Option<crate::storage::storage_api::EndpointServerPools> {
+            crate::storage::storage_api::get_global_endpoints_opt()
         }
 
         #[cfg(test)]
@@ -206,39 +216,54 @@ pub(crate) mod server {
             Endpoint, EndpointServerPools, Endpoints, PeerRestClient, PoolEndpoints, ScannerScopedDirtyUsageAckEntry,
             find_local_disk_by_ref, gen_signature_headers, gen_tonic_replay_scope_headers, gen_tonic_signature_headers,
             get_global_lock_client, get_global_lock_clients, init_local_disks, init_lock_clients,
-            verify_tonic_boot_epoch_response,
+            tonic_boot_epoch_response_headers, verify_tonic_boot_epoch_response,
         };
-
-        pub(crate) mod ecfs {
-            pub(crate) type FS = crate::storage::storage_api::FS;
-        }
-
-        pub(crate) mod metadata_route {
-            pub(crate) fn with_metadata_route<A>(
-                admin: A,
-                host: Option<s3s::host::MultiDomain>,
-                website_domains: Vec<String>,
-                website_scheme: &'static str,
-                server_ctx: std::sync::Arc<super::ServerContextSlot>,
-            ) -> impl s3s::route::S3Route
-            where
-                A: s3s::route::S3Route,
-            {
-                crate::app::metadata_route::with_metadata_route(admin, host, website_domains, website_scheme, server_ctx)
-            }
-        }
 
         pub(crate) mod request_context {
             pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;
         }
 
+        /// The access-phase functions the gateway stack shares with the legacy access hooks.
+        pub(crate) mod access {
+            /// The per-batch authorization shapes, one module per migration batch.
+            pub(crate) use crate::storage::storage_api::access_consumer::access_owned;
+            pub(crate) use crate::storage::storage_api::access_consumer::{
+                AccessMarkers, ReqInfo, VerifiedSignature, admit_operation, authorize_bucket_config_mutation,
+                authorize_bucket_request, authorize_bucket_tag_deletion, authorize_object_request, resolve_req_info,
+            };
+            pub(crate) use crate::storage::storage_api::access_consumer::{
+                AuthorizationRequest, BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard,
+                DenialAuditor, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard,
+                PostObjectPolicyHeaders, RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil,
+                RequestedObjectLockRetention, RequestedObjectTags, TableDataPlaneListAccess, TableDataPlanePublicationGuards,
+                authorize_replication_only_put_headers, authorize_request, authorize_staged_multipart_part,
+                authorize_write_etag_condition, destination_version_id, has_write_offset_bytes_header, load_bucket_generation,
+                missing_req_info_error, set_requested_object_lock_retain_until, table_data_plane_content_mutation,
+                versioned_read_action, versioned_tagging_action,
+            };
+
+            #[cfg(test)]
+            pub(crate) mod test_support {
+                pub(crate) use crate::storage::storage_api::access_consumer::{AuthorizationRequest, ReqInfo};
+                pub(crate) use crate::storage::storage_api::contract::bucket::{
+                    BucketOperations, DeleteBucketOptions, MakeBucketOptions,
+                };
+                pub(crate) use crate::storage::storage_api::contract::multipart::{CompletePart, MultipartOperations};
+                pub(crate) use crate::storage::storage_api::contract::object::{ObjectIO, ObjectOperations};
+                pub(crate) use crate::storage::storage_api::{
+                    StorageObjectOptions as ObjectOptions, StoragePutObjReader, get_bucket_metadata, is_err_object_not_found,
+                    set_bucket_metadata,
+                };
+            }
+        }
+
         pub(crate) mod rpc {
             pub(crate) use crate::storage::storage_api::rpc_consumer::InternodeRpcService;
-            #[cfg(test)]
-            pub(crate) use s3s::Body;
         }
 
         pub(crate) mod tonic_service {
+            #[cfg(test)]
+            pub(crate) use crate::storage::storage_api::tonic_service_consumer::make_scanner_control_server;
             #[cfg(test)]
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::make_server;
             #[cfg(test)]
@@ -246,8 +271,8 @@ pub(crate) mod server {
                 heal_topology_fingerprint, make_heal_control_server_for_source,
             };
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::{
-                make_heal_control_server_with_cache, make_scanner_control_server, make_server_for_slot,
-                make_tier_mutation_control_server,
+                make_heal_control_server_with_cache, make_scanner_control_server_for_slot, make_server_for_slot,
+                make_tier_mutation_control_server_for_slot,
             };
         }
     }
@@ -264,17 +289,9 @@ pub(crate) mod server {
 
         pub(crate) mod request_context {
             pub(crate) use crate::storage::storage_api::request_context_consumer::{
-                RequestContext, extract_request_id_from_headers, spawn_traced,
+                RequestContext, extract_request_id_from_headers, in_propagated_request_id, spawn_traced,
             };
         }
-    }
-
-    /// The s3s error types the s3s-compat tower layers in
-    /// `server::legacy_compat` render and match on, funneled here so those
-    /// files stay off the direct s3s surface (s3s footprint ratchet). T2.12
-    /// (rustfs/backlog#2771) removes the layers and with them this module.
-    pub(crate) mod legacy_compat {
-        pub(crate) use s3s::{S3Error, S3ErrorCode};
     }
 
     pub(crate) mod module_switch {
@@ -329,7 +346,7 @@ pub(crate) mod connect {
 /// targets, replication-config primitives, and the config-object lock
 /// helpers its state transaction runs on.
 pub(crate) mod site_replication {
-    pub(crate) use super::storage_contracts::{BucketOperations, BucketOptions};
+    pub(crate) use super::storage_contracts::{BucketOperations, BucketOptions, NamespaceLocking};
     pub(crate) use crate::storage::storage_api::ecstore_bucket::bucket_target_sys::BucketTargetSys;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::{
         format_lifecycle_date, parse_lifecycle_date,
@@ -359,11 +376,13 @@ pub(crate) mod site_replication {
         ECStore, EndpointServerPools, StorageError, delete_config_no_lock, is_err_bucket_not_found, lock_bucket_targets_metadata,
         read_config, read_config_no_lock, save_config_no_lock, with_config_object_read_lock, with_config_object_write_lock,
     };
+    pub(crate) use crate::storage::storage_api::{RUSTFS_META_BUCKET, get_lock_acquire_timeout};
 
     pub(crate) mod metadata_sys {
         pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
+            BucketMetadataMutationGuard, acquire_bucket_metadata_transaction_lock_for_incarnation,
             capture_bucket_metadata_incarnation, get, get_replication_config, get_versioning_config, list_bucket_targets,
-            update_if_incarnation,
+            update_if_incarnation, update_under_transaction_lock,
         };
     }
 
@@ -379,7 +398,6 @@ pub(crate) mod site_replication {
         };
         #[cfg(test)]
         pub(crate) use rustfs_gateway_types::persistence::{PersistedLifecycleExpiration, PersistedTransition};
-        pub(crate) use s3s::{Body, S3Response};
     }
 }
 
@@ -426,14 +444,6 @@ pub(crate) mod startup {
     }
 
     pub(crate) mod init {
-        /// Renders a persisted notification configuration as the DTO the notify
-        /// runtime still consumes (rustfs/backlog#2745).
-        pub(crate) fn notification_config_to_s3s(
-            config: &rustfs_gateway_types::persistence::PersistedNotificationConfiguration,
-        ) -> s3s::S3Result<s3s::dto::NotificationConfiguration> {
-            crate::storage::storage_api::persisted_to_s3s(config)
-        }
-
         pub(crate) use crate::storage::storage_api::ecstore_bucket::config_parse_mode::validate_bucket_config_parse_mode_env;
         pub(crate) use crate::storage::storage_api::{
             get_bucket_notification_config, process_lambda_configurations, process_queue_configurations,
@@ -443,10 +453,6 @@ pub(crate) mod startup {
         pub(crate) mod concurrency {
             pub(crate) use crate::storage::storage_api::concurrency_consumer::get_concurrency_manager;
         }
-
-        pub(crate) mod ecfs {
-            pub(crate) type FS = crate::storage::storage_api::FS;
-        }
     }
 
     pub(crate) mod lifecycle {
@@ -454,7 +460,7 @@ pub(crate) mod startup {
     }
 
     pub(crate) mod sse {
-        pub(crate) use crate::storage::storage_api::sse_consumer::log_sse_kms_key_policy_mode;
+        pub(crate) use crate::storage::storage_api::sse_consumer::init_sse_startup;
     }
 
     pub(crate) mod notification {
@@ -470,6 +476,29 @@ pub(crate) mod startup {
 
     pub(crate) mod services {
         pub(crate) use super::super::storage_contracts::StorageAdminApi;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::StorageError;
+        #[cfg(all(test, unix))]
+        pub(crate) use crate::storage::storage_api::access_consumer::ReqInfo;
+        #[cfg(all(test, unix))]
+        pub(crate) use crate::storage::storage_api::contract::bucket::MakeBucketOptions;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, DeleteBucketOptions};
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::managed::ManagedObjectAccess;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::managed::ManagedObjectOperation;
+        #[cfg(all(test, unix))]
+        pub(crate) use crate::storage::storage_api::managed::{
+            AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, ManagedTableId,
+            make_managed_bucket,
+        };
+        #[cfg(all(test, unix))]
+        pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::test_consumer::sse::{
+            RecordingKmsKeyAuthorizer, TestAuthorizationHooks, kms_sse_dek_provider_for_test, set_sse_dek_provider_for_test,
+        };
         pub(crate) use crate::storage::storage_api::{ECStore, EndpointServerPools, ServerContextSlot};
     }
 
@@ -484,6 +513,11 @@ pub(crate) mod startup {
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::ecstore_config::storageclass::{
             INLINE_BLOCK_ENV, OPTIMIZE_ENV, RRS_ENV, STANDARD_ENV,
+        };
+        pub(crate) use crate::storage::storage_api::ecstore_storage::DynamicECStoreHandle;
+        #[cfg(feature = "internode-transport")]
+        pub(crate) use crate::storage::storage_api::rpc_consumer::{
+            ExternalControlService, InstalledControlService, InternodeDataTransport, PeerControlClient,
         };
         pub(crate) use crate::storage::storage_api::{
             ECStore, EndpointServerPools, InstanceContext, bootstrap_instance_ctx, global_config_init_error_is_deterministic,
@@ -506,7 +540,24 @@ pub(crate) mod workload {
     }
 }
 
+pub(crate) mod vector {
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::managed::{
+        AccountNamespaceId, BucketIncarnation, BucketPublicName, StorageBucketId,
+    };
+    pub(crate) use crate::storage::storage_api::managed::{
+        BucketHandle, BucketIdentityError, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
+    };
+}
+
 pub(crate) mod table {
+    pub(crate) mod managed {
+        pub(crate) use crate::storage::storage_api::managed::{
+            AccountNamespaceId, BucketHandle, BucketIncarnation, BucketIncarnationFenceGuard, BucketKind, BucketPublicName,
+            ManagedBucketStorage, ManagedTableId, StorageBucketId,
+        };
+    }
+
     pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
     pub(crate) use crate::storage::storage_api::ecstore_object::{WriteCommitGuard, WriteCompletion};
     pub(crate) use crate::storage::storage_api::request_context_consumer::spawn_traced_join;
@@ -548,8 +599,26 @@ pub(crate) mod table {
 
     #[cfg(test)]
     pub(crate) mod test_support {
-        pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, MakeBucketOptions};
+        pub(crate) use crate::storage::storage_api::contract::bucket::{
+            BUCKET_LIFECYCLE_LOCK_OBJECT, BucketOperations, MakeBucketOptions,
+        };
+        pub(crate) use crate::storage::storage_api::managed::HealOpts;
     }
+}
+
+pub(crate) mod pool_reload {
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config, save_config};
+    pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
+    pub(crate) use crate::storage::storage_api::ecstore_notification::{
+        NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
+    };
+    pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
+    pub(crate) use crate::storage::storage_api::ecstore_storage::{
+        CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, PoolGeometrySummary, TopologyDiff, TopologyReloadMode,
+        TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,
+    };
+    pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::compute_heal_topology_fingerprint;
+    pub(crate) use crate::storage::storage_api::{StorageError, get_global_notification_sys};
 }
 
 pub(crate) mod on_demand_migration {
@@ -568,6 +637,7 @@ pub(crate) mod on_demand_migration {
     pub(crate) use crate::storage::storage_api::ecstore_error::Error as StorageError;
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCompletion;
     pub(crate) use crate::storage::storage_api::ecstore_set_disk::get_lock_acquire_timeout;
+    pub(crate) use crate::storage::storage_api::ecstore_storage::DynamicECStoreHandle;
 
     #[cfg(test)]
     pub(crate) mod test_support {

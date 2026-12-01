@@ -1259,6 +1259,40 @@ async fn recovered_replacement_never_uses_a_fresh_resume_disk() {
 }
 
 #[tokio::test]
+async fn automatic_replacement_does_not_format_a_mount_outside_its_execution_lease() {
+    let temp = TempDir::new().expect("resume disk directory");
+    let disk = make_resume_disk(&temp).await;
+    let leased = replacement_identity("replacement-a", "device-a", "mount-a");
+    let remounted = replacement_identity("replacement-a", "device-a", "mount-b");
+    let storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(Uuid::from_u128(1))),
+        replacement_target_identities_ready: Mutex::new(true),
+        replacement_target_identity_sequences: Mutex::new(VecDeque::from([vec![remounted.clone()], vec![remounted]])),
+        replacement_execution_fixture: Mutex::new(Some(crate::heal::storage::ReplacementExecution::for_test(
+            Vec::new(),
+            vec![leased.clone()],
+        ))),
+        resume_disk: Mutex::new(Some(disk.clone())),
+        ..Default::default()
+    });
+    let mut request = directory_backed_replacement_request();
+    request.heal_endpoints = vec!["replacement-a".to_string()];
+    let task = HealTask::from_request(request, storage.clone());
+
+    let error = task.execute().await.expect_err("a remount must be rejected before format");
+    assert!(error.to_string().contains("changed during format"), "{error}");
+    assert!(storage.replacement_format_calls.lock().unwrap().is_empty());
+
+    let state = ResumeManager::load_replacement_intent(disk, &task.id)
+        .await
+        .expect("durable intent should identify the leased target")
+        .get_state()
+        .await;
+    assert_eq!(state.replacement_phase, ReplacementPhase::Intent);
+    assert_eq!(state.replacement_target_identities, vec![leased]);
+}
+
+#[tokio::test]
 async fn automatic_replacement_rejects_a_new_identity_after_format() {
     let temp = TempDir::new().expect("temporary resume disk directory should be created");
     let disk = make_resume_disk(&temp).await;
@@ -1267,11 +1301,7 @@ async fn automatic_replacement_rejects_a_new_identity_after_format() {
     let storage = Arc::new(MockStorage {
         bucket_incarnation_id: Mutex::new(Some(Uuid::from_u128(1))),
         replacement_target_identities_ready: Mutex::new(true),
-        replacement_target_identity_sequences: Mutex::new(VecDeque::from([
-            vec![first_identity.clone()],
-            vec![first_identity.clone()],
-            vec![second_identity],
-        ])),
+        replacement_target_identity_sequences: Mutex::new(VecDeque::from([vec![first_identity.clone()], vec![second_identity]])),
         resume_disk: Mutex::new(Some(disk.clone())),
         ..Default::default()
     });
@@ -1682,6 +1712,7 @@ struct MockStorage {
     object_heal_detail: Option<String>,
     object_heal_item: Option<HealResultItem>,
     bucket_incarnation_id: Mutex<Option<Uuid>>,
+    bucket_incarnation_by_name: Mutex<HashMap<String, Option<Uuid>>>,
     bucket_incarnation_after_object_heal: Mutex<Option<Uuid>>,
     bucket_incarnation_after_listing: Mutex<Option<Uuid>>,
     bucket_incarnation_unavailable: Mutex<bool>,
@@ -2430,9 +2461,12 @@ impl HealStorageAPI for MockStorage {
         Ok(self.object_exists.lock().unwrap().unwrap_or(true))
     }
 
-    async fn bucket_incarnation_id(&self, _bucket: &str) -> Result<Option<Uuid>> {
+    async fn bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
         if *self.bucket_incarnation_unavailable.lock().unwrap() {
             return Err(Error::Other("bucket incarnation unavailable".to_string()));
+        }
+        if let Some(incarnation) = self.bucket_incarnation_by_name.lock().unwrap().get(bucket).copied() {
+            return Ok(incarnation);
         }
         Ok(*self.bucket_incarnation_id.lock().unwrap())
     }
@@ -3227,11 +3261,41 @@ fn healthy_legacy_heal_item() -> HealResultItem {
     }];
     HealResultItem {
         legacy_identity_unverified: true,
+        resolved_version_id: Some([0; 16]),
+        disk_count: 1,
         detail: rustfs_heal_contracts::heal_channel::LEGACY_OBJECT_IDENTITY_UNVERIFIED_DETAIL.to_owned(),
         before: Infos { drives: drives.clone() },
         after: Infos { drives },
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn mrf_legacy_repair_completes_unverified_without_second_deep() {
+    let mut item = healthy_legacy_heal_item();
+    item.before.drives[0].state = "missing".to_owned();
+    item.object_size = 8192;
+    let (task, storage) = mrf_task_for_item("legacy-repaired", item);
+
+    let error = task
+        .execute()
+        .await
+        .expect_err("physical repair cannot certify legacy identity");
+    assert!(matches!(error, Error::LegacyMrfUnverified { .. }), "{error:?}");
+    assert_eq!(task.get_status().await, HealTaskStatus::Completed);
+    let outcome = task.get_outcome().await;
+    assert_eq!(outcome.execution, HealExecutionOutcome::Completed);
+    assert_eq!(outcome.counters.unknown, 1);
+    assert_eq!(outcome.counters.healed, 0);
+    assert_eq!(outcome.counters.failed, 0);
+    assert!(matches!(outcome.objects[0].disposition, HealObjectDisposition::Unknown));
+    let items = task.get_seqed_result_items().await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].1.drives_healed(), Some(1));
+    assert_eq!(items[0].1.object_size, 8192);
+    let opts = storage.object_heal_opts.lock().expect("physical repair options");
+    assert_eq!(opts.len(), 1, "the first completed repair must supply the terminal classification");
+    assert_eq!(opts[0].scan_mode, HealScanMode::Deep);
 }
 
 fn mrf_task_for_item(object: &str, item: HealResultItem) -> (HealTask, Arc<MockStorage>) {
@@ -3343,11 +3407,18 @@ async fn mrf_legacy_pause_requires_storage_owned_healthy_deep_result() {
         "empty",
         "unhealthy",
         "unaligned",
+        "wrong_endpoint",
+        "wrong_disk_count",
+        "wrong_version",
+        "unknown_version",
+        "versioned",
+        "versioned_mismatch",
         "receipt",
         "storage_error",
         "dry_run",
     ] {
         let mut item = healthy_legacy_heal_item();
+        let requested_version = Uuid::new_v4();
         match case {
             "qualified" => item.detail = "updated diagnostic wording".to_owned(),
             "text_only" => item.legacy_identity_unverified = false,
@@ -3361,9 +3432,20 @@ async fn mrf_legacy_pause_requires_storage_owned_healthy_deep_result() {
                 item.after.drives[0].state = "missing".to_owned();
             }
             "unaligned" => item.before.drives.clear(),
+            "wrong_endpoint" => item.before.drives[0].endpoint = "another-disk".to_owned(),
+            "wrong_disk_count" => item.disk_count = 4,
+            "wrong_version" => item.resolved_version_id = Some(*Uuid::new_v4().as_bytes()),
+            "unknown_version" => item.resolved_version_id = None,
+            "versioned" => item.resolved_version_id = Some(*requested_version.as_bytes()),
+            "versioned_mismatch" => item.resolved_version_id = Some(*Uuid::new_v4().as_bytes()),
             _ => {}
         }
         let (mut task, storage) = mrf_task_for_item("object", item);
+        if matches!(case, "versioned" | "versioned_mismatch")
+            && let HealType::Object { version_id, .. } = &mut task.heal_type
+        {
+            *version_id = Some(requested_version.to_string());
+        }
         if case == "receipt" {
             storage.heal_object_receipts.lock().expect("receipt fixture").insert(
                 "object".to_owned(),
@@ -3383,13 +3465,16 @@ async fn mrf_legacy_pause_requires_storage_owned_healthy_deep_result() {
             .execute()
             .await
             .expect_err("legacy result cannot discharge a durable responsibility");
-        assert_eq!(matches!(error, Error::LegacyMrfUnverified { .. }), case == "qualified", "case={case}");
+        let qualifies = matches!(case, "qualified" | "repaired" | "versioned");
+        assert_eq!(matches!(error, Error::LegacyMrfUnverified { .. }), qualifies, "case={case}");
         let outcome = task.get_outcome().await;
         assert_eq!(outcome.counters.healed, 0);
-        if case == "qualified" {
+        if qualifies {
             assert_eq!(task.get_status().await, HealTaskStatus::Completed);
             assert_eq!(outcome.counters.unknown, 1);
-            assert_eq!(outcome.objects[0].detail.as_deref(), Some("updated diagnostic wording"));
+            if case == "qualified" {
+                assert_eq!(outcome.objects[0].detail.as_deref(), Some("updated diagnostic wording"));
+            }
             let opts = storage.object_heal_opts.lock().expect("storage options");
             assert_eq!(opts.len(), 1);
             assert_eq!(opts[0].scan_mode, HealScanMode::Deep);
@@ -5850,4 +5935,130 @@ async fn replacement_owned_mutation_panic_keeps_manager_join_failed() {
     assert!(result.is_err());
     assert!(manager.stop().await.is_err(), "actual child panic must fail the manager owner");
     assert!(manager.stop().await.is_err(), "repeat drain cannot erase the child panic");
+}
+
+#[tokio::test]
+async fn crash_recovery_skips_deleted_bucket_and_fences_live_bucket_without_recreate() {
+    let temp = TempDir::new().expect("temporary resume disk directory should be created");
+    let disk = make_resume_disk(&temp).await;
+    let live_incarnation = Uuid::from_u128(101);
+    let storage = Arc::new(MockStorage {
+        resume_disk: Mutex::new(Some(disk)),
+        bucket_incarnation_by_name: Mutex::new(HashMap::from([
+            ("deleted-bucket".to_string(), None),
+            ("live-bucket".to_string(), Some(live_incarnation)),
+        ])),
+        ..Default::default()
+    });
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: vec!["deleted-bucket".to_string(), "live-bucket".to_string()],
+            set_disk_id: "pool_0_set_0".to_string(),
+        },
+        HealOptions {
+            recreate_missing: true,
+            timeout: None,
+            ..Default::default()
+        },
+        HealPriority::Low,
+    );
+    request.source = HealRequestSource::AutoHeal;
+    let task = HealTask::from_request(request, storage.clone());
+
+    task.execute()
+        .await
+        .expect("crash-recovery erasure set heal should skip deleted buckets and complete");
+
+    assert_eq!(
+        storage.bucket_heal_calls.lock().expect("bucket heal calls").as_slice(),
+        &["live-bucket".to_string()],
+        "deleted bucket must not invoke bucket-structure heal"
+    );
+    assert_eq!(
+        storage
+            .delete_recovery_calls
+            .lock()
+            .expect("delete recovery calls")
+            .as_slice(),
+        &["live-bucket".to_string()],
+        "deleted bucket must not invoke delete-transaction recovery"
+    );
+    let opts = storage.bucket_heal_opts.lock().expect("bucket heal opts");
+    assert_eq!(opts.len(), 1);
+    assert!(
+        !opts[0].recreate,
+        "crash-recovery bucket prepass must keep recreate=false so only validated partial loss reconstructs"
+    );
+}
+
+#[tokio::test]
+async fn crash_recovery_skips_stale_incarnation_during_bucket_heal_and_delete_recovery() {
+    let temp = TempDir::new().expect("temporary resume disk directory should be created");
+    let disk = make_resume_disk(&temp).await;
+    let stale_prepass = Uuid::from_u128(201);
+    let stale_recovery = Uuid::from_u128(202);
+    let live = Uuid::from_u128(203);
+    let storage = Arc::new(MockStorage {
+        resume_disk: Mutex::new(Some(disk)),
+        bucket_incarnation_by_name: Mutex::new(HashMap::from([
+            ("deleted-during-prepass".to_string(), Some(stale_prepass)),
+            ("deleted-during-recovery".to_string(), Some(stale_recovery)),
+            ("live-bucket".to_string(), Some(live)),
+        ])),
+        typed_bucket_heal_errors: Mutex::new(HashMap::from([(
+            "deleted-during-prepass".to_string(),
+            VecDeque::from([Error::StaleBucketIncarnation {
+                bucket: "deleted-during-prepass".to_string(),
+                expected: Some(stale_prepass),
+            }]),
+        )])),
+        delete_recovery_results: Mutex::new(HashMap::from([(
+            "deleted-during-recovery".to_string(),
+            Err(Error::StaleBucketIncarnation {
+                bucket: "deleted-during-recovery".to_string(),
+                expected: Some(stale_recovery),
+            }),
+        )])),
+        ..Default::default()
+    });
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: vec![
+                "deleted-during-prepass".to_string(),
+                "deleted-during-recovery".to_string(),
+                "live-bucket".to_string(),
+            ],
+            set_disk_id: "pool_0_set_0".to_string(),
+        },
+        HealOptions {
+            recreate_missing: true,
+            timeout: None,
+            ..Default::default()
+        },
+        HealPriority::Low,
+    );
+    request.source = HealRequestSource::AutoHeal;
+    let task = HealTask::from_request(request, storage.clone());
+
+    task.execute()
+        .await
+        .expect("concurrent bucket deletion during prepass or delete recovery must not fail crash recovery");
+
+    assert_eq!(
+        storage.bucket_heal_calls.lock().expect("bucket heal calls").as_slice(),
+        &[
+            "deleted-during-prepass".to_string(),
+            "deleted-during-recovery".to_string(),
+            "live-bucket".to_string(),
+        ]
+    );
+    assert_eq!(
+        storage
+            .delete_recovery_calls
+            .lock()
+            .expect("delete recovery calls")
+            .as_slice(),
+        &["deleted-during-recovery".to_string(), "live-bucket".to_string()],
+        "prepass StaleBucketIncarnation must skip delete recovery for that bucket while continuing live buckets"
+    );
 }

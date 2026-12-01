@@ -33,11 +33,12 @@
 //! the listing keys is copied, and `Debug` prints names and counts only.
 
 use crate::auth::{
-    AuthType, OBJECT_CREATION_OPERATION_CONDITION, constant_time_eq, extract_string_list_claim, get_request_auth_type_with_query,
+    AuthType, OBJECT_CREATION_OPERATION_CONDITION, constant_time_eq, extract_string_list_claim,
+    get_request_auth_type_with_method_and_query, get_request_auth_type_with_query,
 };
 use crate::runtime_sources::current_ready_iam_handle;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
-use http::{HeaderMap, HeaderName};
+use http::{HeaderMap, HeaderName, Method};
 use rustfs_credentials::Credentials;
 use rustfs_iam::sys::{OIDC_ISSUER_CLAIM, is_rustfs_oidc_claims};
 use rustfs_policy::policy::action::{Action, S3Action};
@@ -131,6 +132,7 @@ impl AuthTypeCondition {
 pub(crate) enum SignatureVersionCondition {
     V2,
     V4,
+    V4a,
 }
 
 impl SignatureVersionCondition {
@@ -138,6 +140,7 @@ impl SignatureVersionCondition {
         match self {
             Self::V2 => "AWS2",
             Self::V4 => "AWS4-HMAC-SHA256",
+            Self::V4a => "AWS4-ECDSA-P256-SHA256",
         }
     }
 }
@@ -146,7 +149,7 @@ impl SignatureVersionCondition {
 /// edge classified; `None` is a key the condition values leave out.
 fn scheme_conditions(auth_type: &AuthType) -> (Option<AuthTypeCondition>, Option<SignatureVersionCondition>) {
     use AuthTypeCondition::{Anonymous, Jwt, Post, RestHeader, RestQueryString, Sts};
-    use SignatureVersionCondition::{V2, V4};
+    use SignatureVersionCondition::{V2, V4, V4a};
     match auth_type {
         AuthType::JWT => (Some(Jwt), None),
         AuthType::SignedV2 => (Some(RestHeader), Some(V2)),
@@ -155,10 +158,35 @@ fn scheme_conditions(auth_type: &AuthType) -> (Option<AuthTypeCondition>, Option
             (Some(RestHeader), Some(V4))
         }
         AuthType::Presigned => (Some(RestQueryString), Some(V4)),
+        AuthType::StreamingSignedV4a
+        | AuthType::StreamingSignedTrailerV4a
+        | AuthType::StreamingUnsignedTrailerV4a
+        | AuthType::SignedV4a => (Some(RestHeader), Some(V4a)),
+        AuthType::PresignedV4a => (Some(RestQueryString), Some(V4a)),
         AuthType::PostPolicy => (Some(Post), None),
         AuthType::STS => (Some(Sts), None),
         AuthType::Anonymous => (Some(Anonymous), None),
         AuthType::Unknown => (None, None),
+    }
+}
+
+/// Authentication placement and signature family of an already authenticated caller.
+/// These typed facts carry no signature, credential or operation capability.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CallerAuthentication {
+    auth_type: Option<AuthTypeCondition>,
+    signature_version: Option<SignatureVersionCondition>,
+}
+
+impl CallerAuthentication {
+    /// The accepting edge has already authenticated these original request parts.
+    /// A permission query captures them before replacing the operation URI.
+    pub(crate) fn from_authenticated_request_parts(headers: &HeaderMap, raw_query: Option<&str>) -> Self {
+        let (auth_type, signature_version) = scheme_conditions(&get_request_auth_type_with_query(headers, raw_query));
+        Self {
+            auth_type,
+            signature_version,
+        }
     }
 }
 
@@ -177,6 +205,8 @@ pub(crate) struct AuthzFacts {
     transport_secure: bool,
     auth_type: Option<AuthTypeCondition>,
     signature_version: Option<SignatureVersionCondition>,
+    /// Server-derived age in milliseconds of a verified presigned SigV4 `X-Amz-Date`.
+    presigned_signature_age_ms: Option<i64>,
     /// The request headers without [`SECRET_HEADERS`].
     headers: HeaderMap,
     /// The decoded [`LIST_QUERY_KEYS`] pairs, in request order.
@@ -185,6 +215,23 @@ pub(crate) struct AuthzFacts {
 }
 
 impl AuthzFacts {
+    /// Restore only the caller's authenticated scheme after a permission query replaces
+    /// the URI. A later planned placement override does not change the signature family.
+    pub(crate) fn with_caller_authentication(mut self, authentication: Option<CallerAuthentication>) -> Self {
+        if let Some(authentication) = authentication {
+            self.auth_type = authentication.auth_type;
+            self.signature_version = authentication.signature_version;
+        }
+        self
+    }
+    /// An authenticated permission query may describe the authentication placement of the
+    /// intended S3 operation. Identity, source address, transport and signing version stay verified.
+    pub(crate) fn with_planned_auth_type(mut self, auth_type: Option<AuthTypeCondition>) -> Self {
+        if let Some(auth_type) = auth_type {
+            self.auth_type = Some(auth_type);
+        }
+        self
+    }
     /// The facts of a request the legacy edge received, resolved by its rules.
     ///
     /// The client address is the one a trusted proxy attested, else the socket
@@ -199,13 +246,29 @@ impl AuthzFacts {
         target: AuthzTarget<'_>,
         now: OffsetDateTime,
     ) -> Self {
+        Self::from_request_parts_with_method(None, headers, raw_query, remote_addr, client_info, target, now)
+    }
+
+    /// Same as [`Self::from_request_parts`], with the HTTP method when the caller knows it so
+    /// `multipart/form-data` only classifies `POST` form uploads as `POST`.
+    pub(crate) fn from_request_parts_with_method(
+        method: Option<&Method>,
+        headers: &HeaderMap,
+        raw_query: Option<&str>,
+        remote_addr: Option<SocketAddr>,
+        client_info: Option<&ClientInfo>,
+        target: AuthzTarget<'_>,
+        now: OffsetDateTime,
+    ) -> Self {
         let source_ip = client_info
             .map(|info| info.real_ip)
             .or_else(|| remote_addr.map(|addr| addr.ip()));
         let transport_secure = client_info
             .and_then(|info| info.forwarded_proto.as_deref())
             .is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
-        let (auth_type, signature_version) = scheme_conditions(&get_request_auth_type_with_query(headers, raw_query));
+        let (auth_type, signature_version) =
+            scheme_conditions(&get_request_auth_type_with_method_and_query(method, headers, raw_query));
+        let presigned_signature_age_ms = presigned_signature_age_millis(headers, raw_query, now);
         let mut headers = headers.clone();
         for name in SECRET_HEADERS {
             headers.remove(name);
@@ -220,10 +283,19 @@ impl AuthzFacts {
             transport_secure,
             auth_type,
             signature_version,
+            presigned_signature_age_ms,
             headers,
             list_query: list_query_pairs(raw_query),
             now,
         }
+    }
+
+    /// An unauthenticated S3 request carrying a bare `Action` header is still anonymous, not STS.
+    pub(crate) fn without_s3_header_sts(mut self) -> Self {
+        if matches!(self.action, Action::S3Action(_)) && self.auth_type == Some(AuthTypeCondition::Sts) {
+            self.auth_type = Some(AuthTypeCondition::Anonymous);
+        }
+        self
     }
 
     /// A listing key the query names more than once. Policy conditions must
@@ -237,6 +309,10 @@ impl AuthzFacts {
             .enumerate()
             .find(|(index, (key, _))| self.list_query[..*index].iter().any(|(earlier, _)| earlier == key))
             .map(|(_, (key, _))| key.as_str())
+    }
+
+    pub(crate) fn clear_list_query(&mut self) {
+        self.list_query.clear();
     }
 
     pub(crate) fn action(&self) -> Action {
@@ -259,6 +335,7 @@ impl fmt::Debug for AuthzFacts {
             .field("transport_secure", &self.transport_secure)
             .field("auth_type", &self.auth_type)
             .field("signature_version", &self.signature_version)
+            .field("has_presigned_signature_age", &self.presigned_signature_age_ms.is_some())
             .field("now", &self.now)
             .field("header_count", &self.headers.len())
             .field("header_names", &header_names)
@@ -268,11 +345,90 @@ impl fmt::Debug for AuthzFacts {
     }
 }
 
+/// Age in milliseconds of a SigV4 presigned URL's signature, for `s3:signatureAge`.
+///
+/// Amazon S3 defines `s3:signatureAge` for presigned URLs only. Detection mirrors
+/// signature verification dispatch rather than the coarse [`AuthType`]: SigV2
+/// requests (a `Signature` query parameter or a single `Authorization: AWS key:sig`
+/// header) leave the key absent because SigV2 does not sign SigV4 query parameters;
+/// otherwise any query containing exact-case `X-Amz-Signature` and a unique
+/// exact-case `X-Amz-Date` is dated against `now` (clamped at 0 for slight future
+/// skew). Extra request headers can neither re-date nor suppress a presigned URL's
+/// age. POST Object forms are authenticated by form fields and drop any derived
+/// age in `authorization_conditions_with_internal`.
+pub(super) fn presigned_signature_age_millis(headers: &HeaderMap, raw_query: Option<&str>, now: OffsetDateTime) -> Option<i64> {
+    let raw_query = raw_query?;
+    if !raw_query.contains("X-Amz-Signature") && !raw_query.contains('%') {
+        return None;
+    }
+    let mut is_presigned_v4 = false;
+    let mut amz_dates = Vec::new();
+    for (name, value) in form_urlencoded::parse(raw_query.as_bytes()) {
+        match name.as_ref() {
+            "Signature" => return None,
+            "X-Amz-Signature" => is_presigned_v4 = true,
+            "X-Amz-Date" => amz_dates.push(value),
+            _ => {}
+        }
+    }
+    if !is_presigned_v4 {
+        return None;
+    }
+
+    let mut authorizations = headers.get_all(http::header::AUTHORIZATION).iter();
+    if let (Some(authorization), None) = (authorizations.next(), authorizations.next())
+        && std::str::from_utf8(authorization.as_bytes())
+            .ok()
+            .and_then(|value| value.strip_prefix(super::SIGN_V2_ALGORITHM))
+            .is_some_and(|value| value.contains(':'))
+    {
+        return None;
+    }
+
+    let [amz_date] = amz_dates.as_slice() else {
+        return None;
+    };
+    let parsed = rustfs_gateway::sig::AmzDate::parse(amz_date).ok()?;
+    let signed_at = amz_date_to_offset_date_time(parsed)?;
+    let age_millis = (now - signed_at).whole_milliseconds().max(0);
+    i64::try_from(age_millis).ok()
+}
+
+fn amz_date_to_offset_date_time(date: rustfs_gateway::sig::AmzDate) -> Option<OffsetDateTime> {
+    let text = date.as_str();
+    let year: i32 = text.get(0..4)?.parse().ok()?;
+    let month: u8 = text.get(4..6)?.parse().ok()?;
+    let day: u8 = text.get(6..8)?.parse().ok()?;
+    let hour: u8 = text.get(9..11)?.parse().ok()?;
+    let minute: u8 = text.get(11..13)?.parse().ok()?;
+    let second: u8 = text.get(13..15)?.parse().ok()?;
+    let month = time::Month::try_from(month).ok()?;
+    let calendar_date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let (time_of_day, leap_second) = if second == 60 {
+        (time::Time::from_hms(hour, minute, 59).ok()?, true)
+    } else {
+        (time::Time::from_hms(hour, minute, second).ok()?, false)
+    };
+    let instant = calendar_date.with_time(time_of_day).assume_utc();
+    if leap_second {
+        instant.checked_add(time::Duration::seconds(1))
+    } else {
+        Some(instant)
+    }
+}
+
 /// The decoded listing-key pairs of a raw query string, in request order.
 pub(crate) fn list_query_pairs(raw_query: Option<&str>) -> Vec<(String, String)> {
     let Some(raw_query) = raw_query else {
         return Vec::new();
     };
+    if !raw_query.contains("prefix")
+        && !raw_query.contains("delimiter")
+        && !raw_query.contains("max-keys")
+        && !raw_query.contains('%')
+    {
+        return Vec::new();
+    }
     form_urlencoded::parse(raw_query.as_bytes())
         .filter(|(key, _)| LIST_QUERY_KEYS.contains(&key.as_ref()))
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
@@ -346,9 +502,17 @@ impl<'a> AuthzPrincipal<'a> {
     /// `root_access_key` is the deployment's root access key, empty when it is
     /// not known. A principal acting as that user is the `Account`.
     pub(crate) fn new(credentials: &'a Credentials, root_access_key: &str) -> Self {
-        // Temporary and service-account credentials act for their parent user.
-        // `is_temp` reads the clock, which is why this is resolved here.
-        let username = if credentials.is_temp() || credentials.is_service_account() {
+        Self::with_session_presence(credentials, root_access_key, None)
+    }
+
+    /// Uses the original session presence when the accepting edge erased the token bytes.
+    pub(crate) fn with_session_presence(
+        credentials: &'a Credentials,
+        root_access_key: &str,
+        original_session: Option<bool>,
+    ) -> Self {
+        let is_temp = original_session.map_or_else(|| credentials.is_temp(), |present| present && !credentials.is_expired());
+        let username = if is_temp || credentials.is_service_account() {
             credentials.parent_user.as_str()
         } else {
             credentials.access_key.as_str()
@@ -392,7 +556,7 @@ static NO_CLAIMS: LazyLock<HashMap<String, Value>> = LazyLock::new(HashMap::new)
 /// caller wants [`build_conditions`].
 pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts) -> HashMap<String, Vec<String>> {
     let headers = &facts.headers;
-    let mut args = HashMap::new();
+    let mut args = HashMap::with_capacity(headers.keys_len() + 12);
 
     args.insert("CurrentTime".to_owned(), vec![facts.now.format(&Rfc3339).unwrap_or_default()]);
     args.insert("EpochTime".to_owned(), vec![facts.now.unix_timestamp().to_string()]);
@@ -407,8 +571,10 @@ pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts
         args.insert("Referer".to_owned(), vec![referer.to_str().unwrap_or("").to_owned()]);
     }
 
-    args.insert("userid".to_owned(), vec![principal.username.to_owned()]);
-    args.insert("username".to_owned(), vec![principal.username.to_owned()]);
+    if !principal.username.is_empty() {
+        args.insert("userid".to_owned(), vec![principal.username.to_owned()]);
+        args.insert("username".to_owned(), vec![principal.username.to_owned()]);
+    }
     args.insert("principaltype".to_owned(), vec![principal.principal_type.as_str().to_owned()]);
 
     if let Some(version_id) = facts.version_id.as_deref()
@@ -430,8 +596,12 @@ pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts
         args.insert("LocationConstraint".to_owned(), vec![location_constraint.to_owned()]);
     }
 
-    if let Some(signature_age) = headers.get(SIGNATURE_AGE_HEADER) {
-        args.insert("signatureAge".to_owned(), vec![signature_age.to_str().unwrap_or("").to_owned()]);
+    // `s3:signatureAge` describes the verified presigned signature, so only the
+    // server may state it; a client-supplied `x-amz-signature-age` header is never read.
+    if !principal.account.is_empty()
+        && let Some(signature_age_ms) = facts.presigned_signature_age_ms
+    {
+        args.insert("signatureAge".to_owned(), vec![signature_age_ms.to_string()]);
     }
     for name in OBJECT_LOCK_HEADERS {
         let values = header_values(headers, name);
@@ -509,7 +679,7 @@ pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .filter(|value| !value.is_empty() && !(name == IF_MATCH.as_str() && *value == "*"))
             {
                 args.insert(name.to_owned(), vec![value.to_owned()]);
             }

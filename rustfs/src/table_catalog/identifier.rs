@@ -15,6 +15,49 @@
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CatalogName(String);
+
+impl CatalogName {
+    pub(crate) fn parse(value: impl Into<String>) -> Result<Self, CatalogIdentifierError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(CatalogIdentifierError::Empty);
+        }
+        if value.len() > IdentifierSegment::MAX_LEN {
+            return Err(CatalogIdentifierError::TooLong {
+                max: IdentifierSegment::MAX_LEN,
+            });
+        }
+        if matches!(value.as_str(), "." | "..") || value.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | '%')) {
+            return Err(CatalogIdentifierError::InvalidCharacter);
+        }
+        Ok(Self(value))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&IdentifierSegment> for CatalogName {
+    fn from(value: &IdentifierSegment) -> Self {
+        Self(value.as_str().to_string())
+    }
+}
+
+impl AsRef<str> for CatalogName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for IdentifierSegment {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentifierSegment(String);
 
 impl IdentifierSegment {
@@ -180,8 +223,9 @@ impl TablePathResolver {
 }
 
 pub fn is_reserved_table_object_key(object_key: &str) -> bool {
-    object_key == TABLE_RESERVED_PREFIX
-        || object_key
+    let normalized = object_key.trim_start_matches('/');
+    normalized == TABLE_RESERVED_PREFIX
+        || normalized
             .strip_prefix(TABLE_RESERVED_PREFIX)
             .is_some_and(|rest| rest.starts_with('/'))
 }
@@ -441,7 +485,21 @@ pub(crate) fn is_valid_table_metadata_file_name(metadata_file_name: &str) -> boo
         .all(|byte| is_lower_ascii_alnum(*byte) || matches!(*byte, b'.' | b'_' | b'-'))
 }
 
+/// Whether `object_key` names the bucket-wide publication fence.
+///
+/// The fence is a namespace-lock identity, not a writable object: every content
+/// mutation holds it shared in every bucket, table-enabled or not, so mutating
+/// that key would wait on its own shared lock for the object write lock and
+/// stall concurrent mutations in the bucket until the lock timeout.
+pub(crate) fn is_table_bucket_publication_lock_key(object_key: &str) -> bool {
+    object_key.trim_start_matches('/') == rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH
+}
+
 pub fn validate_object_mutation(table_bucket_enabled: bool, object_key: &str) -> Result<(), TableObjectMutationError> {
+    if is_table_bucket_publication_lock_key(object_key) {
+        return Err(TableObjectMutationError::ReservedCatalogObject);
+    }
+
     if table_bucket_enabled && is_reserved_table_object_key(object_key) {
         return Err(TableObjectMutationError::ReservedCatalogObject);
     }
@@ -450,6 +508,10 @@ pub fn validate_object_mutation(table_bucket_enabled: bool, object_key: &str) ->
 }
 
 pub(crate) async fn validate_bucket_object_mutation(bucket: &str, object_key: &str) -> Result<(), TableObjectMutationError> {
+    if is_table_bucket_publication_lock_key(object_key) {
+        return Err(TableObjectMutationError::ReservedCatalogObject);
+    }
+
     if !is_reserved_table_object_key(object_key) {
         return Ok(());
     }
@@ -494,4 +556,27 @@ fn validate_identifier_segment(value: &str) -> Result<(), CatalogIdentifierError
 
 fn is_lower_ascii_alnum(value: u8) -> bool {
     value.is_ascii_lowercase() || value.is_ascii_digit()
+}
+
+pub(crate) fn table_catalog_object_key_from_location(table_bucket: &str, location: &str) -> Option<String> {
+    let object = if let Some(location) = location.strip_prefix("s3://") {
+        let (bucket, object) = location.split_once('/')?;
+        if bucket != table_bucket {
+            return None;
+        }
+        object
+    } else {
+        location
+    };
+
+    if object.is_empty()
+        || object.starts_with('/')
+        || object.contains("..")
+        || object.contains('\\')
+        || object.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+
+    Some(object.to_string())
 }

@@ -21,10 +21,14 @@ use crate::fast_lock::optimized_notify::OptimizedNotify;
 use crate::fast_lock::types::{LockMode, LockPriority};
 
 /// Optimized atomic lock state encoding in u64
-/// Bits: [63:48] reserved | [47:32] writers_waiting | [31:16] readers_waiting | [15:8] readers_count | [7:1] flags | [0] writer_flag
+/// Bits: [63:48] readers_count | [47:32] writers_waiting | [31:16] readers_waiting | [15:1] reserved | [0] writer_flag
+///
+/// The reader count is 16 bits wide because distributed bucket-scoped read locks (for example the
+/// per-bucket lifecycle and metadata-transaction fences) are held by every in-flight request into that
+/// bucket on every node, so a single key routinely has hundreds of concurrent holders.
 const WRITER_FLAG_MASK: u64 = 0x1;
-const READERS_SHIFT: u8 = 8;
-const READERS_MASK: u64 = 0xFF << READERS_SHIFT; // Support up to 255 concurrent readers
+const READERS_SHIFT: u8 = 48;
+const READERS_MASK: u64 = 0xFFFF << READERS_SHIFT;
 const READERS_WAITING_SHIFT: u8 = 16;
 const READERS_WAITING_MASK: u64 = 0xFFFF << READERS_WAITING_SHIFT;
 const WRITERS_WAITING_SHIFT: u8 = 32;
@@ -78,17 +82,20 @@ impl AtomicLockState {
 
     /// Try to acquire shared lock (fast path)
     pub fn try_acquire_shared(&self) -> bool {
-        self.try_acquire_shared_with_mask(NO_WRITER_AND_NO_WAITING_WRITERS)
+        if self.try_acquire_shared_with_mask(NO_WRITER_AND_NO_WAITING_WRITERS) {
+            self.update_access_time();
+            true
+        } else {
+            false
+        }
     }
 
     // Publication admission already orders readers against waiting writers.
-    fn try_acquire_admitted_shared(&self) -> bool {
+    fn try_acquire_admitted_shared_raw(&self) -> bool {
         self.try_acquire_shared_with_mask(WRITER_FLAG_MASK)
     }
 
     fn try_acquire_shared_with_mask(&self, blocked_mask: u64) -> bool {
-        self.update_access_time();
-
         loop {
             let current = self.state.load(Ordering::Acquire);
 
@@ -96,9 +103,7 @@ impl AtomicLockState {
                 return false;
             }
 
-            let readers = self.readers_count(current);
-            if readers == 0xFF {
-                // Updated limit to 255
+            if self.readers_count(current) == u16::MAX {
                 return false; // Too many readers
             }
 
@@ -116,8 +121,15 @@ impl AtomicLockState {
 
     /// Try to acquire exclusive lock (fast path)
     pub fn try_acquire_exclusive(&self) -> bool {
-        self.update_access_time();
+        if self.try_acquire_exclusive_raw() {
+            self.update_access_time();
+            true
+        } else {
+            false
+        }
+    }
 
+    fn try_acquire_exclusive_raw(&self) -> bool {
         loop {
             let current = self.state.load(Ordering::Acquire);
 
@@ -296,15 +308,17 @@ impl AtomicLockState {
     }
 
     pub fn update_access_time(&self) {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs();
-        self.last_accessed.store(now, Ordering::Relaxed);
+        self.update_access_time_from(SystemTime::now());
     }
 
-    fn readers_count(&self, state: u64) -> u8 {
-        ((state & READERS_MASK) >> READERS_SHIFT) as u8
+    #[inline(always)]
+    fn update_access_time_from(&self, now: SystemTime) {
+        let secs = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
+        self.last_accessed.store(secs, Ordering::Relaxed);
+    }
+
+    fn readers_count(&self, state: u64) -> u16 {
+        ((state & READERS_MASK) >> READERS_SHIFT) as u16
     }
 
     fn readers_waiting(&self, state: u64) -> u16 {
@@ -398,7 +412,10 @@ impl ObjectLockState {
 
     /// Try fast path shared lock acquisition
     pub fn try_acquire_shared_fast(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
-        if !self.atomic_state.try_acquire_shared() {
+        if !self
+            .atomic_state
+            .try_acquire_shared_with_mask(NO_WRITER_AND_NO_WAITING_WRITERS)
+        {
             return false;
         }
 
@@ -407,7 +424,7 @@ impl ObjectLockState {
     }
 
     pub(super) fn try_acquire_admitted_shared(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
-        if !self.atomic_state.try_acquire_admitted_shared() {
+        if !self.atomic_state.try_acquire_admitted_shared_raw() {
             return false;
         }
         self.record_shared_owner(owner, lock_timeout);
@@ -415,17 +432,18 @@ impl ObjectLockState {
     }
 
     fn record_shared_owner(&self, owner: &Arc<str>, lock_timeout: Duration) {
-        self.atomic_state.update_access_time();
+        let now = SystemTime::now();
+        self.atomic_state.update_access_time_from(now);
         let mut shared = self.shared_owners.write();
         if let Some(entry) = shared.iter_mut().find(|entry| entry.owner.as_ref() == owner.as_ref()) {
             entry.count = entry.count.saturating_add(1);
-            entry.acquired_at = SystemTime::now();
+            entry.acquired_at = now;
             entry.lock_timeout = lock_timeout;
         } else {
             shared.push(SharedOwnerEntry {
                 owner: owner.clone(),
                 count: 1,
-                acquired_at: SystemTime::now(),
+                acquired_at: now,
                 lock_timeout,
             });
         }
@@ -433,15 +451,16 @@ impl ObjectLockState {
 
     /// Try fast path exclusive lock acquisition
     pub fn try_acquire_exclusive_fast(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
-        if !self.atomic_state.try_acquire_exclusive() {
+        if !self.atomic_state.try_acquire_exclusive_raw() {
             return false;
         }
 
-        self.atomic_state.update_access_time();
+        let now = SystemTime::now();
+        self.atomic_state.update_access_time_from(now);
         let mut current = self.current_owner.write();
         *current = Some(ExclusiveOwnerInfo {
             owner: owner.clone(),
-            acquired_at: SystemTime::now(),
+            acquired_at: now,
             lock_timeout,
         });
         true
@@ -451,14 +470,12 @@ impl ObjectLockState {
     pub fn release_shared(&self, owner: &Arc<str>) -> bool {
         let mut shared = self.shared_owners.write();
         if let Some(pos) = shared.iter().position(|entry| entry.owner.as_ref() == owner.as_ref()) {
-            let original_entry = shared[pos].clone();
-            let removed_entry = if shared[pos].count > 1 {
-                shared[pos].count -= 1;
-                None
-            } else {
-                Some(shared.remove(pos))
-            };
             if self.atomic_state.release_shared() {
+                if shared[pos].count > 1 {
+                    shared[pos].count -= 1;
+                } else {
+                    shared.remove(pos);
+                }
                 if let Some(queue) = self.publication.get() {
                     queue.changed.notify_waiters();
                 }
@@ -473,19 +490,6 @@ impl ObjectLockState {
                     owner,
                     shared.len()
                 );
-                // Re-add owner entry to maintain consistency when release failed
-                match removed_entry {
-                    Some(entry) => {
-                        shared.push(entry);
-                    }
-                    None => {
-                        if let Some(existing) = shared.iter_mut().find(|existing| existing.owner.as_ref() == owner.as_ref()) {
-                            existing.count = existing.count.saturating_add(1);
-                        } else {
-                            shared.push(original_entry);
-                        }
-                    }
-                }
                 false
             }
         } else {
@@ -620,6 +624,50 @@ mod tests {
 
         state.dec_readers_waiting();
         assert!(state.is_free());
+    }
+
+    // Bucket-scoped fences are read-locked by every in-flight request into the bucket, so one key
+    // needs far more than 255 concurrent shared holders. The old 8-bit reader count refused the
+    // 256th reader outright.
+    #[test]
+    fn shared_lock_admits_more_than_255_holders() {
+        let state = ObjectLockState::new();
+        let timeout = Duration::from_secs(30);
+        let owners: Vec<Arc<str>> = (0..1024).map(|i| Arc::from(format!("owner-{i}"))).collect();
+
+        for owner in &owners {
+            assert!(
+                state.try_acquire_shared_fast(owner, timeout),
+                "shared acquisition for {owner} must succeed"
+            );
+        }
+        assert_eq!(state.atomic_state.holder_and_waiter_counts(), (1024, 0));
+        assert!(!state.try_acquire_exclusive_fast(&Arc::from("writer"), timeout));
+
+        for owner in &owners {
+            assert!(state.release_shared(owner), "shared release for {owner} must succeed");
+        }
+        assert!(state.try_acquire_exclusive_fast(&Arc::from("writer"), timeout));
+    }
+
+    #[test]
+    fn shared_lock_refuses_readers_beyond_counter_capacity() {
+        let state = AtomicLockState::new();
+        assert!(state.inc_readers_waiting());
+
+        for _ in 0..u16::MAX {
+            assert!(state.try_acquire_shared());
+        }
+        assert!(!state.try_acquire_shared(), "the reader count must not overflow");
+        assert_eq!(state.holder_and_waiter_counts(), (u64::from(u16::MAX), 1));
+        assert_eq!(
+            state.readers_waiting_count(),
+            1,
+            "a full reader count must not spill into the waiter counters"
+        );
+
+        assert!(state.release_shared());
+        assert!(state.try_acquire_shared(), "a released slot must be reusable");
     }
 
     #[test]

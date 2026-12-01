@@ -12,29 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cluster::rpc::client::{peer_authenticated_boot_epoch_for_addr, probe_authenticated_peer_boot_epoch_for_addr};
 use crate::cluster::rpc::{
-    build_auth_headers, build_put_file_auth_trailer, verify_ns_scanner_capability_with_checkpoint_coverage,
-    verify_ns_scanner_capability_with_tier_registry_generation, verify_put_file_capability,
+    StreamResponseAuthDomain, build_auth_headers, build_put_file_auth_trailer, context_propagation::propagated_request_id,
+    normalize_tonic_rpc_audience, verify_ns_scanner_capability_with_checkpoint_coverage,
+    verify_ns_scanner_capability_with_durable_progress, verify_ns_scanner_capability_with_tier_registry_generation,
+    verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability, verify_stream_auth_data_frame,
+    verify_stream_auth_eof_frame,
 };
 use crate::disk::error::{Error, Result};
 use crate::disk::{FileReader, FileWriter};
 use crate::storage_api_contracts::internode::{
     NS_SCANNER_BODY_SHA256_QUERY, NS_SCANNER_CAPABILITY_CHALLENGE_QUERY, NS_SCANNER_CHECKPOINT_COVERAGE_QUERY,
-    NS_SCANNER_CYCLE_QUERY, NS_SCANNER_LEADER_EPOCH_QUERY, NS_SCANNER_PROTOCOL_VERSION, NS_SCANNER_PROTOCOL_VERSION_QUERY,
-    NS_SCANNER_REQUEST_ID_QUERY, NS_SCANNER_SERVER_EPOCH_QUERY, NS_SCANNER_SESSION_ID_QUERY, NS_SCANNER_SESSION_SEQUENCE_QUERY,
-    NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY, NsScannerCapabilityResponse, PUT_FILE_AUTH_QUERY, PUT_FILE_AUTH_V1,
-    PUT_FILE_CAPABILITY_CHALLENGE_QUERY, PUT_FILE_CAPABILITY_QUERY, PUT_FILE_CAPABILITY_VERSION, PUT_FILE_NONCE_QUERY,
-    PUT_FILE_SERVER_EPOCH_QUERY, PutFileCapabilityResponse, WALK_DIR_BODY_SHA256_QUERY, WALK_DIR_STREAM_COMPLETION_QUERY,
-    WALK_DIR_STREAM_COMPLETION_V1,
+    NS_SCANNER_COMPLETE_OBSERVATION_QUERY, NS_SCANNER_CYCLE_QUERY, NS_SCANNER_DURABLE_PROGRESS_QUERY,
+    NS_SCANNER_LEADER_EPOCH_QUERY, NS_SCANNER_PROTOCOL_VERSION, NS_SCANNER_PROTOCOL_VERSION_QUERY, NS_SCANNER_REQUEST_ID_QUERY,
+    NS_SCANNER_SERVER_EPOCH_QUERY, NS_SCANNER_SESSION_ID_QUERY, NS_SCANNER_SESSION_SEQUENCE_QUERY,
+    NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY, NS_SCANNER_TIER_REGISTRY_PREFLIGHT_QUERY, NsScannerCapabilityResponse,
+    PUT_FILE_AUTH_QUERY, PUT_FILE_AUTH_V1, PUT_FILE_CAPABILITY_CHALLENGE_QUERY, PUT_FILE_CAPABILITY_QUERY,
+    PUT_FILE_CAPABILITY_VERSION, PUT_FILE_NONCE_QUERY, PUT_FILE_SERVER_EPOCH_QUERY, PutFileCapabilityResponse,
+    STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY, STREAM_RESPONSE_AUTH_V1,
+    STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN, STREAM_RESPONSE_FRAME_KIND_DATA,
+    STREAM_RESPONSE_FRAME_KIND_EOF, STREAM_RESPONSE_FRAME_MAGIC, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, WALK_DIR_BODY_SHA256_QUERY,
+    WALK_DIR_STREAM_COMPLETION_QUERY, WALK_DIR_STREAM_COMPLETION_V1,
 };
 use async_trait::async_trait;
+use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, header::CONTENT_TYPE};
 use rustfs_config::{
-    DEFAULT_INTERNODE_DATA_TRANSPORT, ENV_RUSTFS_INTERNODE_DATA_TRANSPORT, INTERNODE_DATA_TRANSPORT_TCP,
+    DEFAULT_INTERNODE_DATA_TRANSPORT, DEFAULT_INTERNODE_RPC_STREAM_AUTH_STRICT, ENV_INTERNODE_RPC_STREAM_AUTH_STRICT,
+    ENV_RUSTFS_INTERNODE_DATA_TRANSPORT, INTERNODE_DATA_TRANSPORT_NIXL, INTERNODE_DATA_TRANSPORT_TCP,
     KNOWN_INTERNODE_DATA_TRANSPORT_BACKENDS,
 };
 use rustfs_rio::{
-    ChunkReaderBox, HttpChunkReader, HttpReader, HttpWriter, HttpWriterMemoryReservation, HttpWriterMemoryReserver,
+    ChunkReader, ChunkReaderBox, HttpChunkReader, HttpReader, HttpWriter, HttpWriterMemoryReservation, HttpWriterMemoryReserver,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -44,8 +54,9 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::OnceCell;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 #[allow(
@@ -63,8 +74,9 @@ const NS_SCANNER_PATH: &str = "/rustfs/rpc/ns_scanner";
 const NS_SCANNER_MAX_CAPABILITY_RESPONSE_SIZE: usize = 1024;
 const PUT_FILE_MAX_CAPABILITY_RESPONSE_SIZE: usize = 1024;
 const PUT_FILE_LEGACY_CAPABILITY_TTL: Duration = Duration::from_secs(30);
-const PUT_FILE_V1_CAPABILITY_TTL: Duration = Duration::from_secs(30);
+pub(super) const PUT_FILE_V1_CAPABILITY_TTL: Duration = Duration::from_secs(30);
 const PUT_FILE_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_AUTH_ROLLBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const CONTENT_TYPE_JSON: &str = "application/json";
 const CONTENT_TYPE_MSGPACK: &str = "application/msgpack";
 
@@ -89,9 +101,13 @@ fn unsupported_transport_message(transport: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PutFileCapabilityState {
+pub(super) enum PutFileCapabilityState {
     LegacyUntil(Instant),
-    V1 { server_epoch: Uuid, revalidate_after: Instant },
+    V1 {
+        server_epoch: Uuid,
+        peer_boot_epoch: Option<Uuid>,
+        revalidate_after: Instant,
+    },
 }
 
 #[derive(Debug)]
@@ -114,12 +130,13 @@ type PutFileCapabilityProbeOutcome = std::result::Result<Option<Uuid>, PutFileCa
 struct PutFileCapabilityFlight {
     generation: u64,
     v1_was_pinned: bool,
+    pinned_boot_epoch: Option<Uuid>,
     outcome: Arc<OnceCell<PutFileCapabilityProbeOutcome>>,
 }
 
 #[derive(Debug, Default)]
-struct PutFileCapabilityCacheState {
-    cached: Option<PutFileCapabilityState>,
+pub(super) struct PutFileCapabilityCacheState {
+    pub(super) cached: Option<PutFileCapabilityState>,
     generation: u64,
     in_flight: Option<PutFileCapabilityFlight>,
     rejected_server_epoch: Option<Uuid>,
@@ -128,12 +145,421 @@ struct PutFileCapabilityCacheState {
 // The registry lock is released before taking an entry lock. Entry guards cover
 // only cache transitions, never a probe or await; poll-based writers must be
 // able to reject an epoch atomically with those transitions.
-type PutFileCapabilityCacheEntry = Arc<parking_lot::RwLock<PutFileCapabilityCacheState>>;
+pub(super) type PutFileCapabilityCacheEntry = Arc<parking_lot::RwLock<PutFileCapabilityCacheState>>;
 
 static PUT_FILE_CAPABILITY_CACHE: LazyLock<parking_lot::RwLock<HashMap<String, PutFileCapabilityCacheEntry>>> =
     LazyLock::new(|| parking_lot::RwLock::new(HashMap::new()));
 
-fn put_file_capability_cache_entry(endpoint: &str) -> PutFileCapabilityCacheEntry {
+static STREAM_RESPONSE_AUTH_STRICT: LazyLock<bool> =
+    LazyLock::new(|| rustfs_utils::get_env_bool(ENV_INTERNODE_RPC_STREAM_AUTH_STRICT, DEFAULT_INTERNODE_RPC_STREAM_AUTH_STRICT));
+
+// Once a peer proves cryptographic support for authenticated framed response streams,
+// pin it to its HMAC-authenticated gRPC boot_epoch so an on-path attacker cannot strip
+// the header and downgrade subsequent responses within the same peer incarnation, while
+// a legitimate rolling rollback (proving possession of the cluster secret with a fresh
+// boot_epoch) cleanly unpins when strict mode is disabled.
+static STREAM_AUTH_PINNED_ENDPOINTS: LazyLock<parking_lot::RwLock<HashMap<String, Option<Uuid>>>> =
+    LazyLock::new(|| parking_lot::RwLock::new(HashMap::new()));
+
+fn normalize_stream_auth_endpoint(endpoint: &str) -> String {
+    endpoint.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn endpoint_matches_audience(endpoint: &str, audience: &str) -> bool {
+    endpoint
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| uri.authority().map(|a| normalize_tonic_rpc_audience(a.as_str())))
+        .and_then(std::result::Result::ok)
+        .is_some_and(|normalized| normalized == audience)
+}
+
+pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch: Uuid, new_epoch: Uuid) {
+    if old_epoch == new_epoch || *STREAM_RESPONSE_AUTH_STRICT {
+        return;
+    }
+    let mut removed_endpoints = Vec::new();
+    {
+        let mut pinned = STREAM_AUTH_PINNED_ENDPOINTS.write();
+        pinned.retain(|endpoint, pinned_epoch| {
+            let matches_peer =
+                endpoint_matches_audience(endpoint, audience) && pinned_epoch.is_none_or(|epoch| epoch == old_epoch);
+            if matches_peer {
+                removed_endpoints.push(endpoint.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if !removed_endpoints.is_empty() {
+        info!(
+            event = "internode_stream_auth_unpinned_on_peer_restart",
+            audience,
+            old_boot_epoch = %old_epoch,
+            new_boot_epoch = %new_epoch,
+            endpoints = ?removed_endpoints,
+            "Unpinned internode stream auth endpoints after authenticated peer boot_epoch transition"
+        );
+    }
+
+    let matching_entries: Vec<(String, PutFileCapabilityCacheEntry)> = PUT_FILE_CAPABILITY_CACHE
+        .read()
+        .iter()
+        .filter(|(endpoint, _)| endpoint_matches_audience(endpoint, audience))
+        .map(|(endpoint, entry)| (endpoint.clone(), Arc::clone(entry)))
+        .collect();
+    for (endpoint, entry) in matching_entries {
+        let mut state = entry.write();
+        if matches!(
+            state.cached,
+            Some(PutFileCapabilityState::V1 { peer_boot_epoch, .. })
+                if peer_boot_epoch.is_none_or(|epoch| epoch == old_epoch)
+        ) {
+            state.cached = None;
+            state.rejected_server_epoch = None;
+            info!(
+                event = "internode_put_file_capability_unpinned_on_peer_restart",
+                endpoint,
+                audience,
+                old_boot_epoch = %old_epoch,
+                new_boot_epoch = %new_epoch,
+                "Cleared put_file v1 capability pin after authenticated peer boot_epoch transition"
+            );
+        }
+    }
+}
+
+fn pin_stream_auth_endpoint(endpoint: &str) {
+    let key = normalize_stream_auth_endpoint(endpoint);
+    if key.is_empty() {
+        return;
+    }
+    let current_boot_epoch = peer_authenticated_boot_epoch_for_addr(endpoint);
+    let needs_update = {
+        let pinned = STREAM_AUTH_PINNED_ENDPOINTS.read();
+        match pinned.get(&key) {
+            None => true,
+            Some(stored) => current_boot_epoch.is_some() && *stored != current_boot_epoch,
+        }
+    };
+    if needs_update {
+        STREAM_AUTH_PINNED_ENDPOINTS.write().insert(key, current_boot_epoch);
+    }
+}
+
+fn try_unpin_if_boot_epoch_advanced(endpoint: &str, key: &str, pinned_epoch: Uuid, live_epoch: Uuid) -> bool {
+    if live_epoch == pinned_epoch {
+        return false;
+    }
+    let mut pinned = STREAM_AUTH_PINNED_ENDPOINTS.write();
+    if pinned.get(key).copied() == Some(Some(pinned_epoch)) {
+        pinned.remove(key);
+        drop(pinned);
+        info!(
+            event = "internode_stream_auth_unpinned_on_peer_restart",
+            request_id = %propagated_request_id(),
+            endpoint,
+            pinned_boot_epoch = %pinned_epoch,
+            live_boot_epoch = %live_epoch,
+            "Unpinned internode stream auth endpoint after verifying peer restart boot_epoch"
+        );
+        return true;
+    }
+    false
+}
+
+fn should_authenticate_response_stream(endpoint: &str, response_headers: &HeaderMap, strict: bool) -> Result<bool> {
+    let mut values = response_headers.get_all(STREAM_RESPONSE_AUTH_HEADER).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) if value == STREAM_RESPONSE_AUTH_V1 => Ok(true),
+        (Some(_), _) => Err(Error::other("unsupported or duplicate internode stream response auth header")),
+        (None, _) => {
+            let key = normalize_stream_auth_endpoint(endpoint);
+            if strict {
+                return Err(Error::other("internode stream response auth missing or downgraded"));
+            }
+            let pinned_entry = STREAM_AUTH_PINNED_ENDPOINTS.read().get(&key).copied();
+            if let Some(pinned_epoch_opt) = pinned_entry {
+                if let Some(pinned_epoch) = pinned_epoch_opt
+                    && let Some(live_epoch) = peer_authenticated_boot_epoch_for_addr(endpoint)
+                    && try_unpin_if_boot_epoch_advanced(endpoint, &key, pinned_epoch, live_epoch)
+                {
+                    return Ok(false);
+                }
+                return Err(Error::other("internode stream response auth missing or downgraded"));
+            }
+            Ok(false)
+        }
+    }
+}
+
+async fn should_authenticate_response_stream_async(endpoint: &str, response_headers: &HeaderMap, strict: bool) -> Result<bool> {
+    match should_authenticate_response_stream(endpoint, response_headers, strict) {
+        Ok(auth) => Ok(auth),
+        Err(err) => {
+            if !strict && response_headers.get(STREAM_RESPONSE_AUTH_HEADER).is_none() {
+                let key = normalize_stream_auth_endpoint(endpoint);
+                let pinned_epoch = STREAM_AUTH_PINNED_ENDPOINTS.read().get(&key).copied().flatten();
+                if let Some(pinned_epoch) = pinned_epoch {
+                    let live_epoch =
+                        probe_authenticated_peer_boot_epoch_for_addr(endpoint, STREAM_AUTH_ROLLBACK_PROBE_TIMEOUT).await;
+                    if let Some(live_epoch) = live_epoch
+                        && try_unpin_if_boot_epoch_advanced(endpoint, &key, pinned_epoch, live_epoch)
+                    {
+                        return Ok(false);
+                    }
+                    // Also handle the case where the probe's ReplayScopeChannel hook already unpinned the entry.
+                    if !STREAM_AUTH_PINNED_ENDPOINTS.read().contains_key(&key) {
+                        return Ok(false);
+                    }
+                    warn!(
+                        event = "internode_stream_auth_downgrade_rejected",
+                        request_id = %propagated_request_id(),
+                        endpoint,
+                        pinned_boot_epoch = %pinned_epoch,
+                        live_boot_epoch = ?live_epoch,
+                        "Rejected missing internode stream response auth header on same or unverified peer boot_epoch"
+                    );
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+struct AuthenticatedStreamReader<R> {
+    inner: R,
+    endpoint: String,
+    pinned: bool,
+    domain: StreamResponseAuthDomain,
+    url: String,
+    method: Method,
+    nonce: Uuid,
+    seq: u64,
+    total_bytes: u64,
+    hasher: Sha256,
+    raw_buf: Vec<u8>,
+    raw_pos: usize,
+    decoded: Bytes,
+    eof_verified: bool,
+    failed: Option<String>,
+}
+
+impl<R> AuthenticatedStreamReader<R> {
+    fn new(inner: R, endpoint: String, domain: StreamResponseAuthDomain, url: String, method: Method, nonce: Uuid) -> Self {
+        Self {
+            inner,
+            endpoint,
+            pinned: false,
+            domain,
+            url,
+            method,
+            nonce,
+            seq: 0,
+            total_bytes: 0,
+            hasher: Sha256::new(),
+            raw_buf: Vec::new(),
+            raw_pos: 0,
+            decoded: Bytes::new(),
+            eof_verified: false,
+            failed: None,
+        }
+    }
+
+    fn note_authenticated_peer(&mut self) {
+        if !self.pinned {
+            pin_stream_auth_endpoint(&self.endpoint);
+            self.pinned = true;
+        }
+    }
+
+    fn compact_raw_buf(&mut self) {
+        if self.raw_pos == self.raw_buf.len() {
+            self.raw_buf.clear();
+            self.raw_pos = 0;
+        } else if self.raw_pos >= 64 * 1024 {
+            self.raw_buf.drain(..self.raw_pos);
+            self.raw_pos = 0;
+        }
+    }
+
+    fn record_failure(&mut self, err: io::Error) -> io::Error {
+        self.failed = Some(err.to_string());
+        err
+    }
+
+    fn try_decode_buffered_frame(&mut self) -> io::Result<bool> {
+        let avail = &self.raw_buf[self.raw_pos..];
+        if avail.len() >= 8 && &avail[..8] != STREAM_RESPONSE_FRAME_MAGIC {
+            return Err(self.record_failure(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid authenticated internode stream frame magic",
+            )));
+        }
+        if avail.len() < 9 {
+            return Ok(false);
+        }
+        match avail[8] {
+            STREAM_RESPONSE_FRAME_KIND_DATA => {
+                if avail.len() < STREAM_RESPONSE_DATA_HEADER_LEN {
+                    return Ok(false);
+                }
+                let declared_len = u32::from_be_bytes(
+                    avail[17..21]
+                        .try_into()
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stream frame length"))?,
+                ) as usize;
+                if declared_len == 0 || declared_len > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
+                    return Err(self.record_failure(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "authenticated internode stream frame payload size is out of bounds",
+                    )));
+                }
+                let frame_len = STREAM_RESPONSE_DATA_HEADER_LEN + declared_len;
+                if avail.len() < frame_len {
+                    return Ok(false);
+                }
+                let header: [u8; STREAM_RESPONSE_DATA_HEADER_LEN] = avail[..STREAM_RESPONSE_DATA_HEADER_LEN]
+                    .try_into()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stream header"))?;
+                let payload = &avail[STREAM_RESPONSE_DATA_HEADER_LEN..frame_len];
+                if let Err(err) =
+                    verify_stream_auth_data_frame(self.domain, &self.url, &self.method, self.nonce, self.seq, &header, payload)
+                {
+                    return Err(self.record_failure(err));
+                }
+                self.hasher.update(payload);
+                self.total_bytes = self.total_bytes.saturating_add(payload.len() as u64);
+                self.seq = self.seq.saturating_add(1);
+                self.decoded = Bytes::copy_from_slice(payload);
+                self.raw_pos += frame_len;
+                self.compact_raw_buf();
+                self.note_authenticated_peer();
+                Ok(true)
+            }
+            STREAM_RESPONSE_FRAME_KIND_EOF => {
+                if avail.len() < STREAM_RESPONSE_EOF_FRAME_LEN {
+                    return Ok(false);
+                }
+                let frame: [u8; STREAM_RESPONSE_EOF_FRAME_LEN] = avail[..STREAM_RESPONSE_EOF_FRAME_LEN]
+                    .try_into()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stream EOF frame"))?;
+                let digest: [u8; 32] = self.hasher.clone().finalize().into();
+                if let Err(err) = verify_stream_auth_eof_frame(
+                    self.domain,
+                    &self.url,
+                    &self.method,
+                    self.nonce,
+                    self.seq,
+                    self.total_bytes,
+                    &digest,
+                    &frame,
+                ) {
+                    return Err(self.record_failure(err));
+                }
+                self.note_authenticated_peer();
+                self.raw_pos += STREAM_RESPONSE_EOF_FRAME_LEN;
+                if self.raw_pos < self.raw_buf.len() {
+                    return Err(self.record_failure(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected trailing bytes after authenticated internode stream EOF",
+                    )));
+                }
+                self.raw_buf.clear();
+                self.raw_pos = 0;
+                self.eof_verified = true;
+                Ok(true)
+            }
+            _ => Err(self.record_failure(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid authenticated internode stream frame kind",
+            ))),
+        }
+    }
+
+    fn poll_next_verified_bytes(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>>
+    where
+        R: AsyncRead + Unpin,
+    {
+        loop {
+            if !self.decoded.is_empty() {
+                return Poll::Ready(Ok(true));
+            }
+            if let Some(msg) = &self.failed {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, msg.clone())));
+            }
+            if !self.eof_verified && self.try_decode_buffered_frame()? {
+                continue;
+            }
+            let mut scratch = [0u8; 8192];
+            let mut read_buf = ReadBuf::new(&mut scratch);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(self.record_failure(err))),
+                Poll::Ready(Ok(())) => {
+                    let n = read_buf.filled().len();
+                    if n == 0 {
+                        if self.eof_verified {
+                            return Poll::Ready(Ok(false));
+                        }
+                        return Poll::Ready(Err(self.record_failure(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated authenticated internode stream before EOF frame",
+                        ))));
+                    }
+                    if self.eof_verified {
+                        return Poll::Ready(Err(self.record_failure(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected trailing bytes after authenticated internode stream EOF",
+                        ))));
+                    }
+                    self.raw_buf.extend_from_slice(read_buf.filled());
+                }
+            }
+        }
+    }
+}
+
+impl<R> AsyncRead for AuthenticatedStreamReader<R>
+where
+    R: AsyncRead + Unpin,
+{
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        match std::task::ready!(this.poll_next_verified_bytes(cx)) {
+            Ok(false) => Poll::Ready(Ok(())),
+            Ok(true) => {
+                let take = buf.remaining().min(this.decoded.len());
+                buf.put_slice(&this.decoded.split_to(take));
+                Poll::Ready(Ok(()))
+            }
+            Err(err) => Poll::Ready(Err(err)),
+        }
+    }
+}
+
+impl<R> ChunkReader for AuthenticatedStreamReader<R>
+where
+    R: AsyncRead + Send + Sync + Unpin,
+{
+    fn poll_read_chunk(mut self: Pin<&mut Self>, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>> {
+        let this = self.as_mut().get_mut();
+        match std::task::ready!(this.poll_next_verified_bytes(cx)) {
+            Ok(false) => Poll::Ready(Ok(None)),
+            Ok(true) => {
+                let take = max.min(this.decoded.len());
+                Poll::Ready(Ok(Some(this.decoded.split_to(take))))
+            }
+            Err(err) => Poll::Ready(Err(err)),
+        }
+    }
+}
+
+pub(super) fn put_file_capability_cache_entry(endpoint: &str) -> PutFileCapabilityCacheEntry {
     if let Some(entry) = PUT_FILE_CAPABILITY_CACHE.read().get(endpoint).cloned() {
         return entry;
     }
@@ -149,13 +575,14 @@ fn fresh_put_file_capability(state: Option<PutFileCapabilityState>, now: Instant
         Some(PutFileCapabilityState::V1 {
             server_epoch,
             revalidate_after,
+            ..
         }) if now < revalidate_after => Some(Some(server_epoch)),
         Some(PutFileCapabilityState::LegacyUntil(expires_at)) if now < expires_at => Some(None),
         Some(PutFileCapabilityState::V1 { .. }) | Some(PutFileCapabilityState::LegacyUntil(_)) | None => None,
     }
 }
 
-fn reject_put_file_server_epoch(endpoint: &str, server_epoch: Uuid) {
+pub(super) fn reject_put_file_server_epoch(endpoint: &str, server_epoch: Uuid) {
     let entry = PUT_FILE_CAPABILITY_CACHE.read().get(endpoint).cloned();
     if let Some(entry) = entry {
         let mut state = entry.write();
@@ -220,6 +647,11 @@ impl InternodeDataTransportCapabilities {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    feature = "internode-transport",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct ReadStreamRequest {
     pub endpoint: String,
     pub disk: String,
@@ -231,6 +663,11 @@ pub struct ReadStreamRequest {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    feature = "internode-transport",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct WriteStreamRequest {
     pub endpoint: String,
     pub disk: String,
@@ -267,6 +704,10 @@ pub struct NsScannerCapabilityRequest {
     pub endpoint: String,
     pub supports_tier_registry_generation: bool,
     pub supports_checkpoint_coverage: bool,
+    pub supports_durable_progress: bool,
+    pub supports_complete_observation: bool,
+    pub supports_usage_watch: bool,
+    pub supports_tier_registry_preflight: bool,
 }
 
 /// Data-plane stream opener used by `RemoteDisk`.
@@ -279,6 +720,11 @@ pub struct NsScannerCapabilityRequest {
 /// in `crates/ecstore/docs/internode-transport/`.
 #[async_trait]
 pub trait InternodeDataTransport: Send + Sync + std::fmt::Debug {
+    /// Whether shard reads must declare a nonzero byte limit.
+    fn requires_bounded_reads(&self) -> bool {
+        false
+    }
+
     async fn open_read(&self, request: ReadStreamRequest) -> Result<FileReader>;
     async fn open_read_fresh(&self, request: ReadStreamRequest) -> Result<FileReader> {
         self.open_read(request).await
@@ -307,6 +753,10 @@ pub trait InternodeDataTransport: Send + Sync + std::fmt::Debug {
             proof: Vec::new(),
             supports_tier_registry_generation: None,
             supports_checkpoint_coverage: None,
+            supports_durable_progress: None,
+            supports_complete_observation: None,
+            usage_watch_proof: None,
+            tier_registry_preflight_proof: None,
         })
     }
     // Interface facet nobody calls yet: every transport implements both, but no
@@ -324,40 +774,101 @@ pub struct TcpHttpInternodeDataTransport;
 #[async_trait]
 impl InternodeDataTransport for TcpHttpInternodeDataTransport {
     async fn open_read(&self, request: ReadStreamRequest) -> Result<FileReader> {
-        let url = build_read_file_stream_url(&request);
+        let auth_nonce = Uuid::new_v4();
+        let url = build_authenticated_read_file_stream_url(&request, auth_nonce);
         let mut headers = json_headers();
         build_auth_headers(&url, &Method::GET, &mut headers)?;
-        Ok(Box::new(
-            HttpReader::new_with_stall_timeout(url, Method::GET, headers, None, request.stall_timeout).await?,
-        ))
+        let reader = HttpReader::new_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout).await?;
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
+            Ok(Box::new(AuthenticatedStreamReader::new(
+                reader,
+                request.endpoint,
+                StreamResponseAuthDomain::ReadFileStream,
+                url,
+                Method::GET,
+                auth_nonce,
+            )))
+        } else {
+            Ok(Box::new(reader))
+        }
     }
 
     async fn open_read_fresh(&self, request: ReadStreamRequest) -> Result<FileReader> {
-        let url = build_read_file_stream_url(&request);
+        let auth_nonce = Uuid::new_v4();
+        let url = build_authenticated_read_file_stream_url(&request, auth_nonce);
         let mut headers = json_headers();
         build_auth_headers(&url, &Method::GET, &mut headers)?;
-        Ok(Box::new(
-            HttpReader::new_fresh_connection_with_stall_timeout(url, Method::GET, headers, None, request.stall_timeout).await?,
-        ))
+        let reader =
+            HttpReader::new_fresh_connection_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout)
+                .await?;
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
+            Ok(Box::new(AuthenticatedStreamReader::new(
+                reader,
+                request.endpoint,
+                StreamResponseAuthDomain::ReadFileStream,
+                url,
+                Method::GET,
+                auth_nonce,
+            )))
+        } else {
+            Ok(Box::new(reader))
+        }
     }
 
     async fn open_read_chunks(&self, request: ReadStreamRequest) -> Result<Option<ChunkReaderBox>> {
-        let url = build_read_file_stream_url(&request);
+        let auth_nonce = Uuid::new_v4();
+        let url = build_authenticated_read_file_stream_url(&request, auth_nonce);
         let mut headers = json_headers();
         build_auth_headers(&url, &Method::GET, &mut headers)?;
-        Ok(Some(Box::new(
-            HttpChunkReader::new_with_stall_timeout(url, Method::GET, headers, None, request.stall_timeout).await?,
-        )))
+        let reader =
+            HttpChunkReader::new_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout).await?;
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
+            Ok(Some(Box::new(AuthenticatedStreamReader::new(
+                reader,
+                request.endpoint,
+                StreamResponseAuthDomain::ReadFileStream,
+                url,
+                Method::GET,
+                auth_nonce,
+            ))))
+        } else {
+            Ok(Some(Box::new(reader)))
+        }
     }
 
     async fn open_read_chunks_fresh(&self, request: ReadStreamRequest) -> Result<Option<ChunkReaderBox>> {
-        let url = build_read_file_stream_url(&request);
+        let auth_nonce = Uuid::new_v4();
+        let url = build_authenticated_read_file_stream_url(&request, auth_nonce);
         let mut headers = json_headers();
         build_auth_headers(&url, &Method::GET, &mut headers)?;
-        Ok(Some(Box::new(
-            HttpChunkReader::new_fresh_connection_with_stall_timeout(url, Method::GET, headers, None, request.stall_timeout)
-                .await?,
-        )))
+        let reader = HttpChunkReader::new_fresh_connection_with_stall_timeout(
+            url.clone(),
+            Method::GET,
+            headers,
+            None,
+            request.stall_timeout,
+        )
+        .await?;
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
+            Ok(Some(Box::new(AuthenticatedStreamReader::new(
+                reader,
+                request.endpoint,
+                StreamResponseAuthDomain::ReadFileStream,
+                url,
+                Method::GET,
+                auth_nonce,
+            ))))
+        } else {
+            Ok(Some(Box::new(reader)))
+        }
     }
 
     async fn open_write(&self, request: WriteStreamRequest) -> Result<FileWriter> {
@@ -379,12 +890,27 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
     }
 
     async fn open_walk_dir(&self, request: WalkDirStreamRequest) -> Result<FileReader> {
-        let url = build_walk_dir_url(&request);
+        let auth_nonce = Uuid::new_v4();
+        let url = build_authenticated_walk_dir_url(&request, auth_nonce);
         let mut headers = json_headers();
         build_auth_headers(&url, &Method::GET, &mut headers)?;
-        Ok(Box::new(
-            HttpReader::new_with_stall_timeout(url, Method::GET, headers, Some(request.body), request.stall_timeout).await?,
-        ))
+        let reader =
+            HttpReader::new_with_stall_timeout(url.clone(), Method::GET, headers, Some(request.body), request.stall_timeout)
+                .await?;
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
+            Ok(Box::new(AuthenticatedStreamReader::new(
+                reader,
+                request.endpoint,
+                StreamResponseAuthDomain::WalkDir,
+                url,
+                Method::GET,
+                auth_nonce,
+            )))
+        } else {
+            Ok(Box::new(reader))
+        }
     }
 
     async fn open_ns_scanner(&self, request: NsScannerStreamRequest) -> Result<FileReader> {
@@ -401,11 +927,68 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
     }
 
     async fn probe_ns_scanner_capability(&self, request: NsScannerCapabilityRequest) -> Result<NsScannerCapabilityResponse> {
+        let request = if request.supports_tier_registry_preflight {
+            match self.probe_ns_scanner_capability_once(&request).await {
+                Ok(response) if response.tier_registry_preflight_proof.is_some() => return Ok(response),
+                Err(error) if !ns_scanner_capability_error_allows_legacy(&error) => return Err(error),
+                // A strict older parser rejects the marker. A permissive peer ignores it, and
+                // an intermediary could strip the independent proof from a current response.
+                // Authenticate what this peer grants without the marker under a fresh challenge.
+                _ => NsScannerCapabilityRequest {
+                    supports_tier_registry_preflight: false,
+                    ..request
+                },
+            }
+        } else {
+            request
+        };
+        let request = if request.supports_usage_watch {
+            match self.probe_ns_scanner_capability_once(&request).await {
+                Ok(response) => return Ok(response),
+                Err(error) if ns_scanner_capability_error_allows_legacy(&error) => NsScannerCapabilityRequest {
+                    supports_usage_watch: false,
+                    ..request
+                },
+                Err(error) => return Err(error),
+            }
+        } else {
+            request
+        };
+        let request = if request.supports_complete_observation {
+            match self.probe_ns_scanner_capability_once(&request).await {
+                Ok(response) => return Ok(response),
+                Err(error) if ns_scanner_capability_error_allows_legacy(&error) => NsScannerCapabilityRequest {
+                    supports_complete_observation: false,
+                    supports_usage_watch: false,
+                    ..request
+                },
+                Err(error) => return Err(error),
+            }
+        } else {
+            request
+        };
+        let request = if request.supports_durable_progress {
+            match self.probe_ns_scanner_capability_once(&request).await {
+                Ok(response) => return Ok(response),
+                Err(error) if ns_scanner_capability_error_allows_legacy(&error) => NsScannerCapabilityRequest {
+                    supports_durable_progress: false,
+                    supports_complete_observation: false,
+                    supports_usage_watch: false,
+                    ..request
+                },
+                Err(error) => return Err(error),
+            }
+        } else {
+            request
+        };
         let request = if request.supports_checkpoint_coverage {
             match self.probe_ns_scanner_capability_once(&request).await {
                 Ok(response) => return Ok(response),
                 Err(error) if ns_scanner_capability_error_allows_legacy(&error) => NsScannerCapabilityRequest {
                     supports_checkpoint_coverage: false,
+                    supports_durable_progress: false,
+                    supports_complete_observation: false,
+                    supports_usage_watch: false,
                     ..request
                 },
                 Err(error) => return Err(error),
@@ -425,6 +1008,10 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
                         endpoint: request.endpoint.clone(),
                         supports_tier_registry_generation: false,
                         supports_checkpoint_coverage: false,
+                        supports_durable_progress: false,
+                        supports_complete_observation: false,
+                        supports_usage_watch: false,
+                        supports_tier_registry_preflight: false,
                     };
                     match self.probe_ns_scanner_capability_once(&legacy_request).await {
                         Ok(mut response) => {
@@ -482,13 +1069,74 @@ impl TcpHttpInternodeDataTransport {
         if response.version != NS_SCANNER_PROTOCOL_VERSION || response.server_epoch.is_nil() {
             return Err(Error::other("incompatible remote namespace scanner capability response"));
         }
-        if let Err(err) = verify_ns_scanner_capability_with_checkpoint_coverage(
+        if request.supports_tier_registry_preflight {
+            if let Some(proof) = response.tier_registry_preflight_proof.as_deref() {
+                crate::cluster::rpc::verify_ns_scanner_tier_registry_preflight_capability(
+                    challenge,
+                    response.server_epoch,
+                    proof,
+                )
+                .map_err(|_| Error::other("remote namespace scanner tier registry preflight capability authentication failed"))?;
+            }
+        } else {
+            response.tier_registry_preflight_proof = None;
+        }
+        if request.supports_usage_watch {
+            if let Some(proof) = response.usage_watch_proof.as_deref() {
+                crate::cluster::rpc::verify_ns_scanner_usage_watch_capability(challenge, response.server_epoch, proof)
+                    .map_err(|_| Error::other("remote namespace scanner usage watch capability authentication failed"))?;
+            }
+        } else {
+            response.usage_watch_proof = None;
+        }
+        if let Err(err) = verify_ns_scanner_capability_with_usage_capabilities(
             challenge,
             response.server_epoch,
             &response.proof,
             request.supports_tier_registry_generation,
             request.supports_checkpoint_coverage,
+            request.supports_durable_progress,
+            request.supports_complete_observation,
         ) {
+            if request.supports_complete_observation
+                && verify_ns_scanner_capability_with_durable_progress(
+                    challenge,
+                    response.server_epoch,
+                    &response.proof,
+                    request.supports_tier_registry_generation,
+                    request.supports_checkpoint_coverage,
+                    request.supports_durable_progress,
+                )
+                .is_ok()
+            {
+                normalize_ns_scanner_capability_response(
+                    &mut response,
+                    request.supports_tier_registry_generation,
+                    request.supports_checkpoint_coverage,
+                    request.supports_durable_progress,
+                    false,
+                );
+                return Ok(response);
+            }
+            if request.supports_durable_progress
+                && verify_ns_scanner_capability_with_checkpoint_coverage(
+                    challenge,
+                    response.server_epoch,
+                    &response.proof,
+                    request.supports_tier_registry_generation,
+                    request.supports_checkpoint_coverage,
+                )
+                .is_ok()
+            {
+                normalize_ns_scanner_capability_response(
+                    &mut response,
+                    request.supports_tier_registry_generation,
+                    request.supports_checkpoint_coverage,
+                    false,
+                    false,
+                );
+                return Ok(response);
+            }
             if request.supports_checkpoint_coverage
                 && verify_ns_scanner_capability_with_tier_registry_generation(
                     challenge,
@@ -498,7 +1146,13 @@ impl TcpHttpInternodeDataTransport {
                 )
                 .is_ok()
             {
-                normalize_ns_scanner_capability_response(&mut response, request.supports_tier_registry_generation, false);
+                normalize_ns_scanner_capability_response(
+                    &mut response,
+                    request.supports_tier_registry_generation,
+                    false,
+                    false,
+                    false,
+                );
                 return Ok(response);
             }
             // A permissive older peer can ignore the additive marker and
@@ -508,6 +1162,8 @@ impl TcpHttpInternodeDataTransport {
             if request.supports_tier_registry_generation && ns_scanner_capability_legacy_proof_is_valid(challenge, &response) {
                 response.supports_tier_registry_generation = None;
                 response.supports_checkpoint_coverage = None;
+                response.supports_durable_progress = None;
+                response.supports_complete_observation = None;
                 return Ok(response);
             }
             return Err(Error::other(format!("remote namespace scanner capability authentication failed: {err}")));
@@ -521,11 +1177,13 @@ impl TcpHttpInternodeDataTransport {
             &mut response,
             request.supports_tier_registry_generation,
             request.supports_checkpoint_coverage,
+            request.supports_durable_progress,
+            request.supports_complete_observation,
         );
         Ok(response)
     }
 
-    async fn put_file_auth_capability(&self, endpoint: &str) -> Result<Option<Uuid>> {
+    pub(super) async fn put_file_auth_capability(&self, endpoint: &str) -> Result<Option<Uuid>> {
         resolve_put_file_auth_capability(endpoint, || async {
             tokio::time::timeout(PUT_FILE_CAPABILITY_PROBE_TIMEOUT, self.probe_put_file_auth(endpoint))
                 .await
@@ -592,9 +1250,14 @@ where
                 .generation
                 .checked_add(1)
                 .ok_or_else(|| Error::other("put_file capability probe generation exhausted"))?;
+            let (v1_was_pinned, pinned_boot_epoch) = match state.cached {
+                Some(PutFileCapabilityState::V1 { peer_boot_epoch, .. }) => (true, peer_boot_epoch),
+                _ => (false, None),
+            };
             let flight = PutFileCapabilityFlight {
                 generation: state.generation,
-                v1_was_pinned: matches!(state.cached, Some(PutFileCapabilityState::V1 { .. })),
+                v1_was_pinned,
+                pinned_boot_epoch,
                 outcome: Arc::new(OnceCell::new()),
             };
             state.in_flight = Some(flight.clone());
@@ -606,6 +1269,33 @@ where
         .outcome
         .get_or_init(|| async { probe().await.map_err(PutFileCapabilityProbeFailure) })
         .await;
+
+    let rollback_verified = if matches!(outcome, Ok(None)) && flight.v1_was_pinned && !*STREAM_RESPONSE_AUTH_STRICT {
+        if let Some(pinned_boot_epoch) = flight.pinned_boot_epoch {
+            let cached_boot_epoch = peer_authenticated_boot_epoch_for_addr(endpoint);
+            let live_boot_epoch = if cached_boot_epoch.is_some_and(|live| live != pinned_boot_epoch) {
+                cached_boot_epoch
+            } else {
+                probe_authenticated_peer_boot_epoch_for_addr(endpoint, STREAM_AUTH_ROLLBACK_PROBE_TIMEOUT).await
+            };
+            let verified = live_boot_epoch.is_some_and(|live| live != pinned_boot_epoch);
+            if verified {
+                info!(
+                    event = "internode_put_file_capability_unpinned_on_peer_restart",
+                    request_id = %propagated_request_id(),
+                    endpoint,
+                    pinned_boot_epoch = %pinned_boot_epoch,
+                    live_boot_epoch = ?live_boot_epoch,
+                    "Allowed put_file legacy fallback after authenticated peer boot_epoch change"
+                );
+            }
+            verified
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     {
         let mut state = entry.write();
@@ -621,11 +1311,13 @@ where
                     }
                     state.cached = Some(PutFileCapabilityState::V1 {
                         server_epoch: *server_epoch,
+                        peer_boot_epoch: peer_authenticated_boot_epoch_for_addr(endpoint),
                         revalidate_after: Instant::now() + PUT_FILE_V1_CAPABILITY_TTL,
                     });
                 }
-                Ok(None) if !flight.v1_was_pinned => {
+                Ok(None) if !flight.v1_was_pinned || rollback_verified => {
                     state.cached = Some(PutFileCapabilityState::LegacyUntil(Instant::now() + PUT_FILE_LEGACY_CAPABILITY_TTL));
+                    state.rejected_server_epoch = None;
                 }
                 Ok(None) | Err(_) => {}
             }
@@ -635,7 +1327,9 @@ where
 
     match outcome {
         Ok(Some(server_epoch)) => Ok(Some(*server_epoch)),
-        Ok(None) if flight.v1_was_pinned => Err(Error::other("remote put_file capability downgrade rejected")),
+        Ok(None) if flight.v1_was_pinned && !rollback_verified => {
+            Err(Error::other("remote put_file capability downgrade rejected"))
+        }
         Ok(None) => Ok(None),
         Err(failure) => Err(failure.to_error()),
     }
@@ -655,7 +1349,7 @@ fn verify_put_file_capability_response(challenge: Uuid, body: &[u8]) -> Result<U
     Ok(response.server_epoch)
 }
 
-fn build_read_file_stream_url(request: &ReadStreamRequest) -> String {
+pub(super) fn build_read_file_stream_url(request: &ReadStreamRequest) -> String {
     format!(
         "{}{}?disk={}&volume={}&path={}&offset={}&length={}",
         request.endpoint,
@@ -665,6 +1359,17 @@ fn build_read_file_stream_url(request: &ReadStreamRequest) -> String {
         urlencoding::encode(&request.path),
         request.offset,
         request.length
+    )
+}
+
+fn build_authenticated_read_file_stream_url(request: &ReadStreamRequest, auth_nonce: Uuid) -> String {
+    format!(
+        "{}&{}={}&{}={}",
+        build_read_file_stream_url(request),
+        STREAM_RESPONSE_AUTH_QUERY,
+        STREAM_RESPONSE_AUTH_V1,
+        STREAM_RESPONSE_AUTH_NONCE_QUERY,
+        auth_nonce
     )
 }
 
@@ -705,7 +1410,7 @@ fn build_put_file_capability_url(endpoint: &str, challenge: Uuid) -> String {
     )
 }
 
-struct PutFileAuthWriter<W> {
+pub(super) struct PutFileAuthWriter<W> {
     inner: W,
     url: String,
     nonce: Uuid,
@@ -718,7 +1423,7 @@ struct PutFileAuthWriter<W> {
 }
 
 impl<W> PutFileAuthWriter<W> {
-    fn new(inner: W, url: String, nonce: Uuid, endpoint: String, server_epoch: Uuid) -> Self {
+    pub(super) fn new(inner: W, url: String, nonce: Uuid, endpoint: String, server_epoch: Uuid) -> Self {
         Self {
             inner,
             url,
@@ -837,17 +1542,21 @@ where
     }
 }
 
-fn build_walk_dir_url(request: &WalkDirStreamRequest) -> String {
+fn build_authenticated_walk_dir_url(request: &WalkDirStreamRequest, auth_nonce: Uuid) -> String {
     let body_sha256 = hex_simd::encode_to_string(Sha256::digest(&request.body), hex_simd::AsciiCase::Lower);
     format!(
-        "{}{}?disk={}&{}={}&{}={}",
+        "{}{}?disk={}&{}={}&{}={}&{}={}&{}={}",
         request.endpoint,
         WALK_DIR_PATH,
         urlencoding::encode(&request.disk),
         WALK_DIR_STREAM_COMPLETION_QUERY,
         WALK_DIR_STREAM_COMPLETION_V1,
         WALK_DIR_BODY_SHA256_QUERY,
-        body_sha256
+        body_sha256,
+        STREAM_RESPONSE_AUTH_QUERY,
+        STREAM_RESPONSE_AUTH_V1,
+        STREAM_RESPONSE_AUTH_NONCE_QUERY,
+        auth_nonce
     )
 }
 
@@ -855,9 +1564,13 @@ fn normalize_ns_scanner_capability_response(
     response: &mut NsScannerCapabilityResponse,
     requested_generation_support: bool,
     requested_checkpoint_coverage: bool,
+    requested_durable_progress: bool,
+    requested_complete_observation: bool,
 ) {
     response.supports_tier_registry_generation = requested_generation_support.then_some(true);
     response.supports_checkpoint_coverage = requested_checkpoint_coverage.then_some(true);
+    response.supports_durable_progress = requested_durable_progress.then_some(true);
+    response.supports_complete_observation = requested_complete_observation.then_some(true);
 }
 
 fn ns_scanner_capability_legacy_proof_is_valid(challenge: Uuid, response: &NsScannerCapabilityResponse) -> bool {
@@ -889,28 +1602,33 @@ fn build_ns_scanner_url(request: &NsScannerStreamRequest) -> String {
 }
 
 fn build_ns_scanner_capability_url(request: &NsScannerCapabilityRequest, challenge: Uuid) -> String {
-    format!(
-        "{}{}?{}={}&{}={}{}{}",
+    let mut url = format!(
+        "{}{}?{}={}&{}={}",
         request.endpoint,
         NS_SCANNER_PATH,
         NS_SCANNER_PROTOCOL_VERSION_QUERY,
         NS_SCANNER_PROTOCOL_VERSION,
         NS_SCANNER_CAPABILITY_CHALLENGE_QUERY,
-        challenge,
-        if request.supports_tier_registry_generation {
-            format!("&{}=true", NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY)
-        } else {
-            String::new()
-        },
-        if request.supports_checkpoint_coverage {
-            format!("&{}=true", NS_SCANNER_CHECKPOINT_COVERAGE_QUERY)
-        } else {
-            String::new()
+        challenge
+    );
+    for (requested, key) in [
+        (request.supports_tier_registry_generation, NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY),
+        (request.supports_checkpoint_coverage, NS_SCANNER_CHECKPOINT_COVERAGE_QUERY),
+        (request.supports_durable_progress, NS_SCANNER_DURABLE_PROGRESS_QUERY),
+        (request.supports_complete_observation, NS_SCANNER_COMPLETE_OBSERVATION_QUERY),
+        (request.supports_usage_watch, "ns_scanner_usage_watch"),
+        (request.supports_tier_registry_preflight, NS_SCANNER_TIER_REGISTRY_PREFLIGHT_QUERY),
+    ] {
+        if requested {
+            url.push('&');
+            url.push_str(key);
+            url.push_str("=true");
         }
-    )
+    }
+    url
 }
 
-fn json_headers() -> HeaderMap {
+pub(super) fn json_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_JSON));
     headers
@@ -932,6 +1650,9 @@ fn build_internode_data_transport_result(
                 || transport.eq_ignore_ascii_case(INTERNODE_DATA_TRANSPORT_TCP) =>
         {
             Ok(Arc::new(TcpHttpInternodeDataTransport))
+        }
+        Some(transport) if transport.eq_ignore_ascii_case(INTERNODE_DATA_TRANSPORT_NIXL) => {
+            Ok(Arc::new(super::nixl_internode::NixlInternodeDataTransport::from_env()))
         }
         Some(transport) => Err(unsupported_transport_message(transport)),
     }
@@ -973,6 +1694,7 @@ mod tests {
         put_file_capability_cache_entry(&endpoint).write().cached = Some(if authenticated {
             PutFileCapabilityState::V1 {
                 server_epoch: Uuid::new_v4(),
+                peer_boot_epoch: None,
                 revalidate_after: Instant::now() + PUT_FILE_V1_CAPABILITY_TTL,
             }
         } else {
@@ -1243,6 +1965,38 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "internode-transport")]
+    #[test]
+    fn peer_transport_is_selected_once_per_instance() {
+        use crate::runtime::instance::InstanceContext;
+        let first = InstanceContext::new();
+        let second = InstanceContext::new();
+        let provider: Arc<dyn InternodeDataTransport> = Arc::new(LegacyTestTransport);
+        first
+            .select_internode_data_transport(provider.clone(), Some(" LEGACY-TEST "))
+            .expect("select external transport");
+        let selected = first.internode_data_transport().expect("first instance selection");
+        assert!(Arc::ptr_eq(selected, &provider));
+        assert!(second.internode_data_transport().is_none());
+        assert_eq!(
+            first
+                .select_internode_data_transport(provider.clone(), Some("tcp"))
+                .expect_err("already configured")
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        second
+            .select_internode_data_transport(provider.clone(), None)
+            .expect("ordinary TCP");
+        assert_eq!(
+            second.internode_data_transport().expect("ordinary selection").name(),
+            DEFAULT_INTERNODE_DATA_TRANSPORT
+        );
+        let invalid = InstanceContext::new();
+        assert!(invalid.select_internode_data_transport(provider, Some("unknown")).is_err());
+        assert!(invalid.internode_data_transport().is_none());
+    }
+
     #[tokio::test]
     async fn legacy_transport_defaults_namespace_scanner_to_unsupported() {
         let transport = LegacyTestTransport;
@@ -1252,6 +2006,10 @@ mod tests {
                 endpoint: "http://node1:9000".to_string(),
                 supports_tier_registry_generation: false,
                 supports_checkpoint_coverage: false,
+                supports_durable_progress: false,
+                supports_complete_observation: false,
+                supports_usage_watch: false,
+                supports_tier_registry_preflight: false,
             })
             .await
             .expect_err("legacy transport should report namespace scanner as unsupported");
@@ -1276,6 +2034,169 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(open_err, Error::MethodNotAllowed));
+    }
+
+    #[tokio::test]
+    async fn namespace_scanner_preflight_and_watch_proofs_preserve_older_capabilities_and_reject_replay() {
+        crate::runtime::sources::ensure_test_rpc_secret();
+        for peer in [
+            "current",
+            "strict-old",
+            "watch-only",
+            "missing-watch",
+            "permissive-old",
+            "stripped-preflight",
+            "replayed-fallback",
+            "stale-watch",
+            "stale-preflight",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("watch capability listener");
+            let address = listener.local_addr().expect("listener address");
+            let epoch = Uuid::new_v4();
+            let requests = match peer {
+                "strict-old" => 3,
+                "watch-only" | "permissive-old" | "stripped-preflight" | "replayed-fallback" => 2,
+                _ => 1,
+            };
+            let server = tokio::spawn(async move {
+                let mut first_challenge = None;
+                for index in 0..requests {
+                    let (mut socket, _) = listener.accept().await.expect("watch capability request");
+                    let mut bytes = Vec::new();
+                    while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let mut chunk = [0; 1024];
+                        let read = socket.read(&mut chunk).await.expect("request headers");
+                        assert!(read > 0 && bytes.len() < 16 * 1024);
+                        bytes.extend_from_slice(&chunk[..read]);
+                    }
+                    let headers = std::str::from_utf8(&bytes).expect("HTTP headers");
+                    let target = headers.split_whitespace().nth(1).expect("target");
+                    let url = reqwest::Url::parse(&format!("http://{address}{target}")).expect("request URL");
+                    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+                    assert_eq!(query.contains_key(NS_SCANNER_TIER_REGISTRY_PREFLIGHT_QUERY), index == 0);
+                    assert_eq!(query.contains_key("ns_scanner_usage_watch"), index < 2);
+                    assert!(query.contains_key(NS_SCANNER_DURABLE_PROGRESS_QUERY));
+                    assert!(query.contains_key(NS_SCANNER_COMPLETE_OBSERVATION_QUERY));
+                    let challenge = query[NS_SCANNER_CAPABILITY_CHALLENGE_QUERY].parse().expect("challenge");
+                    if index == 0 {
+                        first_challenge = Some(challenge);
+                    } else {
+                        assert_ne!(Some(challenge), first_challenge, "fallback must authenticate a fresh request");
+                    }
+                    if matches!(peer, "strict-old" | "watch-only") && index + 1 < requests {
+                        socket
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await
+                            .expect("old parser rejects only the new field");
+                        continue;
+                    }
+                    // A current server without the marker grants only its authenticated baseline.
+                    let extensions = !(matches!(peer, "stripped-preflight" | "replayed-fallback") && index > 0);
+                    let proof_challenge = if peer == "replayed-fallback" && index > 0 {
+                        first_challenge.expect("first marked request")
+                    } else {
+                        challenge
+                    };
+                    let proof = crate::cluster::rpc::sign_ns_scanner_capability_with_usage_capabilities(
+                        proof_challenge,
+                        epoch,
+                        extensions,
+                        extensions,
+                        extensions,
+                        extensions,
+                    )
+                    .expect("prior capability proof");
+                    let usage_watch_proof = match peer {
+                        "current" | "watch-only" | "permissive-old" | "stripped-preflight" | "replayed-fallback"
+                            if extensions =>
+                        {
+                            Some(
+                                crate::cluster::rpc::sign_ns_scanner_usage_watch_capability(challenge, epoch)
+                                    .expect("watch proof"),
+                            )
+                        }
+                        "stale-watch" => Some(
+                            crate::cluster::rpc::sign_ns_scanner_usage_watch_capability(Uuid::new_v4(), epoch)
+                                .expect("stale watch proof"),
+                        ),
+                        _ => None,
+                    };
+                    let tier_registry_preflight_proof = match peer {
+                        "current" | "missing-watch" => Some(
+                            crate::cluster::rpc::sign_ns_scanner_tier_registry_preflight_capability(challenge, epoch)
+                                .expect("preflight proof"),
+                        ),
+                        "stale-preflight" => Some(
+                            crate::cluster::rpc::sign_ns_scanner_tier_registry_preflight_capability(Uuid::new_v4(), epoch)
+                                .expect("stale proof"),
+                        ),
+                        _ => None,
+                    };
+                    let body = rmp_serde::to_vec_named(&NsScannerCapabilityResponse {
+                        version: NS_SCANNER_PROTOCOL_VERSION,
+                        server_epoch: epoch,
+                        proof,
+                        supports_tier_registry_generation: extensions.then_some(true),
+                        supports_checkpoint_coverage: extensions.then_some(true),
+                        supports_durable_progress: extensions.then_some(true),
+                        supports_complete_observation: extensions.then_some(true),
+                        usage_watch_proof,
+                        tier_registry_preflight_proof,
+                    })
+                    .expect("capability body");
+                    socket
+                        .write_all(
+                            format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len()).as_bytes(),
+                        )
+                        .await
+                        .expect("response headers");
+                    socket.write_all(&body).await.expect("response body");
+                }
+            });
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpHttpInternodeDataTransport.probe_ns_scanner_capability(NsScannerCapabilityRequest {
+                    endpoint: format!("http://{address}"),
+                    supports_tier_registry_generation: true,
+                    supports_checkpoint_coverage: true,
+                    supports_durable_progress: true,
+                    supports_complete_observation: true,
+                    supports_usage_watch: true,
+                    supports_tier_registry_preflight: true,
+                }),
+            )
+            .await
+            .expect("bounded probe");
+            if matches!(peer, "stale-watch" | "stale-preflight" | "replayed-fallback") {
+                assert!(
+                    response
+                        .expect_err("stale response must fail authentication")
+                        .to_string()
+                        .contains("authentication failed")
+                );
+            } else {
+                let response = response.expect("verified capability result");
+                assert_eq!(
+                    response.usage_watch_proof.is_some(),
+                    matches!(peer, "current" | "watch-only" | "permissive-old")
+                );
+                assert_eq!(
+                    response.tier_registry_preflight_proof.is_some(),
+                    matches!(peer, "current" | "missing-watch")
+                );
+                let granted = (peer != "stripped-preflight").then_some(true);
+                assert_eq!(response.supports_tier_registry_generation, granted);
+                assert_eq!(response.supports_checkpoint_coverage, granted);
+                assert_eq!(response.supports_durable_progress, granted);
+                assert_eq!(response.supports_complete_observation, granted);
+            }
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("all expected compatibility probes must arrive")
+                .expect("capability server");
+        }
     }
 
     #[tokio::test]
@@ -1330,6 +2251,10 @@ mod tests {
                         supports_tier_registry_generation: Some(true),
                         // Strip a supported bit, or forge it for an older peer.
                         supports_checkpoint_coverage: (peer != "current").then_some(true),
+                        supports_durable_progress: None,
+                        supports_complete_observation: None,
+                        usage_watch_proof: None,
+                        tier_registry_preflight_proof: None,
                     })
                     .expect("capability response");
                     socket
@@ -1348,6 +2273,10 @@ mod tests {
                     endpoint: format!("http://{address}"),
                     supports_tier_registry_generation: true,
                     supports_checkpoint_coverage: true,
+                    supports_durable_progress: false,
+                    supports_complete_observation: false,
+                    supports_usage_watch: false,
+                    supports_tier_registry_preflight: false,
                 }),
             )
             .await
@@ -1364,6 +2293,210 @@ mod tests {
                 assert_eq!(response.server_epoch, server_epoch);
                 assert_eq!(response.supports_tier_registry_generation, Some(true));
                 assert_eq!(response.supports_checkpoint_coverage, (peer == "current").then_some(true));
+            }
+            assert_eq!(server.await.expect("capability server"), if peer == "strict-old" { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_scanner_durable_progress_capability_authenticates_new_and_legacy_peers() {
+        crate::runtime::sources::ensure_test_rpc_secret();
+        for peer in ["current", "strict-old", "permissive-old", "invalid-proof", "missing-proof"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("capability listener");
+            let address = listener.local_addr().expect("capability listener address");
+            let server_epoch = Uuid::new_v4();
+            let server = tokio::spawn(async move {
+                let requests = if peer == "strict-old" { 2 } else { 1 };
+                for index in 0..requests {
+                    let (mut socket, _) = listener.accept().await.expect("capability request");
+                    let mut bytes = Vec::new();
+                    while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let mut chunk = [0; 1024];
+                        let read = socket.read(&mut chunk).await.expect("capability headers");
+                        assert!(read > 0 && bytes.len() < 16 * 1024, "bounded complete capability headers");
+                        bytes.extend_from_slice(&chunk[..read]);
+                    }
+                    let request = std::str::from_utf8(&bytes).expect("HTTP headers");
+                    let target = request.split_whitespace().nth(1).expect("HTTP request target");
+                    let url = reqwest::Url::parse(&format!("http://{address}{target}")).expect("capability URL");
+                    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+                    assert_eq!(query.get(NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY).map(String::as_str), Some("true"));
+                    assert_eq!(query.contains_key(NS_SCANNER_DURABLE_PROGRESS_QUERY), index == 0);
+                    if peer == "strict-old" && index == 0 {
+                        socket
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await
+                            .expect("legacy parser rejection");
+                        continue;
+                    }
+                    let challenge = query[NS_SCANNER_CAPABILITY_CHALLENGE_QUERY].parse().expect("challenge UUID");
+                    let proof = match peer {
+                        "invalid-proof" => vec![0; 32],
+                        "missing-proof" => Vec::new(),
+                        _ => crate::cluster::rpc::sign_ns_scanner_capability_with_durable_progress(
+                            challenge,
+                            server_epoch,
+                            true,
+                            true,
+                            peer == "current",
+                        )
+                        .expect("server capability proof"),
+                    };
+                    let body = rmp_serde::to_vec_named(&NsScannerCapabilityResponse {
+                        version: NS_SCANNER_PROTOCOL_VERSION,
+                        server_epoch,
+                        proof,
+                        supports_tier_registry_generation: Some(true),
+                        // Strip a supported bit, or forge it for an older peer.
+                        supports_checkpoint_coverage: Some(true),
+                        supports_durable_progress: (peer != "current").then_some(true),
+                        supports_complete_observation: None,
+                        usage_watch_proof: None,
+                        tier_registry_preflight_proof: None,
+                    })
+                    .expect("capability response");
+                    socket
+                        .write_all(
+                            format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len()).as_bytes(),
+                        )
+                        .await
+                        .expect("capability response headers");
+                    socket.write_all(&body).await.expect("capability response body");
+                }
+                requests
+            });
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpHttpInternodeDataTransport.probe_ns_scanner_capability(NsScannerCapabilityRequest {
+                    endpoint: format!("http://{address}"),
+                    supports_tier_registry_generation: true,
+                    supports_checkpoint_coverage: true,
+                    supports_durable_progress: true,
+                    supports_complete_observation: false,
+                    supports_usage_watch: false,
+                    supports_tier_registry_preflight: false,
+                }),
+            )
+            .await
+            .expect("bounded capability probe");
+            if peer.ends_with("proof") {
+                assert!(
+                    response
+                        .expect_err("unverified capability must fail closed")
+                        .to_string()
+                        .contains("authentication failed")
+                );
+            } else {
+                let response = response.expect("authenticated capability");
+                assert_eq!(response.server_epoch, server_epoch);
+                assert_eq!(response.supports_tier_registry_generation, Some(true));
+                assert_eq!(response.supports_checkpoint_coverage, Some(true));
+                assert_eq!(response.supports_durable_progress, (peer == "current").then_some(true));
+            }
+            assert_eq!(server.await.expect("capability server"), if peer == "strict-old" { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_scanner_complete_observation_capability_authenticates_new_and_legacy_peers() {
+        crate::runtime::sources::ensure_test_rpc_secret();
+        for peer in ["current", "strict-old", "permissive-old", "invalid-proof", "missing-proof"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("capability listener");
+            let address = listener.local_addr().expect("capability listener address");
+            let server_epoch = Uuid::new_v4();
+            let server = tokio::spawn(async move {
+                let requests = if peer == "strict-old" { 2 } else { 1 };
+                for index in 0..requests {
+                    let (mut socket, _) = listener.accept().await.expect("capability request");
+                    let mut bytes = Vec::new();
+                    while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let mut chunk = [0; 1024];
+                        let read = socket.read(&mut chunk).await.expect("capability headers");
+                        assert!(read > 0 && bytes.len() < 16 * 1024, "bounded complete capability headers");
+                        bytes.extend_from_slice(&chunk[..read]);
+                    }
+                    let request = std::str::from_utf8(&bytes).expect("HTTP headers");
+                    let target = request.split_whitespace().nth(1).expect("HTTP request target");
+                    let url = reqwest::Url::parse(&format!("http://{address}{target}")).expect("capability URL");
+                    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+                    assert_eq!(query.get(NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY).map(String::as_str), Some("true"));
+                    assert_eq!(query.contains_key(NS_SCANNER_COMPLETE_OBSERVATION_QUERY), index == 0);
+                    if peer == "strict-old" && index == 0 {
+                        socket
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await
+                            .expect("legacy parser rejection");
+                        continue;
+                    }
+                    let challenge = query[NS_SCANNER_CAPABILITY_CHALLENGE_QUERY].parse().expect("challenge UUID");
+                    let proof = match peer {
+                        "invalid-proof" => vec![0; 32],
+                        "missing-proof" => Vec::new(),
+                        _ => crate::cluster::rpc::sign_ns_scanner_capability_with_usage_capabilities(
+                            challenge,
+                            server_epoch,
+                            true,
+                            true,
+                            true,
+                            peer == "current",
+                        )
+                        .expect("server capability proof"),
+                    };
+                    let body = rmp_serde::to_vec_named(&NsScannerCapabilityResponse {
+                        version: NS_SCANNER_PROTOCOL_VERSION,
+                        server_epoch,
+                        proof,
+                        supports_tier_registry_generation: Some(true),
+                        // Strip a supported bit, or forge it for an older peer.
+                        supports_checkpoint_coverage: Some(true),
+                        supports_durable_progress: Some(true),
+                        supports_complete_observation: (peer != "current").then_some(true),
+                        usage_watch_proof: None,
+                        tier_registry_preflight_proof: None,
+                    })
+                    .expect("capability response");
+                    socket
+                        .write_all(
+                            format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len()).as_bytes(),
+                        )
+                        .await
+                        .expect("capability response headers");
+                    socket.write_all(&body).await.expect("capability response body");
+                }
+                requests
+            });
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpHttpInternodeDataTransport.probe_ns_scanner_capability(NsScannerCapabilityRequest {
+                    endpoint: format!("http://{address}"),
+                    supports_tier_registry_generation: true,
+                    supports_checkpoint_coverage: true,
+                    supports_durable_progress: true,
+                    supports_complete_observation: true,
+                    supports_usage_watch: false,
+                    supports_tier_registry_preflight: false,
+                }),
+            )
+            .await
+            .expect("bounded capability probe");
+            if peer.ends_with("proof") {
+                assert!(
+                    response
+                        .expect_err("unverified capability must fail closed")
+                        .to_string()
+                        .contains("authentication failed")
+                );
+            } else {
+                let response = response.expect("authenticated capability");
+                assert_eq!(response.server_epoch, server_epoch);
+                assert_eq!(response.supports_tier_registry_generation, Some(true));
+                assert_eq!(response.supports_checkpoint_coverage, Some(true));
+                assert_eq!(response.supports_durable_progress, Some(true));
+                assert_eq!(response.supports_complete_observation, (peer == "current").then_some(true));
             }
             assert_eq!(server.await.expect("capability server"), if peer == "strict-old" { 2 } else { 1 });
         }
@@ -1543,6 +2676,7 @@ mod tests {
         let server_epoch = Uuid::new_v4();
         v1_entry.write().cached = Some(PutFileCapabilityState::V1 {
             server_epoch,
+            peer_boot_epoch: None,
             revalidate_after: Instant::now() + PUT_FILE_V1_CAPABILITY_TTL,
         });
         assert_eq!(
@@ -1562,6 +2696,7 @@ mod tests {
         assert!(!cache_probe_called.load(Ordering::SeqCst));
         v1_entry.write().cached = Some(PutFileCapabilityState::V1 {
             server_epoch,
+            peer_boot_epoch: None,
             revalidate_after: Instant::now(),
         });
         assert!(
@@ -1845,6 +2980,7 @@ mod tests {
             state.generation = state.generation.checked_add(1).expect("test generation should advance");
             state.cached = Some(PutFileCapabilityState::V1 {
                 server_epoch: newer_epoch,
+                peer_boot_epoch: None,
                 revalidate_after: Instant::now() + PUT_FILE_V1_CAPABILITY_TTL,
             });
             state.in_flight = None;
@@ -2054,19 +3190,25 @@ mod tests {
 
     #[test]
     fn walk_dir_url_encodes_disk_ref() {
-        let url = build_walk_dir_url(&WalkDirStreamRequest {
-            endpoint: "http://node1:9000".to_string(),
-            disk: "http://node1:9000/data/rustfs0".to_string(),
-            body: Vec::new(),
-            stall_timeout: None,
-        });
+        let auth_nonce = Uuid::parse_str("22222222-3333-4444-8555-666666666666").expect("auth nonce");
+        let url = build_authenticated_walk_dir_url(
+            &WalkDirStreamRequest {
+                endpoint: "http://node1:9000".to_string(),
+                disk: "http://node1:9000/data/rustfs0".to_string(),
+                body: Vec::new(),
+                stall_timeout: None,
+            },
+            auth_nonce,
+        );
 
         assert_eq!(
             url,
             concat!(
                 "http://node1:9000/rustfs/rpc/walk_dir?disk=http%3A%2F%2Fnode1%3A9000%2Fdata%2Frustfs0",
                 "&walk_dir_stream_completion=error-v1",
-                "&walk_dir_body_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                "&walk_dir_body_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "&stream_auth=framed-v1",
+                "&stream_auth_nonce=22222222-3333-4444-8555-666666666666"
             )
         );
     }
@@ -2112,6 +3254,10 @@ mod tests {
                 endpoint: "http://node1:9000".to_string(),
                 supports_tier_registry_generation: false,
                 supports_checkpoint_coverage: false,
+                supports_durable_progress: false,
+                supports_complete_observation: false,
+                supports_usage_watch: false,
+                supports_tier_registry_preflight: false,
             },
             challenge,
         );
@@ -2132,6 +3278,10 @@ mod tests {
                 endpoint: "http://node1:9000".to_string(),
                 supports_tier_registry_generation: true,
                 supports_checkpoint_coverage: false,
+                supports_durable_progress: false,
+                supports_complete_observation: false,
+                supports_usage_watch: false,
+                supports_tier_registry_preflight: false,
             },
             challenge,
         );
@@ -2171,13 +3321,17 @@ mod tests {
             proof: Vec::new(),
             supports_tier_registry_generation: None,
             supports_checkpoint_coverage: None,
+            supports_durable_progress: None,
+            supports_complete_observation: None,
+            usage_watch_proof: None,
+            tier_registry_preflight_proof: None,
         };
 
-        normalize_ns_scanner_capability_response(&mut response, true, true);
+        normalize_ns_scanner_capability_response(&mut response, true, true, false, false);
         assert_eq!(response.supports_tier_registry_generation, Some(true));
 
         response.supports_tier_registry_generation = Some(false);
-        normalize_ns_scanner_capability_response(&mut response, false, false);
+        normalize_ns_scanner_capability_response(&mut response, false, false, false, false);
         assert_eq!(response.supports_tier_registry_generation, None);
     }
 
@@ -2192,6 +3346,10 @@ mod tests {
                 .expect("placeholder proof should be generated"),
             supports_tier_registry_generation: None,
             supports_checkpoint_coverage: None,
+            supports_durable_progress: None,
+            supports_complete_observation: None,
+            usage_watch_proof: None,
+            tier_registry_preflight_proof: None,
         };
         // A proof bound to a different challenge cannot authorize the legacy
         // fallback, even though the response has the expected shape.
@@ -2238,13 +3396,22 @@ mod tests {
     fn transport_config_known_backends_are_current_oss_values() {
         assert_eq!(
             KNOWN_INTERNODE_DATA_TRANSPORT_BACKENDS,
-            &[DEFAULT_INTERNODE_DATA_TRANSPORT, INTERNODE_DATA_TRANSPORT_TCP]
+            &[
+                DEFAULT_INTERNODE_DATA_TRANSPORT,
+                INTERNODE_DATA_TRANSPORT_TCP,
+                INTERNODE_DATA_TRANSPORT_NIXL
+            ]
         );
 
         for configured in KNOWN_INTERNODE_DATA_TRANSPORT_BACKENDS {
             let transport = build_internode_data_transport(Some(configured)).unwrap();
+            let expected = if *configured == INTERNODE_DATA_TRANSPORT_NIXL {
+                INTERNODE_DATA_TRANSPORT_NIXL
+            } else {
+                DEFAULT_INTERNODE_DATA_TRANSPORT
+            };
 
-            assert_eq!(transport.name(), DEFAULT_INTERNODE_DATA_TRANSPORT);
+            assert_eq!(transport.name(), expected);
         }
     }
 
@@ -2265,5 +3432,407 @@ mod tests {
         assert!(!err.starts_with("io error "));
         assert!(err.contains(ENV_RUSTFS_INTERNODE_DATA_TRANSPORT));
         assert!(err.contains("unsupported-backend"));
+    }
+
+    #[tokio::test]
+    async fn authenticated_stream_reader_verifies_roundtrip_and_rejects_tamper_truncation_and_trailing() {
+        use crate::cluster::rpc::{encode_stream_auth_data_frame, encode_stream_auth_eof_frame};
+        use std::io::Cursor;
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let nonce = Uuid::new_v4();
+        let url =
+            format!("http://127.0.0.1:9000/rustfs/rpc/read_file_stream?disk=d1&stream_auth=framed-v1&stream_auth_nonce={nonce}");
+        let part1 = b"chunk-one-";
+        let part2 = b"chunk-two";
+        let mut combined = Vec::new();
+        combined.extend_from_slice(part1);
+        combined.extend_from_slice(part2);
+
+        let frame0 = encode_stream_auth_data_frame(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce, 0, part1)
+            .expect("frame 0");
+        let frame1 = encode_stream_auth_data_frame(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce, 1, part2)
+            .expect("frame 1");
+        let digest: [u8; 32] = Sha256::digest(&combined).into();
+        let eof = encode_stream_auth_eof_frame(
+            StreamResponseAuthDomain::ReadFileStream,
+            &url,
+            &Method::GET,
+            nonce,
+            2,
+            combined.len() as u64,
+            &digest,
+        )
+        .expect("eof");
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame0);
+        wire.extend_from_slice(&frame1);
+        wire.extend_from_slice(&eof);
+
+        let test_endpoint = format!("http://auth-reader-test-{}.invalid:9000", Uuid::new_v4());
+
+        // 1. Valid multi-frame stream succeeds via AsyncRead.
+        let mut reader = AuthenticatedStreamReader::new(
+            Cursor::new(wire.clone()),
+            test_endpoint.clone(),
+            StreamResponseAuthDomain::ReadFileStream,
+            url.clone(),
+            Method::GET,
+            nonce,
+        );
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.expect("valid stream should read");
+        assert_eq!(out, combined);
+
+        // 2. Valid multi-frame stream succeeds via ChunkReader.
+        let mut chunk_reader = AuthenticatedStreamReader::new(
+            Cursor::new(wire.clone()),
+            test_endpoint.clone(),
+            StreamResponseAuthDomain::ReadFileStream,
+            url.clone(),
+            Method::GET,
+            nonce,
+        );
+        let mut chunked = Vec::new();
+        while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut chunk_reader).poll_read_chunk(cx, 5))
+            .await
+            .expect("valid chunk read")
+        {
+            chunked.extend_from_slice(&chunk);
+        }
+        assert_eq!(chunked, combined);
+
+        // 3. Single flipped payload byte fails closed BEFORE returning tampered bytes.
+        let mut tampered = wire.clone();
+        tampered[STREAM_RESPONSE_DATA_HEADER_LEN] ^= 0xff;
+        let mut bad_reader = AuthenticatedStreamReader::new(
+            Cursor::new(tampered),
+            test_endpoint.clone(),
+            StreamResponseAuthDomain::ReadFileStream,
+            url.clone(),
+            Method::GET,
+            nonce,
+        );
+        let mut bad_out = Vec::new();
+        let err = bad_reader
+            .read_to_end(&mut bad_out)
+            .await
+            .expect_err("tampered payload must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(bad_out.is_empty(), "tampered frame must not emit unverified bytes");
+
+        // 4. Truncated stream (missing EOF frame) fails closed with UnexpectedEof.
+        let truncated = wire[..frame0.len() + frame1.len()].to_vec();
+        let mut trunc_reader = AuthenticatedStreamReader::new(
+            Cursor::new(truncated),
+            test_endpoint.clone(),
+            StreamResponseAuthDomain::ReadFileStream,
+            url.clone(),
+            Method::GET,
+            nonce,
+        );
+        let mut trunc_out = Vec::new();
+        let err = trunc_reader
+            .read_to_end(&mut trunc_out)
+            .await
+            .expect_err("missing EOF frame must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // 5. Trailing garbage after EOF frame fails closed.
+        let mut trailing = wire.clone();
+        trailing.extend_from_slice(b"junk");
+        let mut trail_reader = AuthenticatedStreamReader::new(
+            Cursor::new(trailing),
+            test_endpoint.clone(),
+            StreamResponseAuthDomain::ReadFileStream,
+            url.clone(),
+            Method::GET,
+            nonce,
+        );
+        let mut trail_out = Vec::new();
+        let err = trail_reader
+            .read_to_end(&mut trail_out)
+            .await
+            .expect_err("trailing bytes after EOF frame must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        STREAM_AUTH_PINNED_ENDPOINTS
+            .write()
+            .remove(&normalize_stream_auth_endpoint(&test_endpoint));
+    }
+
+    #[tokio::test]
+    async fn rolling_back_one_peer_requires_the_pinned_caller_to_restart() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::{server::conn::http1, service::service_fn};
+        use hyper_util::rt::TokioIo;
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let peer = endpoint.clone();
+        let server = tokio::spawn(async move {
+            for signed in [false, true, false, false, false] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let peer = peer.clone();
+                let service = service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                    let mut response = http::Response::builder();
+                    let body = if signed {
+                        let url = format!("{peer}{}", request.uri());
+                        let parsed = url::Url::parse(&url).unwrap();
+                        let nonce = parsed
+                            .query_pairs()
+                            .find(|(key, _)| key == STREAM_RESPONSE_AUTH_NONCE_QUERY)
+                            .unwrap()
+                            .1
+                            .parse()
+                            .unwrap();
+                        response = response.header(STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1);
+                        let digest = Sha256::digest([]).into();
+                        Bytes::copy_from_slice(
+                            &crate::cluster::rpc::encode_stream_auth_eof_frame(
+                                StreamResponseAuthDomain::ReadFileStream,
+                                &url,
+                                request.method(),
+                                nonce,
+                                0,
+                                0,
+                                &digest,
+                            )
+                            .unwrap(),
+                        )
+                    } else {
+                        Bytes::new()
+                    };
+                    async move { Ok::<_, std::convert::Infallible>(response.body(Full::new(body)).unwrap()) }
+                });
+                http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        });
+        let transport = TcpHttpInternodeDataTransport;
+        let read = || ReadStreamRequest {
+            endpoint: endpoint.clone(),
+            disk: "disk-a".into(),
+            volume: "bucket".into(),
+            path: "part.1".into(),
+            offset: 0,
+            length: 0,
+            stall_timeout: Some(Duration::from_secs(2)),
+        };
+        let walk = || WalkDirStreamRequest {
+            endpoint: endpoint.clone(),
+            disk: "disk-a".into(),
+            body: b"{}".to_vec(),
+            stall_timeout: Some(Duration::from_secs(2)),
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for _ in 0..2 {
+                let mut reader = transport.open_read(read()).await.unwrap();
+                assert_eq!(reader.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+            }
+            let read_error = transport
+                .open_read(read())
+                .await
+                .err()
+                .expect("rolled-back reads must fail on the pinned caller");
+            let walk_error = transport
+                .open_walk_dir(walk())
+                .await
+                .err()
+                .expect("rolled-back walks must fail on the pinned caller");
+            for error in [read_error, walk_error] {
+                assert!(error.to_string().contains("downgraded"), "{error}");
+            }
+            // A caller restart clears its in-memory peer pins.
+            assert!(
+                STREAM_AUTH_PINNED_ENDPOINTS
+                    .write()
+                    .remove(&normalize_stream_auth_endpoint(&endpoint))
+                    .is_some()
+            );
+            let mut reader = transport.open_walk_dir(walk()).await.unwrap();
+            assert_eq!(reader.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+            server.await.unwrap();
+        })
+        .await
+        .expect("rolling peer fixture must finish");
+    }
+
+    #[tokio::test]
+    async fn stream_response_auth_pins_peer_only_after_crypto_verification_and_blocks_downgrade() {
+        use crate::cluster::rpc::encode_stream_auth_eof_frame;
+        use std::io::Cursor;
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let endpoint = format!("http://pin-stream-test-{}.invalid:9000", Uuid::new_v4());
+        let empty = HeaderMap::new();
+        assert!(
+            !should_authenticate_response_stream(&endpoint, &empty, false)
+                .expect("unpinned legacy peer allowed when strict is off")
+        );
+        assert!(
+            should_authenticate_response_stream(&endpoint, &empty, true).is_err(),
+            "strict mode must reject missing stream auth header"
+        );
+
+        // Header alone must NOT pin the endpoint before a frame cryptographically verifies
+        // (prevents an unauthenticated on-path attacker from DoS-pinning a legacy peer).
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V1));
+        assert!(should_authenticate_response_stream(&endpoint, &valid_headers, false).expect("valid header should enable auth"));
+        assert!(
+            !should_authenticate_response_stream(&endpoint, &empty, false)
+                .expect("header without verified MAC must not pin legacy peer")
+        );
+
+        // Duplicate or unknown header values fail closed.
+        let mut dup_headers = valid_headers.clone();
+        dup_headers.append(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V1));
+        assert!(should_authenticate_response_stream(&endpoint, &dup_headers, false).is_err());
+        let mut unknown_headers = HeaderMap::new();
+        unknown_headers.insert(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static("framed-v99"));
+        assert!(should_authenticate_response_stream(&endpoint, &unknown_headers, false).is_err());
+
+        // Once a peer proves possession of the RPC secret with a valid authenticated stream,
+        // it is pinned (case/trailing-slash normalized) and header stripping is rejected.
+        let nonce = Uuid::new_v4();
+        let url = format!("{endpoint}/rustfs/rpc/walk_dir?disk=d1&stream_auth=framed-v1&stream_auth_nonce={nonce}");
+        let empty_digest: [u8; 32] = Sha256::digest([]).into();
+        let eof = encode_stream_auth_eof_frame(StreamResponseAuthDomain::WalkDir, &url, &Method::GET, nonce, 0, 0, &empty_digest)
+            .expect("empty EOF");
+        let mut reader = AuthenticatedStreamReader::new(
+            Cursor::new(eof.to_vec()),
+            endpoint.clone(),
+            StreamResponseAuthDomain::WalkDir,
+            url,
+            Method::GET,
+            nonce,
+        );
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.expect("verified empty stream");
+        assert!(out.is_empty());
+
+        let variant = format!("{}/", endpoint.to_ascii_uppercase());
+        assert!(
+            should_authenticate_response_stream(&variant, &empty, false).is_err(),
+            "stripping auth header from a cryptographically pinned peer must be rejected as a downgrade"
+        );
+
+        STREAM_AUTH_PINNED_ENDPOINTS
+            .write()
+            .remove(&normalize_stream_auth_endpoint(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn stream_response_auth_unpins_on_authenticated_boot_epoch_change_and_rejects_same_epoch() {
+        use crate::cluster::rpc::client::{
+            clear_peer_replay_state_for_addr, set_peer_authenticated_boot_epoch_for_addr_for_test,
+        };
+        use crate::cluster::rpc::encode_stream_auth_eof_frame;
+        use std::io::Cursor;
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let endpoint = format!("http://rollback-epoch-{}.invalid:9000", Uuid::new_v4());
+        let empty = HeaderMap::new();
+        let epoch_v2 = Uuid::new_v4();
+        let epoch_rolled_back = Uuid::new_v4();
+
+        // Peer authenticates under epoch_v2 and proves framed stream support -> pinned to epoch_v2.
+        set_peer_authenticated_boot_epoch_for_addr_for_test(&endpoint, Some(epoch_v2));
+        let nonce = Uuid::new_v4();
+        let url = format!("{endpoint}/rustfs/rpc/read_file_stream?disk=d1&stream_auth=framed-v1&stream_auth_nonce={nonce}");
+        let empty_digest: [u8; 32] = Sha256::digest([]).into();
+        let eof = encode_stream_auth_eof_frame(
+            StreamResponseAuthDomain::ReadFileStream,
+            &url,
+            &Method::GET,
+            nonce,
+            0,
+            0,
+            &empty_digest,
+        )
+        .expect("empty EOF");
+        let mut reader = AuthenticatedStreamReader::new(
+            Cursor::new(eof.to_vec()),
+            endpoint.clone(),
+            StreamResponseAuthDomain::ReadFileStream,
+            url,
+            Method::GET,
+            nonce,
+        );
+        reader.read_to_end(&mut Vec::new()).await.expect("verified stream");
+
+        // Same boot_epoch + stripped header MUST still fail closed (MITM downgrade protection).
+        assert!(
+            should_authenticate_response_stream(&endpoint, &empty, false).is_err(),
+            "header stripping within same boot_epoch must still be rejected"
+        );
+        // Strict mode MUST reject even after boot_epoch transition.
+        set_peer_authenticated_boot_epoch_for_addr_for_test(&endpoint, Some(epoch_rolled_back));
+        assert!(
+            should_authenticate_response_stream(&endpoint, &empty, true).is_err(),
+            "strict mode must still reject unframed stream after peer restart"
+        );
+        // Non-strict mode allows unframed legacy stream once peer proves a new authenticated boot_epoch.
+        assert!(
+            !should_authenticate_response_stream(&endpoint, &empty, false)
+                .expect("authenticated peer restart should unpin stream auth in non-strict mode")
+        );
+
+        let _ = clear_peer_replay_state_for_addr(&endpoint);
+        STREAM_AUTH_PINNED_ENDPOINTS
+            .write()
+            .remove(&normalize_stream_auth_endpoint(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn put_file_capability_allows_rollback_on_authenticated_boot_epoch_change_and_rejects_same_epoch() {
+        use crate::cluster::rpc::client::{
+            clear_peer_replay_state_for_addr, set_peer_authenticated_boot_epoch_for_addr_for_test,
+        };
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let endpoint = format!("http://put-rollback-{}.invalid:9000", Uuid::new_v4());
+        let epoch_v2 = Uuid::new_v4();
+        let epoch_rolled_back = Uuid::new_v4();
+        let server_epoch = Uuid::new_v4();
+
+        set_peer_authenticated_boot_epoch_for_addr_for_test(&endpoint, Some(epoch_v2));
+        assert_eq!(
+            resolve_put_file_auth_capability(&endpoint, || async { Ok(Some(server_epoch)) })
+                .await
+                .expect("initial v1 capability"),
+            Some(server_epoch)
+        );
+
+        // Expire TTL under SAME boot_epoch -> probe returning Ok(None) (404) MUST fail closed.
+        put_file_capability_cache_entry(&endpoint).write().cached = Some(PutFileCapabilityState::V1 {
+            server_epoch,
+            peer_boot_epoch: Some(epoch_v2),
+            revalidate_after: Instant::now(),
+        });
+        assert!(
+            resolve_put_file_auth_capability(&endpoint, || async { Ok(None) })
+                .await
+                .is_err(),
+            "same-epoch downgrade to legacy put_file must be rejected"
+        );
+
+        // Peer restarts and authenticates a new boot_epoch -> rollback to legacy put_file MUST succeed.
+        set_peer_authenticated_boot_epoch_for_addr_for_test(&endpoint, Some(epoch_rolled_back));
+        assert_eq!(
+            resolve_put_file_auth_capability(&endpoint, || async { Ok(None) })
+                .await
+                .expect("authenticated peer restart should allow legacy put_file rollback"),
+            None
+        );
+
+        let _ = clear_peer_replay_state_for_addr(&endpoint);
+        PUT_FILE_CAPABILITY_CACHE.write().remove(&endpoint);
     }
 }

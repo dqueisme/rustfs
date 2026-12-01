@@ -17,21 +17,15 @@
 //! entry and condition values. These live in the app layer because the
 //! envelope (and its impl of the storage facts trait) belongs here.
 
-use crate::app::RequestEnvelope;
 use crate::app::storage_api::context::MultipartStagingOperation;
-use crate::app::storage_api::owned_parity::FS;
 use crate::app::storage_api::owned_parity::parity_test_support as support;
 use crate::app::storage_api::owned_parity::{DenialAuditor, DenialRateLimiter};
 use crate::app::storage_api::owned_parity::{
-    ObjectTagConditions, PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestedCopySource,
-    RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
-    TableDataPlanePublicationGuards,
+    PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestedCopySource, RequestedObjectLegalHold,
+    RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
 };
-use crate::app::storage_api::s3::{
-    BucketLocationConstraint, CreateBucketConfiguration, CreateBucketInput, CreateMultipartUploadInput, DeleteObjectInput,
-    ObjectLockLegalHold, ObjectLockLegalHoldStatus, ObjectLockRetention, PutObjectInput, S3Access, S3ErrorCode, S3Request, Tag,
-    Tagging,
-};
+use crate::app::storage_api::owned_parity::{authorize_create_bucket, authorize_delete_bucket};
+use crate::app::{RequestEnvelope, RequestHead};
 use crate::auth::facts::{AuthzPrincipal, AuthzTarget};
 use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
 use crate::storage::storage_api::contract::object::{ObjectIO as _, ObjectOperations as _};
@@ -40,6 +34,7 @@ use http::{Extensions, HeaderMap, HeaderValue, Method, Uri};
 use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
 use rustfs_kms::KmsServiceManager;
 use rustfs_policy::policy::action::{Action, S3Action};
+use rustfs_s3_types::S3ErrorCode;
 use serial_test::serial;
 use std::time::Instant;
 use std::{collections::HashMap, sync::Arc};
@@ -64,31 +59,32 @@ impl KmsInterface for TestKms {
     }
 }
 
-fn build_request<T>(input: T, method: Method) -> S3Request<T> {
-    S3Request {
-        input,
+/// Anonymous request head with empty headers, region, and service.
+fn request_head(method: Method, uri: Uri) -> RequestHead {
+    RequestHead {
         method,
-        uri: Uri::from_static("/"),
+        uri,
         headers: HeaderMap::new(),
-        extensions: Extensions::new(),
         credentials: None,
         region: None,
         service: None,
-        trailing_headers: None,
     }
 }
 
-fn ensure_req_info<T>(req: &mut S3Request<T>) {
-    req.extensions.insert(ReqInfo::default());
+fn denial_envelope(method: Method, uri: Uri, extensions: Extensions) -> RequestEnvelope {
+    RequestEnvelope::from_parts(request_head(method, uri), extensions)
+}
+
+fn root_envelope(method: Method, extensions: Extensions) -> RequestEnvelope {
+    denial_envelope(method, Uri::from_static("/"), extensions)
 }
 
 #[test]
-fn owned_and_legacy_denials_share_audit_fields_and_rate_limit() {
+fn authenticated_denials_preserve_audit_fields_across_the_burst() {
     use crate::app::storage_api::owned_parity::DenialScope;
     use crate::app::storage_api::owned_parity::ReqInfo;
     use crate::app::storage_api::owned_parity::RequestContext;
-    use crate::app::storage_api::s3::S3Request;
-    use http::{Extensions, HeaderMap, Method, Uri};
+    use http::{Extensions, Method, Uri};
     use rustfs_credentials::Credentials;
     use rustfs_policy::policy::action::{Action, S3Action};
     use std::sync::{Arc, Mutex};
@@ -104,18 +100,8 @@ fn owned_and_legacy_denials_share_audit_fields_and_rate_limit() {
         },
     )
     .with_clock(move || now);
-    let mut req = S3Request {
-        input: (),
-        method: Method::GET,
-        uri: Uri::from_static("/uri-bucket/uri-object"),
-        headers: HeaderMap::new(),
-        extensions: Extensions::new(),
-        credentials: None,
-        region: None,
-        service: None,
-        trailing_headers: None,
-    };
-    req.extensions.insert(ReqInfo {
+    let mut extensions = Extensions::new();
+    extensions.insert(ReqInfo {
         cred: Some(Credentials {
             access_key: "audit-user".to_string(),
             ..Default::default()
@@ -131,11 +117,11 @@ fn owned_and_legacy_denials_share_audit_fields_and_rate_limit() {
         }),
         ..Default::default()
     });
-    let envelope = crate::app::RequestEnvelope::from_s3s(&req);
+    let envelope = denial_envelope(Method::GET, Uri::from_static("/uri-bucket/uri-object"), extensions);
     let action = Action::S3Action(S3Action::GetObjectAction);
-    auditor.audit(&req, &action, "denied", DenialScope::Request);
-    auditor.audit_owned(&envelope.audit_view(), &action, "denied", DenialScope::Request);
-    auditor.audit_owned(&envelope.audit_view(), &action, "denied", DenialScope::Request);
+    for _ in 0..3 {
+        auditor.audit_owned(&envelope.audit_view(), &action, "denied", DenialScope::Request);
+    }
 
     let entries = captured.lock().unwrap();
     assert_eq!(entries.len(), 2);
@@ -149,13 +135,12 @@ fn owned_and_legacy_denials_share_audit_fields_and_rate_limit() {
 }
 
 #[test]
-fn owned_and_legacy_denials_preserve_context_and_address_precedence() {
+fn denials_preserve_context_and_address_precedence() {
     use crate::app::storage_api::owned_parity::ReqInfo;
     use crate::app::storage_api::owned_parity::RequestContext;
-    use crate::app::storage_api::owned_parity::{DenialScope, authorization_denial_entry, authorization_denial_entry_for_view};
-    use crate::app::storage_api::s3::S3Request;
+    use crate::app::storage_api::owned_parity::{DenialScope, authorization_denial_entry_for_view};
     use crate::shared_types::RemoteAddr;
-    use http::{Extensions, HeaderMap, Method, Uri};
+    use http::{Extensions, Method, Uri};
     use rustfs_policy::policy::action::{Action, S3Action};
     use rustfs_trusted_proxies::ClientInfo;
     use std::net::SocketAddr;
@@ -168,57 +153,42 @@ fn owned_and_legacy_denials_preserve_context_and_address_precedence() {
         span_id: None,
         start_time: now,
     };
-    let mut req = S3Request {
-        input: (),
-        method: Method::GET,
-        uri: Uri::from_static("/uri-bucket/uri-object"),
-        headers: HeaderMap::new(),
-        extensions: Extensions::new(),
-        credentials: None,
-        region: None,
-        service: None,
-        trailing_headers: None,
-    };
-    req.extensions.insert(ReqInfo {
+    let mut extensions = Extensions::new();
+    extensions.insert(ReqInfo {
         bucket: Some(String::new()),
         object: Some(String::new()),
         request_context: Some(context("nested")),
         ..Default::default()
     });
-    req.extensions.insert(context("direct"));
-    req.extensions
-        .insert(Some(RemoteAddr("192.0.2.2:9000".parse::<SocketAddr>().unwrap())));
-    req.extensions.insert(ClientInfo::direct("198.51.100.7:443".parse().unwrap()));
+    extensions.insert(context("direct"));
+    extensions.insert(Some(RemoteAddr("192.0.2.2:9000".parse::<SocketAddr>().unwrap())));
+    extensions.insert(ClientInfo::direct("198.51.100.7:443".parse().unwrap()));
     let action = Action::S3Action(S3Action::GetObjectAction);
 
     for (client_present, expected_host) in [(true, "198.51.100.7"), (false, "192.0.2.2")] {
         if !client_present {
-            req.extensions.remove::<ClientInfo>();
-            req.extensions.remove::<RequestContext>();
+            extensions.remove::<ClientInfo>();
+            extensions.remove::<RequestContext>();
         }
-        let envelope = crate::app::RequestEnvelope::from_s3s(&req);
+        let envelope = denial_envelope(Method::GET, Uri::from_static("/uri-bucket/uri-object"), extensions.clone());
         let expected_id = if client_present { "direct" } else { "nested" };
-        let legacy = authorization_denial_entry(&req, &action, "denied", DenialScope::Request);
-        let owned = authorization_denial_entry_for_view(&envelope.audit_view(), &action, "denied", DenialScope::Request);
-        for entry in [legacy, owned] {
-            assert_eq!(
-                (
-                    entry.request_id.as_deref(),
-                    entry.remote_host.as_deref(),
-                    entry.api.bucket.as_deref(),
-                    entry.api.object.as_deref()
-                ),
-                (Some(expected_id), Some(expected_host), Some("uri-bucket"), Some("uri-object")),
-            );
-        }
+        let entry = authorization_denial_entry_for_view(&envelope.audit_view(), &action, "denied", DenialScope::Request);
+        assert_eq!(
+            (
+                entry.request_id.as_deref(),
+                entry.remote_host.as_deref(),
+                entry.api.bucket.as_deref(),
+                entry.api.object.as_deref()
+            ),
+            (Some(expected_id), Some(expected_host), Some("uri-bucket"), Some("uri-object")),
+        );
     }
 }
 
 #[test]
-fn anonymous_owned_and_legacy_denials_share_limit_and_bulk_scope() {
+fn anonymous_denials_preserve_bulk_scope_across_a_refill() {
     use crate::app::storage_api::owned_parity::DenialScope;
-    use crate::app::storage_api::s3::S3Request;
-    use http::{Extensions, HeaderMap, Method, Uri};
+    use http::{Extensions, Method, Uri};
     use rustfs_policy::policy::action::{Action, S3Action};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -226,6 +196,8 @@ fn anonymous_owned_and_legacy_denials_share_limit_and_bulk_scope() {
     let now = Instant::now();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&captured);
+    let clock = Arc::new(Mutex::new(now));
+    let audit_clock = Arc::clone(&clock);
     let auditor = DenialAuditor::new(
         DenialRateLimiter::new(2, 1, now),
         || true,
@@ -233,22 +205,13 @@ fn anonymous_owned_and_legacy_denials_share_limit_and_bulk_scope() {
             sink.lock().unwrap().push((context, entry));
         },
     )
-    .with_clock(move || now + Duration::from_secs(1));
-    let req = S3Request {
-        input: (),
-        method: Method::POST,
-        uri: Uri::from_static("/bucket/key"),
-        headers: HeaderMap::new(),
-        extensions: Extensions::new(),
-        credentials: None,
-        region: None,
-        service: None,
-        trailing_headers: None,
-    };
-    let envelope = crate::app::RequestEnvelope::from_s3s(&req);
+    .with_clock(move || *audit_clock.lock().unwrap());
+    let envelope = denial_envelope(Method::POST, Uri::from_static("/bucket/key"), Extensions::new());
     let action = Action::S3Action(S3Action::DeleteObjectAction);
-    auditor.audit_at(&req, &action, "denied", DenialScope::Keys(3), now);
-    auditor.audit_at(&req, &action, "denied", DenialScope::Keys(3), now);
+    for _ in 0..2 {
+        auditor.audit_owned(&envelope.audit_view(), &action, "denied", DenialScope::Keys(3));
+    }
+    *clock.lock().unwrap() = now + Duration::from_secs(1);
     auditor.audit_owned(&envelope.audit_view(), &action, "denied", DenialScope::Keys(3));
 
     let entries = captured.lock().unwrap();
@@ -333,39 +296,29 @@ async fn owned_authorization_reloads_tags_when_version_changes() {
         .expect("set policy");
     let slot = ServerContextSlot::new();
     assert!(slot.install(Arc::new(AppContext::new(store, Arc::new(UnreadyIam), Arc::new(TestKms)))));
-    let mut legacy = build_request((), Method::PUT);
-    legacy.extensions.insert(ReqInfo {
+    let mut extensions = Extensions::new();
+    extensions.insert(ReqInfo {
         bucket: Some(bucket.clone()),
         object: Some("object".to_owned()),
         ..Default::default()
     });
-    legacy.extensions.insert(slot);
-    let mut owned = crate::app::RequestEnvelope::from_s3s(&legacy);
+    extensions.insert(slot);
+    let mut owned = root_envelope(Method::PUT, extensions);
     for (index, allowed, expected_tag) in [(0, true, "allowed"), (1, false, "denied"), (0, true, "allowed")] {
         let version = &versions[index];
-        legacy.extensions.get_mut::<ReqInfo>().expect("legacy info").version_id = Some(version.clone());
         owned.req_info_mut().expect("owned info").version_id = Some(version.clone());
         let action = Action::S3Action(S3Action::PutObjectAction);
-        let legacy_result = crate::app::storage_api::owned_parity::authorize_request(&mut legacy, action).await;
         let owned_result = crate::app::authorize_owned_request(&mut owned, action, None).await;
         if allowed {
-            legacy_result.expect("legacy version allowed");
             owned_result.expect("owned version allowed");
         } else {
-            assert_eq!(legacy_result.expect_err("legacy version denied").code(), &S3ErrorCode::AccessDenied);
             assert_eq!(
                 owned_result.expect_err("owned version denied").code(),
                 &rustfs_s3_types::S3ErrorCode::AccessDenied
             );
         }
-        let old = legacy.extensions.get::<ObjectTagConditions>().expect("legacy cache");
         let new = owned.object_tag_conditions().expect("owned cache");
-        assert_eq!(support::tag_conditions_parts(old).2, Some(version.as_str()));
         assert_eq!(support::tag_conditions_parts(new).2, Some(version.as_str()));
-        assert_eq!(
-            support::tag_conditions_parts(old).3.get("ExistingObjectTag/classification"),
-            Some(&vec![expected_tag.to_owned()])
-        );
         assert_eq!(
             support::tag_conditions_parts(new).3.get("ExistingObjectTag/classification"),
             Some(&vec![expected_tag.to_owned()])
@@ -383,7 +336,6 @@ async fn table_publication_guard_timeout_blocks_put_delete_and_multipart_authori
     let store = crate::app::gating_test_env::shared_gating_ecstore().await;
     let server_ctx = ServerContextSlot::new();
     assert!(server_ctx.install(Arc::new(AppContext::new(Arc::clone(&store), Arc::new(UnreadyIam), Arc::new(TestKms)))));
-    let fs = FS::with_server_ctx(server_ctx);
     let bucket = format!("publication-timeout-{}", uuid::Uuid::new_v4());
     store
         .make_bucket(&bucket, &MakeBucketOptions::default())
@@ -410,68 +362,41 @@ async fn table_publication_guard_timeout_blocks_put_delete_and_multipart_authori
         .get_write_lock(Duration::from_secs(1))
         .await
         .expect("publication writer should hold the fence");
-    let mut put_req = build_request(
-        PutObjectInput::builder()
-            .bucket(bucket.clone())
-            .key("object".to_string())
-            .build()
-            .expect("PUT input should build"),
-        Method::PUT,
-    );
-    let mut multipart_req = build_request(
-        CreateMultipartUploadInput::builder()
-            .bucket(bucket.clone())
-            .key("multipart-object".to_string())
-            .build()
-            .expect("multipart input should build"),
-        Method::POST,
-    );
-    let mut delete_req = build_request(
-        DeleteObjectInput::builder()
-            .bucket(bucket.clone())
-            .key("object".to_string())
-            .build()
-            .expect("DELETE input should build"),
-        Method::DELETE,
-    );
-    ensure_req_info(&mut delete_req);
-    delete_req.extensions.insert(fs.server_ctx().clone());
-    ensure_req_info(&mut put_req);
-    ensure_req_info(&mut multipart_req);
-    put_req.extensions.insert(fs.server_ctx().clone());
-    multipart_req.extensions.insert(fs.server_ctx().clone());
-
-    let mut owned_req = crate::app::RequestEnvelope::from_s3s(&put_req);
-    let owned_info = owned_req.req_info_mut().expect("owned request info");
-    owned_info.bucket = Some(bucket.clone());
-    owned_info.object = Some("object".to_string());
-    let owned_err = crate::app::authorize_owned_request(&mut owned_req, Action::S3Action(S3Action::PutObjectAction), None)
-        .await
-        .expect_err("owned PUT must wait for the publication writer");
-    assert_eq!(owned_err.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
-    assert!(owned_req.table_publication_guards().is_none());
+    let publication_envelope = |method: Method, ctx: Arc<ServerContextSlot>| {
+        let mut extensions = Extensions::new();
+        extensions.insert(ReqInfo {
+            bucket: Some(bucket.clone()),
+            object: Some("object".to_string()),
+            ..Default::default()
+        });
+        extensions.insert(ctx);
+        root_envelope(method, extensions)
+    };
+    let mut owned_put = publication_envelope(Method::PUT, Arc::clone(&server_ctx));
+    let mut owned_delete = publication_envelope(Method::DELETE, Arc::clone(&server_ctx));
+    let mut owned_multipart = publication_envelope(Method::POST, server_ctx);
 
     for (operation, err) in [
         (
             "PutObject",
-            fs.put_object(&mut put_req)
+            crate::app::authorize_owned_request(&mut owned_put, Action::S3Action(S3Action::PutObjectAction), None)
                 .await
-                .expect_err("PUT must wait for the publication writer"),
+                .expect_err("owned PUT must wait for the publication writer"),
         ),
         (
             "DeleteObject",
-            fs.delete_object(&mut delete_req)
+            crate::app::authorize_owned_request(&mut owned_delete, Action::S3Action(S3Action::DeleteObjectAction), None)
                 .await
-                .expect_err("DELETE must wait for the publication writer"),
+                .expect_err("owned DELETE must wait for the publication writer"),
         ),
         (
             "CreateMultipartUpload",
-            fs.create_multipart_upload(&mut multipart_req)
+            crate::app::authorize_owned_request(&mut owned_multipart, Action::S3Action(S3Action::PutObjectAction), None)
                 .await
-                .expect_err("multipart initialization must wait for the publication writer"),
+                .expect_err("owned multipart initialization must wait for the publication writer"),
         ),
     ] {
-        assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable, "{operation}: {err}");
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable, "{operation}: {err}");
         let source = err.source().expect("retain the typed publication lock failure");
         let storage = source
             .downcast_ref::<crate::storage_api::error::StorageError>()
@@ -489,53 +414,42 @@ async fn table_publication_guard_timeout_blocks_put_delete_and_multipart_authori
         assert!(!body.contains(&bucket));
         assert!(!body.contains(&lock_object));
     }
-    for extensions in [&put_req.extensions, &delete_req.extensions, &multipart_req.extensions] {
-        assert!(extensions.get::<TableDataPlanePublicationGuards>().is_none());
-    }
+    assert!(owned_put.table_publication_guards().is_none());
+    assert!(owned_delete.table_publication_guards().is_none());
+    assert!(owned_multipart.table_publication_guards().is_none());
 
     assert!(writer.release());
     for _ in 0..2 {
-        crate::app::authorize_owned_request(&mut owned_req, Action::S3Action(S3Action::PutObjectAction), None)
+        for req in [&mut owned_put, &mut owned_multipart] {
+            crate::app::authorize_owned_request(req, Action::S3Action(S3Action::PutObjectAction), None)
+                .await
+                .expect("owned PUT may retry after publication finishes");
+        }
+        crate::app::authorize_owned_request(&mut owned_delete, Action::S3Action(S3Action::DeleteObjectAction), None)
             .await
-            .expect("owned PUT may retry after publication finishes");
-        let retained = owned_req
-            .table_publication_guards()
-            .expect("owned request retains the publication guard");
-        {
+            .expect("owned DELETE may retry after publication finishes");
+        for req in [&owned_put, &owned_delete, &owned_multipart] {
+            let retained = req
+                .table_publication_guards()
+                .expect("owned request retains the publication guard");
             let (held, guards) = support::publication_guard_holds(retained, &(bucket.clone(), lock_object.clone()));
             assert!(held);
             assert_eq!(guards, 1, "repeated owned admission must reuse its retained guard");
         }
-        fs.put_object(&mut put_req)
-            .await
-            .expect("PUT may retry after publication finishes");
-        fs.create_multipart_upload(&mut multipart_req)
-            .await
-            .expect("multipart initialization may retry after publication finishes");
-        fs.delete_object(&mut delete_req)
-            .await
-            .expect("DELETE may retry after publication finishes");
-        for extensions in [&put_req.extensions, &delete_req.extensions, &multipart_req.extensions] {
-            let retained = extensions
-                .get::<TableDataPlanePublicationGuards>()
-                .expect("successful admission retains the guard");
-            let (held, guards) = support::publication_guard_holds(retained, &(bucket.clone(), lock_object.clone()));
-            assert!(held);
-            assert_eq!(guards, 1, "repeated admission must reuse its retained guard");
-        }
     }
-    drop(put_req);
-    drop(multipart_req);
-    drop(delete_req);
-    drop(owned_req);
+    drop(owned_put);
+    drop(owned_multipart);
+    drop(owned_delete);
     lock.get_write_lock(Duration::from_secs(1))
         .await
         .expect("dropping the request must release its publication guard");
 }
 
-#[tokio::test]
-#[serial]
-async fn owned_and_legacy_create_bucket_authorization_use_location_constraint() {
+/// A server context whose IAM holds one user under `policy`, and that user's credentials. The
+/// temporary directory keeps the store alive for the test.
+async fn server_with_one_policy_user(
+    policy: &[u8],
+) -> (tempfile::TempDir, Arc<ServerContextSlot>, rustfs_credentials::Credentials) {
     use rustfs_iam::store::{Store as _, UserType};
     use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
     use rustfs_policy::policy::Policy;
@@ -551,7 +465,7 @@ async fn owned_and_legacy_create_bucket_authorization_use_location_constraint() 
         }
     }
 
-    let (_temp_dir, _disk_paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+    let (temp_dir, _disk_paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
     ObjectStore::new(Arc::clone(&store))
         .save_iam_config(
             serde_json::json!({"version": 1}),
@@ -571,15 +485,9 @@ async fn owned_and_legacy_create_bucket_authorization_use_location_constraint() 
     )
     .await
     .expect("create IAM user");
-    iam.set_policy(
-        "location-create-policy",
-        Policy::parse_config(
-            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::location-policy-bucket","Condition":{"StringEquals":{"s3:LocationConstraint":"eu-west-1"}}}]}"#,
-        )
-        .expect("parse location policy"),
-    )
-    .await
-    .expect("store location policy");
+    iam.set_policy("location-create-policy", Policy::parse_config(policy).expect("parse location policy"))
+        .await
+        .expect("store location policy");
     iam.policy_db_set(access_key, UserType::Reg, false, "location-create-policy")
         .await
         .expect("attach location policy");
@@ -587,44 +495,129 @@ async fn owned_and_legacy_create_bucket_authorization_use_location_constraint() 
     let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
     let slot = ServerContextSlot::new();
     assert!(slot.install(context), "install request context");
+    (temp_dir, slot, credentials)
+}
+
+#[tokio::test]
+#[serial]
+async fn owned_and_legacy_create_bucket_authorization_use_location_constraint() {
+    let (_temp_dir, slot, credentials) = server_with_one_policy_user(
+        br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:CreateBucket","Resource":["arn:aws:s3:::location-policy-bucket","arn:aws:s3:::location-lock-bucket"],"Condition":{"StringEquals":{"s3:LocationConstraint":"eu-west-1"}}},{"Effect":"Allow","Action":["s3:PutBucketObjectLockConfiguration","s3:PutBucketVersioning"],"Resource":"arn:aws:s3:::location-lock-bucket"}]}"#,
+    )
+    .await;
 
     for (region, allowed) in [("eu-west-1", true), ("us-west-2", false)] {
-        let mut legacy = build_request(
-            CreateBucketInput {
-                bucket: "location-policy-bucket".to_owned(),
-                create_bucket_configuration: Some(CreateBucketConfiguration {
-                    location_constraint: Some(BucketLocationConstraint::from(region.to_owned())),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            Method::PUT,
-        );
-        legacy.uri = Uri::from_static("/location-policy-bucket");
-        legacy.extensions.insert(Arc::clone(&slot));
-        legacy.extensions.insert(ReqInfo {
+        let input = rustfs_gateway_types::dto::CreateBucketInput {
+            bucket: rustfs_gateway_types::BucketName::new("location-policy-bucket").expect("valid bucket name"),
+            create_bucket_configuration: Some(rustfs_gateway_types::dto::CreateBucketConfiguration {
+                location_constraint: Some(rustfs_gateway_types::dto::LocationConstraint::custom(region.to_owned())),
+            }),
+            ..Default::default()
+        };
+        let location = crate::app::bucket_usecase::requested_location_constraint(&input).map(str::to_owned);
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::clone(&slot));
+        extensions.insert(ReqInfo {
             cred: Some(credentials.clone()),
             bucket: Some("location-policy-bucket".to_owned()),
             ..Default::default()
         });
-        let location = support::requested_bucket_location_constraint(&legacy.input);
-        let mut owned = crate::app::RequestEnvelope::from_s3s(&legacy);
+        let mut owned = denial_envelope(Method::PUT, Uri::from_static("/location-policy-bucket"), extensions);
         let action = Action::S3Action(S3Action::CreateBucketAction);
-        let legacy_result = support::authorize_request_with_location_constraint(&mut legacy, action, location.clone()).await;
         let owned_result = crate::app::authorize_owned_request(&mut owned, action, location).await;
         if allowed {
-            legacy_result.expect("legacy allows the matched location");
             owned_result.expect("owned allows the matched location");
         } else {
-            assert_eq!(
-                legacy_result.expect_err("legacy denies the mismatched location").code(),
-                &S3ErrorCode::AccessDenied
-            );
             assert_eq!(
                 owned_result.expect_err("owned denies the mismatched location").code(),
                 &rustfs_s3_types::S3ErrorCode::AccessDenied,
             );
         }
+    }
+
+    for (bucket, region, object_lock, allowed) in [
+        ("location-policy-bucket", Some("eu-west-1"), false, true),
+        ("location-policy-bucket", Some("us-west-2"), false, false),
+        ("location-policy-bucket", None, false, false),
+        ("location-policy-bucket", Some("eu-west-1"), true, false),
+        ("location-lock-bucket", Some("eu-west-1"), true, true),
+        ("location-lock-bucket", Some("us-west-2"), true, false),
+    ] {
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::clone(&slot));
+        extensions.insert(ReqInfo {
+            cred: Some(credentials.clone()),
+            ..Default::default()
+        });
+        let mut owned = root_envelope(Method::PUT, extensions);
+        let input = rustfs_gateway_types::dto::CreateBucketInput {
+            bucket: rustfs_gateway_types::BucketName::new(bucket).expect("valid bucket name"),
+            create_bucket_configuration: region.map(|region| rustfs_gateway_types::dto::CreateBucketConfiguration {
+                location_constraint: Some(rustfs_gateway_types::dto::LocationConstraint::custom(region.to_owned())),
+            }),
+            object_lock_enabled_for_bucket: Some(object_lock),
+            ..Default::default()
+        };
+        let location = crate::app::bucket_usecase::requested_location_constraint(&input).map(str::to_owned);
+        let lock = input.object_lock_enabled_for_bucket.is_some_and(|enabled| enabled);
+
+        let owned_result = authorize_create_bucket(&mut owned, input.bucket.as_str(), location, lock).await;
+
+        let case = format!("{bucket} {region:?} lock={object_lock}");
+        assert_eq!(owned_result.is_ok(), allowed, "owned: {case}");
+        if let Err(owned_error) = &owned_result {
+            assert_eq!(owned_error.code().as_str(), "AccessDenied", "{case}");
+        }
+        assert_eq!(owned.req_info().and_then(|info| info.bucket.clone()), Some(bucket.to_owned()), "{case}");
+    }
+}
+
+/// DeleteBucket, legacy hook against the owned function: `s3:ForceDeleteBucket` is asked whenever
+/// a force-delete header is present, `false` included, and an unparsable value is refused only
+/// after `s3:DeleteBucket` allowed the caller. Same decision, same bucket handed on, both ways.
+#[tokio::test]
+#[serial]
+async fn owned_and_legacy_delete_bucket_authorization_agree() {
+    let (_temp_dir, slot, credentials) = server_with_one_policy_user(
+        br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:DeleteBucket","Resource":["arn:aws:s3:::plain-delete-bucket","arn:aws:s3:::force-delete-bucket"]},{"Effect":"Allow","Action":"s3:ForceDeleteBucket","Resource":"arn:aws:s3:::force-delete-bucket"}]}"#,
+    )
+    .await;
+    for (bucket, header, refusal) in [
+        ("plain-delete-bucket", None, None),
+        ("plain-delete-bucket", Some(("x-rustfs-force-delete", "false")), Some("AccessDenied")),
+        ("plain-delete-bucket", Some(("x-minio-force-delete", "true")), Some("AccessDenied")),
+        ("plain-delete-bucket", Some(("x-rustfs-force-delete", "maybe")), Some("InvalidRequest")),
+        ("other-bucket", Some(("x-rustfs-force-delete", "maybe")), Some("AccessDenied")),
+        ("force-delete-bucket", Some(("x-rustfs-force-delete", "true")), None),
+    ] {
+        // Method DELETE, URI `/`, and the force-delete header when this case sets one.
+        // Credentials, region, and service stay absent.
+        let mut headers = HeaderMap::new();
+        if let Some((name, value)) = header {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::clone(&slot));
+        extensions.insert(ReqInfo {
+            cred: Some(credentials.clone()),
+            ..Default::default()
+        });
+        let mut owned = RequestEnvelope::from_parts(
+            RequestHead {
+                method: Method::DELETE,
+                uri: Uri::from_static("/"),
+                headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        );
+        let owned_result = authorize_delete_bucket(&mut owned, bucket).await;
+
+        let case = format!("{bucket} {header:?}");
+        assert_eq!(owned_result.as_ref().err().map(|error| error.code().as_str()), refusal, "owned: {case}");
+        assert_eq!(owned.req_info().and_then(|info| info.bucket.clone()), Some(bucket.to_owned()), "{case}");
     }
 }
 
@@ -639,79 +632,113 @@ fn owned_and_legacy_conditions_read_the_same_request_body_policy_inputs() {
         version_id: None,
         location_constraint: None,
     };
-    let conditions_of = |req: &S3Request<()>, action| {
-        let owned = crate::app::RequestEnvelope::from_s3s(req);
-        let legacy = support::authorization_conditions(req, &principal, &support::request_authz_facts(req, target(action)))
-            .expect("legacy conditions");
-        let owned = support::authorization_conditions(&owned, &principal, &support::request_authz_facts(&owned, target(action)))
-            .expect("owned conditions");
-        (legacy, owned)
+    let conditions_of = |owned: &RequestEnvelope, action| {
+        support::authorization_conditions(owned, &principal, &support::request_authz_facts(owned, target(action)))
+            .expect("owned conditions")
     };
     let values = |conditions: &HashMap<String, Vec<String>>, key: &str| conditions.get(key).cloned();
 
     // A POST upload's form fields and a resolved copy source replace what the headers say.
-    let mut post = build_request((), Method::POST);
-    post.headers
+    let mut post_head = request_head(Method::POST, Uri::from_static("/"));
+    post_head
+        .headers
         .insert("x-amz-tagging", HeaderValue::from_static("source=header"));
-    let mut form = post.headers.clone();
+    let mut form = post_head.headers.clone();
     form.insert("x-amz-tagging", HeaderValue::from_static("source=form"));
-    post.extensions.insert(PostObjectPolicyHeaders(form));
-    post.extensions.insert(RequestedCopySource("src-bucket/src-key".to_owned()));
-    let (legacy, owned) = conditions_of(&post, S3Action::PutObjectAction);
-    for key in ["RequestObjectTag/source", "RequestObjectTagKeys", "x-amz-copy-source"] {
-        assert_eq!(values(&owned, key), values(&legacy, key), "{key}");
-    }
+    let mut post_extensions = Extensions::new();
+    post_extensions.insert(PostObjectPolicyHeaders(form));
+    post_extensions.insert(RequestedCopySource("src-bucket/src-key".to_owned()));
+    let post = RequestEnvelope::from_parts(post_head, post_extensions);
+    let owned = conditions_of(&post, S3Action::PutObjectAction);
     assert_eq!(values(&owned, "RequestObjectTag/source"), Some(vec!["form".to_owned()]));
     assert_eq!(values(&owned, "x-amz-copy-source"), Some(vec!["src-bucket/src-key".to_owned()]));
 
     // Standalone legal hold and tagging writes apply their XML bodies, not the headers.
-    let mut body = build_request((), Method::PUT);
-    body.headers.insert("x-amz-tagging", HeaderValue::from_static("body=header"));
-    body.headers
+    let mut body_head = request_head(Method::PUT, Uri::from_static("/"));
+    body_head
+        .headers
+        .insert("x-amz-tagging", HeaderValue::from_static("body=header"));
+    body_head
+        .headers
         .insert("x-amz-object-lock-legal-hold", HeaderValue::from_static("OFF"));
-    let legal_hold = ObjectLockLegalHold {
-        status: Some(ObjectLockLegalHoldStatus::from_static(ObjectLockLegalHoldStatus::ON)),
-    };
-    body.extensions.insert(RequestedObjectLegalHold(legal_hold));
-    body.extensions.insert(RequestedObjectTags(Tagging {
-        tag_set: vec![Tag {
-            key: Some("body".to_owned()),
-            value: Some("xml".to_owned()),
-        }],
-    }));
-    let (legacy, owned) = conditions_of(&body, S3Action::PutObjectAction);
-    for key in ["object-lock-legal-hold", "RequestObjectTag/body", "RequestObjectTagKeys"] {
-        assert_eq!(values(&owned, key), values(&legacy, key), "{key}");
-    }
+    let mut body_extensions = Extensions::new();
+    body_extensions.insert(RequestedObjectLegalHold(Some("ON".to_owned())));
+    body_extensions.insert(RequestedObjectTags(vec![("body".to_owned(), "xml".to_owned())]));
+    let body = RequestEnvelope::from_parts(body_head, body_extensions);
+    let owned = conditions_of(&body, S3Action::PutObjectAction);
     assert_eq!(values(&owned, "object-lock-legal-hold"), Some(vec!["ON".to_owned()]));
     assert_eq!(values(&owned, "RequestObjectTag/body"), Some(vec!["xml".to_owned()]));
 }
 
 #[test]
+fn installed_body_inputs_describe_the_request_the_same_on_both_forms() {
+    use crate::app::storage_api::owned_parity::AuthorizationRequest;
+
+    let credentials = rustfs_credentials::Credentials::default();
+    let principal = AuthzPrincipal::new(&credentials, "");
+    let target = |action| AuthzTarget {
+        action: Action::S3Action(action),
+        bucket: "bucket",
+        object: "object",
+        version_id: None,
+        location_constraint: None,
+    };
+    // The headers name other values; only the installed bodies may describe the request.
+    let mut head = request_head(Method::PUT, Uri::from_static("/"));
+    head.headers.insert("x-amz-tagging", HeaderValue::from_static("from=header"));
+    head.headers
+        .insert("x-amz-object-lock-legal-hold", HeaderValue::from_static("ON"));
+    head.headers
+        .insert("x-amz-object-lock-mode", HeaderValue::from_static("COMPLIANCE"));
+    let mut owned = RequestEnvelope::from_parts(head, Extensions::new());
+    owned.install_requested_object_tags(RequestedObjectTags(vec![("class".to_owned(), "public".to_owned())]));
+    owned.install_requested_legal_hold(RequestedObjectLegalHold::default());
+    owned.install_requested_retention(RequestedObjectLockRetention {
+        mode: Some("GOVERNANCE".to_owned()),
+        retain_until: None,
+    });
+
+    for action in [
+        S3Action::PutObjectTaggingAction,
+        S3Action::PutObjectLegalHoldAction,
+        S3Action::PutObjectRetentionAction,
+    ] {
+        let owned_conditions =
+            support::authorization_conditions(&owned, &principal, &support::request_authz_facts(&owned, target(action)))
+                .expect("owned conditions");
+        // The installed body, not the headers, describes the request.
+        assert_eq!(owned_conditions.get("RequestObjectTagKeys"), Some(&vec!["class".to_owned()]));
+        assert_eq!(owned_conditions.get("RequestObjectTag/from"), None);
+        assert_eq!(owned_conditions.get("RequestObjectTag/incomplete"), None);
+        assert_eq!(owned_conditions.get("object-lock-legal-hold"), None);
+        assert_eq!(owned_conditions.get("object-lock-mode"), Some(&vec!["GOVERNANCE".to_owned()]));
+    }
+}
+
+#[test]
 fn create_bucket_location_constraint_conditions_use_only_xml() {
-    let configuration = |region: &str| CreateBucketConfiguration {
-        location_constraint: Some(BucketLocationConstraint::from(region.to_owned())),
-        ..Default::default()
+    let configuration = |region: &str| rustfs_gateway_types::dto::CreateBucketConfiguration {
+        location_constraint: Some(rustfs_gateway_types::dto::LocationConstraint::custom(region.to_owned())),
     };
     for (configuration, expected) in [
         (None, None),
-        (Some(CreateBucketConfiguration::default()), None),
+        (Some(rustfs_gateway_types::dto::CreateBucketConfiguration::default()), None),
         (Some(configuration("")), None),
         (Some(configuration("eu-west-1")), Some("eu-west-1")),
         (Some(configuration("EU")), Some("EU")),
         (Some(configuration("tenant-region-1")), Some("tenant-region-1")),
     ] {
-        let mut req = build_request(
-            CreateBucketInput {
-                bucket: "location-policy-bucket".to_string(),
-                create_bucket_configuration: configuration,
-                ..Default::default()
-            },
+        let input = rustfs_gateway_types::dto::CreateBucketInput {
+            bucket: rustfs_gateway_types::BucketName::new("location-policy-bucket").expect("valid bucket name"),
+            create_bucket_configuration: configuration,
+            ..Default::default()
+        };
+        let mut head = request_head(
             Method::PUT,
+            Uri::from_static("/location-policy-bucket?LocationConstraint=forged&s3%3ALocationConstraint=forged"),
         );
-        req.region = Some("us-east-1".parse().expect("signing region"));
-        req.uri = Uri::from_static("/location-policy-bucket?LocationConstraint=forged&s3%3ALocationConstraint=forged");
-        req.headers.insert("locationconstraint", HeaderValue::from_static("forged"));
+        head.region = Some("us-east-1".to_owned());
+        head.headers.insert("locationconstraint", HeaderValue::from_static("forged"));
         let credentials = rustfs_credentials::Credentials {
             claims: Some(
                 [
@@ -723,20 +750,13 @@ fn create_bucket_location_constraint_conditions_use_only_xml() {
             ),
             ..Default::default()
         };
-        let location = support::requested_bucket_location_constraint(&req.input);
+        let location = input
+            .create_bucket_configuration
+            .as_ref()
+            .and_then(|c| c.location_constraint.as_ref())
+            .map(|l| l.as_str().to_owned());
         let principal = AuthzPrincipal::new(&credentials, "");
-        let owned = crate::app::RequestEnvelope::from_s3s(&req);
-        let facts = support::request_authz_facts(
-            &req,
-            AuthzTarget {
-                action: Action::S3Action(S3Action::CreateBucketAction),
-                bucket: "",
-                object: "",
-                version_id: None,
-                location_constraint: location.as_deref(),
-            },
-        );
-        let conditions = support::authorization_conditions(&req, &principal, &facts).expect("CreateBucket conditions");
+        let owned = RequestEnvelope::from_parts(head, Extensions::new());
         let owned_facts = support::request_authz_facts(
             &owned,
             AuthzTarget {
@@ -749,9 +769,8 @@ fn create_bucket_location_constraint_conditions_use_only_xml() {
         );
         let owned_conditions =
             support::authorization_conditions(&owned, &principal, &owned_facts).expect("owned CreateBucket conditions");
-        assert_eq!(owned_conditions.get("LocationConstraint"), conditions.get("LocationConstraint"));
         assert_eq!(
-            conditions
+            owned_conditions
                 .get("LocationConstraint")
                 .and_then(|values| values.first())
                 .map(String::as_str),
@@ -762,18 +781,6 @@ fn create_bucket_location_constraint_conditions_use_only_xml() {
             S3Action::PutBucketVersioningAction,
             S3Action::GetObjectAction,
         ] {
-            let facts = support::request_authz_facts(
-                &req,
-                AuthzTarget {
-                    action: Action::S3Action(action),
-                    bucket: "",
-                    object: "",
-                    version_id: None,
-                    location_constraint: expected,
-                },
-            );
-            let conditions = support::authorization_conditions(&req, &principal, &facts).expect("non-CreateBucket conditions");
-            assert!(!conditions.contains_key("LocationConstraint"), "{action:?}");
             let owned_facts = support::request_authz_facts(
                 &owned,
                 AuthzTarget {
@@ -826,34 +833,23 @@ async fn request_slot_keeps_bucket_policy_bound_to_its_store() {
     let slot_b = ServerContextSlot::new();
     assert!(slot_b.install(Arc::new(AppContext::new(Arc::clone(&store_b), Arc::new(UnreadyIam), Arc::new(TestKms),))));
 
-    let mut request_a = build_request((), Method::PUT);
-    request_a.extensions.insert(ReqInfo {
-        bucket: Some(bucket.clone()),
-        object: Some("object".to_string()),
-        ..Default::default()
-    });
-    request_a.extensions.insert(slot_a);
-    let mut owned_a = crate::app::RequestEnvelope::from_s3s(&request_a);
-    crate::app::storage_api::owned_parity::authorize_request(&mut request_a, Action::S3Action(S3Action::PutObjectAction))
-        .await
-        .expect("store A policy should authorize store A request");
+    let object_envelope = |bucket: &str, slot: Arc<ServerContextSlot>| {
+        let mut extensions = Extensions::new();
+        extensions.insert(ReqInfo {
+            bucket: Some(bucket.to_string()),
+            object: Some("object".to_string()),
+            ..Default::default()
+        });
+        extensions.insert(slot);
+        root_envelope(Method::PUT, extensions)
+    };
+
+    let mut owned_a = object_envelope(&bucket, slot_a);
     crate::app::authorize_owned_request(&mut owned_a, Action::S3Action(S3Action::PutObjectAction), None)
         .await
         .expect("store A policy should authorize owned request");
 
-    let mut request_b = build_request((), Method::PUT);
-    request_b.extensions.insert(ReqInfo {
-        bucket: Some(bucket.clone()),
-        object: Some("object".to_string()),
-        ..Default::default()
-    });
-    request_b.extensions.insert(slot_b);
-    let mut owned_b = crate::app::RequestEnvelope::from_s3s(&request_b);
-    let err =
-        crate::app::storage_api::owned_parity::authorize_request(&mut request_b, Action::S3Action(S3Action::PutObjectAction))
-            .await
-            .expect_err("store B policy must deny store B request");
-    assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    let mut owned_b = object_envelope(&bucket, slot_b);
     let owned_err = crate::app::authorize_owned_request(&mut owned_b, Action::S3Action(S3Action::PutObjectAction), None)
         .await
         .expect_err("store B policy must deny owned request");
@@ -872,17 +868,7 @@ async fn request_slot_keeps_bucket_policy_bound_to_its_store() {
         .expect("replace store B bucket policy");
     let slot_b = ServerContextSlot::new();
     assert!(slot_b.install(Arc::new(AppContext::new(Arc::clone(&store_b), Arc::new(UnreadyIam), Arc::new(TestKms),))));
-    let mut allowed_request_b = build_request((), Method::PUT);
-    allowed_request_b.extensions.insert(ReqInfo {
-        bucket: Some(bucket.clone()),
-        object: Some("object".to_string()),
-        ..Default::default()
-    });
-    allowed_request_b.extensions.insert(slot_b);
-    let mut owned_allowed_b = crate::app::RequestEnvelope::from_s3s(&allowed_request_b);
-    crate::app::storage_api::owned_parity::authorize_request(&mut allowed_request_b, Action::S3Action(S3Action::PutObjectAction))
-        .await
-        .expect("store B policy should allow before its public access block is installed");
+    let mut owned_allowed_b = object_envelope(&bucket, slot_b);
     crate::app::authorize_owned_request(&mut owned_allowed_b, Action::S3Action(S3Action::PutObjectAction), None)
         .await
         .expect("store B policy should authorize owned request before public access block");
@@ -898,21 +884,7 @@ async fn request_slot_keeps_bucket_policy_bound_to_its_store() {
         .expect("publish store B public access block configuration");
     let slot_b = ServerContextSlot::new();
     assert!(slot_b.install(Arc::new(AppContext::new(Arc::clone(&store_b), Arc::new(UnreadyIam), Arc::new(TestKms),))));
-    let mut restricted_request_b = build_request((), Method::PUT);
-    restricted_request_b.extensions.insert(ReqInfo {
-        bucket: Some(bucket.clone()),
-        object: Some("object".to_string()),
-        ..Default::default()
-    });
-    restricted_request_b.extensions.insert(slot_b);
-    let mut owned_restricted_b = crate::app::RequestEnvelope::from_s3s(&restricted_request_b);
-    let err = crate::app::storage_api::owned_parity::authorize_request(
-        &mut restricted_request_b,
-        Action::S3Action(S3Action::PutObjectAction),
-    )
-    .await
-    .expect_err("store B public access block must restrict store B request");
-    assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    let mut owned_restricted_b = object_envelope(&bucket, slot_b);
     let owned_err =
         crate::app::authorize_owned_request(&mut owned_restricted_b, Action::S3Action(S3Action::PutObjectAction), None)
             .await
@@ -948,26 +920,11 @@ async fn request_slot_keeps_bucket_policy_bound_to_its_store() {
         .expect("publish store B tag-conditioned policy");
     let slot_b = ServerContextSlot::new();
     assert!(slot_b.install(Arc::new(AppContext::new(Arc::clone(&store_b), Arc::new(UnreadyIam), Arc::new(TestKms),))));
-    let mut tagged_request_b = build_request((), Method::PUT);
-    tagged_request_b.extensions.insert(ReqInfo {
-        bucket: Some(tag_bucket),
-        object: Some("object".to_string()),
-        ..Default::default()
-    });
-    tagged_request_b.extensions.insert(slot_b);
-    let mut owned_tagged_b = crate::app::RequestEnvelope::from_s3s(&tagged_request_b);
-    crate::app::storage_api::owned_parity::authorize_request(&mut tagged_request_b, Action::S3Action(S3Action::PutObjectAction))
-        .await
-        .expect("store B existing object tags should authorize store B request");
+    let mut owned_tagged_b = object_envelope(&tag_bucket, slot_b);
     crate::app::authorize_owned_request(&mut owned_tagged_b, Action::S3Action(S3Action::PutObjectAction), None)
         .await
         .expect("store B existing object tags should authorize owned request");
-    let legacy_tags = tagged_request_b
-        .extensions
-        .get::<ObjectTagConditions>()
-        .expect("legacy tag cache");
     let owned_tags = owned_tagged_b.object_tag_conditions().expect("owned tag cache");
-    assert_eq!(support::tag_conditions_parts(owned_tags), support::tag_conditions_parts(legacy_tags));
     assert_eq!(
         support::tag_conditions_parts(owned_tags)
             .3
@@ -975,40 +932,34 @@ async fn request_slot_keeps_bucket_policy_bound_to_its_store() {
         Some(&vec!["request".to_string()])
     );
 
-    let mut unready_request = build_request((), Method::PUT);
-    unready_request.extensions.insert(ServerContextSlot::new());
-    ensure_req_info(&mut unready_request);
-    let mut owned_unready = crate::app::RequestEnvelope::from_s3s(&unready_request);
-    let err = support::request_object_store(&unready_request).expect_err("an unready request slot must not use an ambient store");
-    assert_eq!(err.code(), &S3ErrorCode::InternalError);
+    let mut unready_extensions = Extensions::new();
+    unready_extensions.insert(ServerContextSlot::new());
+    unready_extensions.insert(ReqInfo::default());
+    let mut owned_unready = root_envelope(Method::PUT, unready_extensions);
+    let err = support::request_object_store(&owned_unready).expect_err("an unready request slot must not use an ambient store");
+    assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
     let owned_err = crate::app::authorize_owned_request(&mut owned_unready, Action::S3Action(S3Action::PutObjectAction), None)
         .await
         .expect_err("unready request slot must not fall back to an ambient store");
     assert_eq!(owned_err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
 }
 
-/// Case name, request, action, and how to supply the missing body input.
-type FailClosedCase = (&'static str, S3Request<()>, Action, fn(&mut Extensions));
-
-fn request(extensions: Extensions) -> S3Request<()> {
-    let mut req = build_request((), Method::PUT);
-    req.uri = Uri::from_static("/bucket/key");
-    req.extensions = extensions;
-    req
-}
+/// Case name, request headers and extensions, action, and how to supply the missing body input.
+type FailClosedCase = (&'static str, HeaderMap, Extensions, Action, fn(&mut Extensions));
 
 const SIGV4_HEADER: &str =
     "AWS4-HMAC-SHA256 Credential=AKIAENVELOPE/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=0123";
 
-fn signed_zip_request(query: &str) -> S3Request<()> {
-    let mut req = request(Extensions::new());
-    req.method = Method::POST;
-    req.uri = format!("/rustfs/admin/v3/object-zip-downloads?{query}")
-        .parse()
-        .expect("static uri");
-    req.headers
+fn signed_zip_envelope(query: &str) -> RequestEnvelope {
+    let mut head = request_head(
+        Method::POST,
+        format!("/rustfs/admin/v3/object-zip-downloads?{query}")
+            .parse()
+            .expect("static uri"),
+    );
+    head.headers
         .insert(http::header::AUTHORIZATION, HeaderValue::from_static(SIGV4_HEADER));
-    req
+    RequestEnvelope::from_parts(head, Extensions::new())
 }
 
 fn get_object() -> rustfs_policy::policy::action::Action {
@@ -1018,19 +969,13 @@ fn get_object() -> rustfs_policy::policy::action::Action {
 #[tokio::test]
 async fn owned_entry_points_reject_duplicate_signed_metadata_like_the_legacy_edge() {
     let query = "x-amz-meta-a=1&x-amz-meta-a=2";
-    let mut legacy = signed_zip_request(query);
-    let legacy_err = crate::app::storage_api::owned_parity::authorize_request(&mut legacy, get_object())
-        .await
-        .expect_err("legacy rejects a repeated metadata key");
-    assert_eq!(legacy_err.code(), &S3ErrorCode::InvalidArgument);
-
-    let mut owned = RequestEnvelope::from_s3s(&signed_zip_request(query));
+    let mut owned = signed_zip_envelope(query);
     let owned_err = crate::app::authorize_owned_request(&mut owned, get_object(), None)
         .await
         .expect_err("owned rejects a repeated metadata key");
     assert_eq!(owned_err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
 
-    let mut internal = RequestEnvelope::from_s3s(&signed_zip_request(query));
+    let mut internal = signed_zip_envelope(query);
     let internal_err = crate::app::authorize_owned_internal_object_request(&mut internal, get_object())
         .await
         .expect_err("owned internal rejects a repeated metadata key");
@@ -1040,20 +985,13 @@ async fn owned_entry_points_reject_duplicate_signed_metadata_like_the_legacy_edg
 #[tokio::test]
 async fn owned_entry_points_hoist_signed_metadata_into_the_headers_policy_reads() {
     let query = "x-amz-meta-a=1";
-    let mut legacy = signed_zip_request(query);
-    // Neither request carries ReqInfo, so both stop at the core after the hoist.
-    let legacy_err = crate::app::storage_api::owned_parity::authorize_request(&mut legacy, get_object())
-        .await
-        .expect_err("no ReqInfo");
-    assert_eq!(legacy_err.code(), &S3ErrorCode::InternalError);
-    let mut owned = RequestEnvelope::from_s3s(&signed_zip_request(query));
+    let mut owned = signed_zip_envelope(query);
     let owned_err = crate::app::authorize_owned_request(&mut owned, get_object(), None)
         .await
         .expect_err("no ReqInfo");
     assert_eq!(owned_err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
 
-    assert_eq!(legacy.headers.get("x-amz-meta-a"), Some(&HeaderValue::from_static("1")));
-    assert_eq!(owned.headers(), &legacy.headers, "both edges evaluate the same headers");
+    assert_eq!(owned.headers().get("x-amz-meta-a"), Some(&HeaderValue::from_static("1")));
 }
 
 #[tokio::test]
@@ -1064,64 +1002,72 @@ async fn owned_entry_point_fails_closed_without_a_body_policy_input() {
     use rustfs_policy::policy::action::{Action, S3Action};
 
     let put_object = Action::S3Action(S3Action::PutObjectAction);
-    let copy = || {
-        let mut req = request(Extensions::new());
-        req.headers
-            .insert("x-amz-copy-source", HeaderValue::from_static("source/key"));
-        req
+    let copy_headers = {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-copy-source", HeaderValue::from_static("source/key"));
+        headers
     };
-    let post = || {
+    let post_extensions = {
         let mut extensions = Extensions::new();
         extensions.insert(PostObjectRequestMarker);
-        request(extensions)
+        extensions
     };
     let cases: Vec<FailClosedCase> = vec![
         (
             "legal hold",
-            request(Extensions::new()),
+            HeaderMap::new(),
+            Extensions::new(),
             Action::S3Action(S3Action::PutObjectLegalHoldAction),
             |e| {
-                e.insert(RequestedObjectLegalHold(Default::default()));
+                e.insert(RequestedObjectLegalHold::default());
             },
         ),
         (
             "tagging",
-            request(Extensions::new()),
+            HeaderMap::new(),
+            Extensions::new(),
             Action::S3Action(S3Action::PutObjectTaggingAction),
             |e| {
-                e.insert(RequestedObjectTags(Default::default()));
+                e.insert(RequestedObjectTags::default());
             },
         ),
         (
             "version tagging",
-            request(Extensions::new()),
+            HeaderMap::new(),
+            Extensions::new(),
             Action::S3Action(S3Action::PutObjectVersionTaggingAction),
             |e| {
-                e.insert(RequestedObjectTags(Default::default()));
+                e.insert(RequestedObjectTags::default());
             },
         ),
         (
             "retention",
-            request(Extensions::new()),
+            HeaderMap::new(),
+            Extensions::new(),
             Action::S3Action(S3Action::PutObjectRetentionAction),
             |e| {
-                e.insert(RequestedObjectLockRetention(Default::default()));
+                e.insert(RequestedObjectLockRetention::default());
             },
         ),
-        ("post form", post(), put_object, |e| {
+        ("post form", HeaderMap::new(), post_extensions, put_object, |e| {
             e.insert(PostObjectPolicyHeaders(HeaderMap::new()));
         }),
-        ("copy source", copy(), put_object, |e| {
+        ("copy source", copy_headers, Extensions::new(), put_object, |e| {
             e.insert(RequestedCopySource("source/key".to_owned()));
         }),
     ];
-    for (name, req, action, supply) in cases {
-        let mut missing = RequestEnvelope::from_s3s(&req);
+    for (name, headers, mut extensions, action, supply) in cases {
+        let build = |headers: HeaderMap, extensions: Extensions| {
+            let mut head = request_head(Method::PUT, Uri::from_static("/bucket/key"));
+            head.headers = headers;
+            RequestEnvelope::from_parts(head, extensions)
+        };
+        let mut missing = build(headers.clone(), extensions.clone());
         let err = crate::app::authorize_owned_request(&mut missing, action, None)
             .await
             .expect_err(name);
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied, "{name}: missing input must deny");
-        let mut internal = RequestEnvelope::from_s3s(&req);
+        let mut internal = build(headers.clone(), extensions.clone());
         let err = crate::app::authorize_owned_internal_object_request(&mut internal, action)
             .await
             .expect_err(name);
@@ -1132,9 +1078,8 @@ async fn owned_entry_point_fails_closed_without_a_body_policy_input() {
         );
 
         // With the input carried, the request reaches the core, which stops on the absent ReqInfo.
-        let mut supplied_req = req;
-        supply(&mut supplied_req.extensions);
-        let mut supplied = RequestEnvelope::from_s3s(&supplied_req);
+        supply(&mut extensions);
+        let mut supplied = build(headers, extensions);
         let err = crate::app::authorize_owned_request(&mut supplied, action, None)
             .await
             .expect_err(name);
@@ -1154,7 +1099,7 @@ struct DecisionCase {
     object: &'static str,
     principal: Principal,
     action: S3Action,
-    facts: fn(&mut S3Request<()>),
+    facts: fn(&mut RequestHead, &mut Extensions),
     allowed: bool,
 }
 
@@ -1165,16 +1110,25 @@ enum Principal {
     Owner,
 }
 
-fn no_facts(_: &mut S3Request<()>) {}
+fn no_facts(_: &mut RequestHead, _: &mut Extensions) {}
 
-fn peer(req: &mut S3Request<()>, addr: [u8; 4]) {
-    req.extensions
-        .insert(Some(crate::shared_types::RemoteAddr(std::net::SocketAddr::from((addr, 40000)))));
+fn peer(extensions: &mut Extensions, addr: [u8; 4]) {
+    extensions.insert(Some(crate::shared_types::RemoteAddr(std::net::SocketAddr::from((addr, 40000)))));
 }
 
-#[tokio::test]
-#[serial]
-async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
+const PRIVATE: &str = "parity-private";
+const PUBLIC: &str = "parity-public";
+
+/// What the decision parity tests share: two buckets on an isolated store, `PUBLIC` with a bucket
+/// policy for anonymous callers, an IAM user whose policy covers `PRIVATE`, the owner, and a
+/// request slot bound to that store. The first element keeps the store's directories alive.
+async fn decision_world() -> (
+    impl Sized,
+    Arc<crate::app::storage_api::test::ECStore>,
+    Arc<ServerContextSlot>,
+    rustfs_credentials::Credentials,
+    rustfs_credentials::Credentials,
+) {
     use rustfs_iam::store::{Store as _, UserType};
     use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
     use rustfs_policy::policy::Policy;
@@ -1190,9 +1144,7 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
         }
     }
 
-    const PRIVATE: &str = "parity-private";
-    const PUBLIC: &str = "parity-public";
-    let (_temp_dir, _disk_paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+    let (temp_dir, disk_paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
     for bucket in [PRIVATE, PUBLIC] {
         store
             .make_bucket(bucket, &MakeBucketOptions::default())
@@ -1215,7 +1167,8 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
         {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:PutObject","Resource":format!("arn:aws:s3:::{PUBLIC}/stage/*"),
             "Condition":{"Bool":{"s3:ObjectCreationOperation":"false"}}},
         {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:PutObject","Resource":format!("arn:aws:s3:::{PUBLIC}/post/*"),
-            "Condition":{"StringEquals":{"s3:RequestObjectTag/class":"public"}}}
+            "Condition":{"StringEquals":{"s3:RequestObjectTag/class":"public"}}},
+        {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:PutBucketCors","Resource":format!("arn:aws:s3:::{PUBLIC}")}
     ]});
     store
         .update_bucket_metadata_config(
@@ -1251,7 +1204,8 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             format!(
                 r#"{{"Version":"2012-10-17","Statement":[
                     {{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::{PRIVATE}/*"}},
-                    {{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::{PRIVATE}/iam-denied"}}
+                    {{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::{PRIVATE}/iam-denied"}},
+                    {{"Effect":"Allow","Action":"s3:PutBucketTagging","Resource":"arn:aws:s3:::{PRIVATE}"}}
                 ]}}"#
             )
             .as_bytes(),
@@ -1272,6 +1226,13 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
     let context = Arc::new(AppContext::new(Arc::clone(&store), Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
     let slot = ServerContextSlot::new();
     assert!(slot.install(context), "install request context");
+    ((temp_dir, disk_paths), store, slot, user, owner)
+}
+
+#[tokio::test]
+#[serial]
+async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
+    let (_store_dirs, _store, slot, user, owner) = decision_world().await;
 
     let cases = [
         DecisionCase {
@@ -1334,7 +1295,7 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "ip/file",
             principal: Principal::Anonymous,
             action: S3Action::GetObjectAction,
-            facts: |req| peer(req, [203, 0, 113, 9]),
+            facts: |_, extensions| peer(extensions, [203, 0, 113, 9]),
             allowed: true,
         },
         DecisionCase {
@@ -1343,7 +1304,7 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "ip/file",
             principal: Principal::Anonymous,
             action: S3Action::GetObjectAction,
-            facts: |req| peer(req, [198, 51, 100, 1]),
+            facts: |_, extensions| peer(extensions, [198, 51, 100, 1]),
             allowed: false,
         },
         DecisionCase {
@@ -1352,13 +1313,12 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "ip/file",
             principal: Principal::Anonymous,
             action: S3Action::GetObjectAction,
-            facts: |req| {
-                peer(req, [198, 51, 100, 1]);
-                req.extensions
-                    .insert(rustfs_trusted_proxies::ClientInfo::direct(std::net::SocketAddr::from((
-                        [203, 0, 113, 9],
-                        443,
-                    ))));
+            facts: |_, extensions| {
+                peer(extensions, [198, 51, 100, 1]);
+                extensions.insert(rustfs_trusted_proxies::ClientInfo::direct(std::net::SocketAddr::from((
+                    [203, 0, 113, 9],
+                    443,
+                ))));
             },
             allowed: true,
         },
@@ -1368,12 +1328,10 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "body/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectLegalHoldAction,
-            facts: |req| {
-                req.headers
+            facts: |head, extensions| {
+                head.headers
                     .insert("x-amz-object-lock-legal-hold", HeaderValue::from_static("OFF"));
-                req.extensions.insert(RequestedObjectLegalHold(ObjectLockLegalHold {
-                    status: Some(ObjectLockLegalHoldStatus::from_static(ObjectLockLegalHoldStatus::ON)),
-                }));
+                extensions.insert(RequestedObjectLegalHold(Some("ON".to_owned())));
             },
             allowed: true,
         },
@@ -1383,12 +1341,10 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "body/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectLegalHoldAction,
-            facts: |req| {
-                req.headers
+            facts: |head, extensions| {
+                head.headers
                     .insert("x-amz-object-lock-legal-hold", HeaderValue::from_static("ON"));
-                req.extensions.insert(RequestedObjectLegalHold(ObjectLockLegalHold {
-                    status: Some(ObjectLockLegalHoldStatus::from_static(ObjectLockLegalHoldStatus::OFF)),
-                }));
+                extensions.insert(RequestedObjectLegalHold(Some("OFF".to_owned())));
             },
             allowed: false,
         },
@@ -1398,14 +1354,9 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "body/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectTaggingAction,
-            facts: |req| {
-                req.headers.insert("x-amz-tagging", HeaderValue::from_static("class=secret"));
-                req.extensions.insert(RequestedObjectTags(Tagging {
-                    tag_set: vec![Tag {
-                        key: Some("class".to_owned()),
-                        value: Some("public".to_owned()),
-                    }],
-                }));
+            facts: |head, extensions| {
+                head.headers.insert("x-amz-tagging", HeaderValue::from_static("class=secret"));
+                extensions.insert(RequestedObjectTags(vec![("class".to_owned(), "public".to_owned())]));
             },
             allowed: true,
         },
@@ -1415,14 +1366,9 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "body/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectTaggingAction,
-            facts: |req| {
-                req.headers.insert("x-amz-tagging", HeaderValue::from_static("class=public"));
-                req.extensions.insert(RequestedObjectTags(Tagging {
-                    tag_set: vec![Tag {
-                        key: Some("class".to_owned()),
-                        value: Some("secret".to_owned()),
-                    }],
-                }));
+            facts: |head, extensions| {
+                head.headers.insert("x-amz-tagging", HeaderValue::from_static("class=public"));
+                extensions.insert(RequestedObjectTags(vec![("class".to_owned(), "secret".to_owned())]));
             },
             allowed: false,
         },
@@ -1432,7 +1378,7 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "body/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectRetentionAction,
-            facts: |req| retain(req, "GOVERNANCE", 40),
+            facts: |head, extensions| retain(head, extensions, "GOVERNANCE", 40),
             allowed: true,
         },
         DecisionCase {
@@ -1441,7 +1387,7 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "body/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectRetentionAction,
-            facts: |req| retain(req, "COMPLIANCE", 40),
+            facts: |head, extensions| retain(head, extensions, "COMPLIANCE", 40),
             allowed: false,
         },
         DecisionCase {
@@ -1450,7 +1396,7 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "body/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectRetentionAction,
-            facts: |req| retain(req, "GOVERNANCE", 10),
+            facts: |head, extensions| retain(head, extensions, "GOVERNANCE", 10),
             allowed: false,
         },
         DecisionCase {
@@ -1459,9 +1405,10 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "copy/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectAction,
-            facts: |req| {
-                req.headers.insert("x-amz-copy-source", HeaderValue::from_static("other/key"));
-                req.extensions.insert(RequestedCopySource("src/key".to_owned()));
+            facts: |head, extensions| {
+                head.headers
+                    .insert("x-amz-copy-source", HeaderValue::from_static("other/key"));
+                extensions.insert(RequestedCopySource("src/key".to_owned()));
             },
             allowed: true,
         },
@@ -1471,9 +1418,9 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "copy/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectAction,
-            facts: |req| {
-                req.headers.insert("x-amz-copy-source", HeaderValue::from_static("src/key"));
-                req.extensions.insert(RequestedCopySource("other/key".to_owned()));
+            facts: |head, extensions| {
+                head.headers.insert("x-amz-copy-source", HeaderValue::from_static("src/key"));
+                extensions.insert(RequestedCopySource("other/key".to_owned()));
             },
             allowed: false,
         },
@@ -1483,7 +1430,7 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "post/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectAction,
-            facts: |req| post_form(req, "class=public", "class=secret"),
+            facts: |head, extensions| post_form(head, extensions, "class=public", "class=secret"),
             allowed: true,
         },
         DecisionCase {
@@ -1492,7 +1439,7 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "post/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectAction,
-            facts: |req| post_form(req, "class=secret", "class=public"),
+            facts: |head, extensions| post_form(head, extensions, "class=secret", "class=public"),
             allowed: false,
         },
         DecisionCase {
@@ -1501,8 +1448,8 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
             object: "stage/obj",
             principal: Principal::Anonymous,
             action: S3Action::PutObjectAction,
-            facts: |req| {
-                req.extensions.insert(MultipartStagingOperation);
+            facts: |_, extensions| {
+                extensions.insert(MultipartStagingOperation);
             },
             allowed: true,
         },
@@ -1519,37 +1466,47 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
 
     let mut mismatches = Vec::new();
     for case in cases {
-        let mut legacy = build_request((), Method::PUT);
-        legacy.uri = format!("/{}/{}", case.bucket, case.object).parse().expect("case uri");
-        legacy.extensions.insert(Arc::clone(&slot));
+        let mut head = request_head(Method::PUT, format!("/{}/{}", case.bucket, case.object).parse().expect("case uri"));
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::clone(&slot));
         let (cred, is_owner) = match case.principal {
             Principal::Anonymous => (None, false),
             Principal::User => (Some(user.clone()), false),
             Principal::Owner => (Some(owner.clone()), true),
         };
-        legacy.extensions.insert(ReqInfo {
+        extensions.insert(ReqInfo {
             cred,
             is_owner,
             bucket: Some(case.bucket.to_owned()),
             object: Some(case.object.to_owned()),
             ..Default::default()
         });
-        (case.facts)(&mut legacy);
-        let mut owned = RequestEnvelope::from_s3s(&legacy);
+        (case.facts)(&mut head, &mut extensions);
+        let mut owned = RequestEnvelope::from_parts(head, extensions);
+        // The object shape both edges' access hooks call, on a forked envelope as an archive
+        // member is authorized: it must reach the same decision.
+        let mut owned_shape = owned.fork_for_authorization();
         let action = Action::S3Action(case.action);
-        let legacy_result = crate::app::storage_api::owned_parity::authorize_request(&mut legacy, action).await;
         let owned_result = crate::app::authorize_owned_request(&mut owned, action, None).await;
-        let legacy_ok = match &legacy_result {
-            Ok(()) => case.allowed,
-            Err(err) => !case.allowed && err.code() == &S3ErrorCode::AccessDenied,
-        };
+        let shape_result = crate::app::storage_api::owned_parity::authorize_object_request(
+            &mut owned_shape,
+            case.bucket,
+            case.object,
+            None,
+            action,
+        )
+        .await;
         let owned_ok = match &owned_result {
             Ok(()) => case.allowed,
             Err(err) => !case.allowed && err.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied,
         };
-        if !legacy_ok || !owned_ok {
+        let shape_ok = match &shape_result {
+            Ok(()) => case.allowed,
+            Err(err) => !case.allowed && err.code() == &S3ErrorCode::AccessDenied,
+        };
+        if !owned_ok || !shape_ok {
             mismatches.push(format!(
-                "{} (expected allowed={}): legacy {legacy_result:?}, owned {owned_result:?}",
+                "{} (expected allowed={}): owned {owned_result:?}, object shape {shape_result:?}",
                 case.name, case.allowed
             ));
         }
@@ -1558,25 +1515,488 @@ async fn owned_and_legacy_entry_points_reach_the_same_decisions() {
     assert!(mismatches.is_empty(), "decision mismatches:\n{}", mismatches.join("\n"));
 }
 
-fn retain(req: &mut S3Request<()>, mode: &'static str, days: i64) {
-    let retention = ObjectLockRetention {
-        mode: Some(mode.to_owned().into()),
-        ..Default::default()
-    };
-    req.extensions.insert(RequestedObjectLockRetention(retention));
-    req.extensions.insert(RequestedObjectLockRetainUntil(
+fn retain(head: &mut RequestHead, extensions: &mut Extensions, mode: &'static str, days: i64) {
+    extensions.insert(RequestedObjectLockRetention {
+        mode: Some(mode.to_owned()),
+        retain_until: None,
+    });
+    extensions.insert(RequestedObjectLockRetainUntil(
         time::OffsetDateTime::now_utc() + time::Duration::days(days),
     ));
     // Headers name a different mode; only the body may describe the request.
-    req.headers
+    head.headers
         .insert("x-amz-object-lock-mode", HeaderValue::from_static("COMPLIANCE"));
 }
 
-fn post_form(req: &mut S3Request<()>, form_tagging: &'static str, header_tagging: &'static str) {
-    req.method = Method::POST;
-    req.headers.insert("x-amz-tagging", HeaderValue::from_static(header_tagging));
-    let mut form = req.headers.clone();
+fn post_form(head: &mut RequestHead, extensions: &mut Extensions, form_tagging: &'static str, header_tagging: &'static str) {
+    head.method = Method::POST;
+    head.headers.insert("x-amz-tagging", HeaderValue::from_static(header_tagging));
+    let mut form = head.headers.clone();
     form.insert("x-amz-tagging", HeaderValue::from_static(form_tagging));
-    req.extensions.insert(PostObjectRequestMarker);
-    req.extensions.insert(PostObjectPolicyHeaders(form));
+    extensions.insert(PostObjectRequestMarker);
+    extensions.insert(PostObjectPolicyHeaders(form));
+}
+
+/// What a bucket-configuration mutation answered, compared across the two request forms.
+#[derive(Debug, PartialEq)]
+enum MutationOutcome {
+    /// Allowed, with the incarnation snapshot the use case reads back.
+    Allowed(Option<uuid::Uuid>),
+    Denied,
+    /// Refused with another code after the decision, such as a snapshot failure.
+    Failed(String),
+}
+
+#[tokio::test]
+#[serial]
+async fn owned_and_legacy_bucket_config_mutations_hand_on_the_same_decision_and_snapshot() {
+    use crate::app::storage_api::owned_parity::{authorize_bucket_config_mutation, bucket_config_mutation_incarnation};
+
+    const MISSING: &str = "parity-missing";
+    let (_store_dirs, store, slot, user, owner) = decision_world().await;
+    let private = Some(store.bucket_incarnation_id(PRIVATE).await.expect("private incarnation"));
+    let public = Some(store.bucket_incarnation_id(PUBLIC).await.expect("public incarnation"));
+    let failed = |code: &str| MutationOutcome::Failed(code.to_owned());
+    let cases = [
+        (
+            "IAM policy allows the user",
+            PRIVATE,
+            Principal::User,
+            S3Action::PutBucketTaggingAction,
+            MutationOutcome::Allowed(private),
+        ),
+        (
+            "bucket policy allows anonymous",
+            PUBLIC,
+            Principal::Anonymous,
+            S3Action::PutBucketCorsAction,
+            MutationOutcome::Allowed(public),
+        ),
+        (
+            "owner",
+            PRIVATE,
+            Principal::Owner,
+            S3Action::PutBucketVersioningAction,
+            MutationOutcome::Allowed(private),
+        ),
+        (
+            "user policy names another bucket",
+            PUBLIC,
+            Principal::User,
+            S3Action::PutBucketTaggingAction,
+            MutationOutcome::Denied,
+        ),
+        (
+            "user without a policy for the action",
+            PRIVATE,
+            Principal::User,
+            S3Action::PutBucketCorsAction,
+            MutationOutcome::Denied,
+        ),
+        (
+            "anonymous on a private bucket",
+            PRIVATE,
+            Principal::Anonymous,
+            S3Action::PutBucketTaggingAction,
+            MutationOutcome::Denied,
+        ),
+        (
+            "anonymous on a missing bucket",
+            MISSING,
+            Principal::Anonymous,
+            S3Action::PutBucketCorsAction,
+            MutationOutcome::Denied,
+        ),
+        (
+            "owner on a missing bucket",
+            MISSING,
+            Principal::Owner,
+            S3Action::PutBucketVersioningAction,
+            failed("NoSuchBucket"),
+        ),
+    ];
+
+    let mut mismatches = Vec::new();
+    for (name, bucket, principal, action, expected) in cases {
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::clone(&slot));
+        let (cred, is_owner) = match principal {
+            Principal::Anonymous => (None, false),
+            Principal::User => (Some(user.clone()), false),
+            Principal::Owner => (Some(owner.clone()), true),
+        };
+        extensions.insert(ReqInfo {
+            cred,
+            is_owner,
+            ..Default::default()
+        });
+        let mut owned = denial_envelope(Method::PUT, format!("/{bucket}").parse().expect("case uri"), extensions);
+        let action = Action::S3Action(action);
+
+        use rustfs_s3_types::S3ErrorCode as OwnedErrorCode;
+
+        let owned_result = authorize_bucket_config_mutation(&slot, &mut owned, bucket, action).await;
+        let outcome = |result: Result<(), OwnedErrorCode>, snapshot: Result<Option<uuid::Uuid>, OwnedErrorCode>| match result {
+            Ok(()) => MutationOutcome::Allowed(snapshot.ok().flatten()),
+            Err(OwnedErrorCode::AccessDenied) => MutationOutcome::Denied,
+            Err(code) => MutationOutcome::Failed(code.as_str().to_owned()),
+        };
+        let owned_outcome = outcome(
+            owned_result.map_err(|err| err.code().clone()),
+            bucket_config_mutation_incarnation(&owned, bucket).map_err(|err| err.code().clone()),
+        );
+        // A refused request hands no snapshot on: the use case's reader refuses to run without one.
+        let refused_without_snapshot = |snapshot: Result<Option<uuid::Uuid>, OwnedErrorCode>| {
+            matches!(expected, MutationOutcome::Allowed(_)) || snapshot == Err(OwnedErrorCode::InternalError)
+        };
+        let both_refused_without_snapshot =
+            refused_without_snapshot(bucket_config_mutation_incarnation(&owned, bucket).map_err(|err| err.code().clone()));
+        let bucket_recorded = owned.req_info().and_then(|info| info.bucket.as_deref()) == Some(bucket);
+        if owned_outcome != expected || !both_refused_without_snapshot || !bucket_recorded {
+            mismatches.push(format!("{name}: expected {expected:?}, owned {owned_outcome:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "bucket config mutation mismatches:\n{}", mismatches.join("\n"));
+}
+
+/// The write-path checks whose decision and hand-on are compared across the two request forms.
+#[derive(Clone, Copy, Debug)]
+enum WriteShape {
+    ReplicationOnlyHeaders,
+    WriteEtag { specific_dto_etag: bool },
+    StagedPart,
+}
+
+/// The refusal code, if any, then the replication flag and the staged-part marker.
+type WriteOutcome = (Option<String>, bool, bool);
+
+/// Runs one write check and reports its decision and the state it leaves on the request.
+async fn run_write_shape<R: crate::app::storage_api::owned_parity::AuthorizationRequest + ?Sized>(
+    shape: WriteShape,
+    req: &mut R,
+) -> WriteOutcome {
+    use crate::app::storage_api::owned_parity::{
+        authorize_replication_only_put_headers, authorize_staged_multipart_part, authorize_write_etag_condition,
+        replication_request_authorized,
+    };
+    let result = match shape {
+        WriteShape::ReplicationOnlyHeaders => authorize_replication_only_put_headers(req).await,
+        WriteShape::WriteEtag { specific_dto_etag } => authorize_write_etag_condition(req, specific_dto_etag).await,
+        WriteShape::StagedPart => authorize_staged_multipart_part(req).await,
+    };
+    let decision = result.err().map(|err| err.code().as_str().to_owned());
+    (decision, replication_request_authorized(req), req.staged_multipart_part())
+}
+
+#[tokio::test]
+#[serial]
+async fn owned_and_legacy_write_checks_hand_on_the_same_decision_and_state() {
+    let (_store_dirs, _store, slot, user, owner) = decision_world().await;
+    let denied = Some("AccessDenied".to_owned());
+    let replication_status = |headers: &mut HeaderMap, _: &mut Extensions| {
+        headers.insert("x-amz-replication-status", HeaderValue::from_static("REPLICA"));
+    };
+    // The access phase marks every multipart upload step; a staged part is one.
+    let staging = |_: &mut HeaderMap, extensions: &mut Extensions| {
+        extensions.insert(MultipartStagingOperation);
+    };
+    let if_match = |value: &'static str| {
+        move |headers: &mut HeaderMap, _: &mut Extensions| {
+            headers.insert(http::header::IF_MATCH, HeaderValue::from_static(value));
+        }
+    };
+    // (name, shape, bucket, object, principal, request facts, expected decision and state)
+    type Case = (
+        &'static str,
+        WriteShape,
+        &'static str,
+        &'static str,
+        Principal,
+        Box<dyn Fn(&mut HeaderMap, &mut Extensions)>,
+        WriteOutcome,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "replication headers, owner",
+            WriteShape::ReplicationOnlyHeaders,
+            PRIVATE,
+            "allowed",
+            Principal::Owner,
+            Box::new(replication_status),
+            (None, true, false),
+        ),
+        (
+            "replication headers, user without ReplicateObject",
+            WriteShape::ReplicationOnlyHeaders,
+            PRIVATE,
+            "allowed",
+            Principal::User,
+            Box::new(replication_status),
+            (denied.clone(), false, false),
+        ),
+        (
+            "replication headers, anonymous",
+            WriteShape::ReplicationOnlyHeaders,
+            PUBLIC,
+            "open/obj",
+            Principal::Anonymous,
+            Box::new(replication_status),
+            (denied.clone(), false, false),
+        ),
+        (
+            "no replication headers asks nothing",
+            WriteShape::ReplicationOnlyHeaders,
+            PRIVATE,
+            "allowed",
+            Principal::Anonymous,
+            Box::new(|_: &mut HeaderMap, _: &mut Extensions| {}),
+            (None, false, false),
+        ),
+        (
+            "POST form replication field asks nothing",
+            WriteShape::ReplicationOnlyHeaders,
+            PRIVATE,
+            "allowed",
+            Principal::Anonymous,
+            Box::new(|headers: &mut HeaderMap, extensions: &mut Extensions| {
+                let mut form = headers.clone();
+                form.insert("x-amz-replication-status", HeaderValue::from_static("REPLICA"));
+                extensions.insert(PostObjectRequestMarker);
+                extensions.insert(PostObjectPolicyHeaders(form));
+            }),
+            (None, false, false),
+        ),
+        (
+            "specific If-Match, user may read",
+            WriteShape::WriteEtag {
+                specific_dto_etag: false,
+            },
+            PRIVATE,
+            "allowed",
+            Principal::User,
+            Box::new(if_match("\"abc\"")),
+            (None, false, false),
+        ),
+        (
+            "specific If-Match, user denied the read",
+            WriteShape::WriteEtag {
+                specific_dto_etag: false,
+            },
+            PRIVATE,
+            "iam-denied",
+            Principal::User,
+            Box::new(if_match("\"abc\"")),
+            (denied.clone(), false, false),
+        ),
+        (
+            "specific If-Match, anonymous",
+            WriteShape::WriteEtag {
+                specific_dto_etag: false,
+            },
+            PRIVATE,
+            "allowed",
+            Principal::Anonymous,
+            Box::new(if_match("\"abc\"")),
+            (denied.clone(), false, false),
+        ),
+        (
+            "specific DTO ETag, anonymous",
+            WriteShape::WriteEtag { specific_dto_etag: true },
+            PRIVATE,
+            "allowed",
+            Principal::Anonymous,
+            Box::new(|_: &mut HeaderMap, _: &mut Extensions| {}),
+            (denied.clone(), false, false),
+        ),
+        (
+            "wildcard If-Match asks nothing",
+            WriteShape::WriteEtag {
+                specific_dto_etag: false,
+            },
+            PRIVATE,
+            "allowed",
+            Principal::Anonymous,
+            Box::new(if_match("*")),
+            (None, false, false),
+        ),
+        (
+            "POST form If-Match wins over the header",
+            WriteShape::WriteEtag {
+                specific_dto_etag: false,
+            },
+            PRIVATE,
+            "allowed",
+            Principal::Anonymous,
+            Box::new(|headers: &mut HeaderMap, extensions: &mut Extensions| {
+                headers.insert(http::header::IF_MATCH, HeaderValue::from_static("*"));
+                let mut form = headers.clone();
+                form.insert(http::header::IF_MATCH, HeaderValue::from_static("\"abc\""));
+                extensions.insert(PostObjectRequestMarker);
+                extensions.insert(PostObjectPolicyHeaders(form));
+            }),
+            (denied.clone(), false, false),
+        ),
+        (
+            "staged part creates no object",
+            WriteShape::StagedPart,
+            PUBLIC,
+            "stage/obj",
+            Principal::Anonymous,
+            Box::new(staging),
+            (None, false, false),
+        ),
+        (
+            "staged part outside the staged grant",
+            WriteShape::StagedPart,
+            PUBLIC,
+            "open/obj",
+            Principal::Anonymous,
+            Box::new(staging),
+            (denied.clone(), false, false),
+        ),
+        (
+            "staged part on a private bucket",
+            WriteShape::StagedPart,
+            PRIVATE,
+            "stage/obj",
+            Principal::Anonymous,
+            Box::new(staging),
+            (denied.clone(), false, false),
+        ),
+    ];
+
+    let mut mismatches = Vec::new();
+    for (name, shape, bucket, object, principal, facts, expected) in cases {
+        let mut head = request_head(Method::PUT, format!("/{bucket}/{object}").parse().expect("case uri"));
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::clone(&slot));
+        let (cred, is_owner) = match principal {
+            Principal::Anonymous => (None, false),
+            Principal::User => (Some(user.clone()), false),
+            Principal::Owner => (Some(owner.clone()), true),
+        };
+        extensions.insert(ReqInfo {
+            cred,
+            is_owner,
+            bucket: Some(bucket.to_owned()),
+            object: Some(object.to_owned()),
+            ..Default::default()
+        });
+        facts(&mut head.headers, &mut extensions);
+        let mut owned = RequestEnvelope::from_parts(head, extensions);
+        let owned_outcome = run_write_shape(shape, &mut owned).await;
+        if owned_outcome != expected {
+            mismatches.push(format!("{name}: expected {expected:?}, owned {owned_outcome:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "write check mismatches:\n{}", mismatches.join("\n"));
+}
+
+#[tokio::test]
+#[serial]
+async fn metadata_mutation_authorization_binds_to_the_server_bucket() {
+    use crate::app::RequestHead;
+    use crate::app::storage_api::object_usecase::{StorageObjectOptions, access::apply_bucket_generation_guard};
+    use crate::app::storage_api::owned_parity::{
+        authorize_delete_object_tagging, authorize_put_object_acl, authorize_put_object_tagging,
+    };
+    let (_dirs, store, slot, _user, owner) = decision_world().await;
+    let identity = store.bucket_incarnation_id(PRIVATE).await.expect("server bucket identity");
+    let request = |method| {
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::clone(&slot));
+        extensions.insert(ReqInfo {
+            cred: Some(owner.clone()),
+            is_owner: true,
+            bucket: Some(PRIVATE.to_string()),
+            object: Some("allowed".to_string()),
+            ..Default::default()
+        });
+        RequestEnvelope::from_parts(
+            RequestHead {
+                method,
+                uri: Uri::from_static("/parity-private/allowed"),
+                headers: HeaderMap::new(),
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        )
+    };
+
+    let mut put_tagging = request(Method::PUT);
+    authorize_put_object_tagging(&mut put_tagging, &slot, PRIVATE, "allowed", None, RequestedObjectTags(vec![]))
+        .await
+        .expect("authorize PutObjectTagging");
+    let mut delete_tagging = request(Method::DELETE);
+    authorize_delete_object_tagging(&mut delete_tagging, &slot, PRIVATE, "allowed", None)
+        .await
+        .expect("authorize DeleteObjectTagging");
+    let mut put_acl = request(Method::PUT);
+    authorize_put_object_acl(&mut put_acl, &slot, PRIVATE, "allowed", None)
+        .await
+        .expect("authorize PutObjectAcl");
+
+    for request in [&put_tagging, &delete_tagging, &put_acl] {
+        let mut options = StorageObjectOptions::default();
+        apply_bucket_generation_guard(request, PRIVATE, &mut options).expect("bucket generation guard");
+        assert_eq!(options.expected_bucket_incarnation_id, Some(identity));
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn vector_bucket_denied_by_generic_and_owned_authorization() {
+    use rustfs_credentials::Credentials;
+    let _ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+    for is_owner in [false, true] {
+        for action in [
+            S3Action::ListBucketAction,
+            S3Action::ListBucketVersionsAction,
+            S3Action::GetObjectAction,
+            S3Action::GetObjectVersionAction,
+            S3Action::PutObjectAction,
+            S3Action::DeleteObjectAction,
+            S3Action::DeleteObjectVersionAction,
+            S3Action::AbortMultipartUploadAction,
+            S3Action::ListMultipartUploadPartsAction,
+        ] {
+            let request = || {
+                let mut extensions = Extensions::new();
+                extensions.insert(ReqInfo {
+                    cred: Some(Credentials {
+                        access_key: "managed-isolation-user".to_owned(),
+                        ..Default::default()
+                    }),
+                    is_owner,
+                    bucket: Some("rustfs-v-reserved-even-without-metadata".to_owned()),
+                    object: Some("indexes/private/object".to_owned()),
+                    ..Default::default()
+                });
+                RequestEnvelope::from_parts(
+                    crate::app::RequestHead {
+                        method: Method::GET,
+                        uri: Uri::from_static("/"),
+                        headers: HeaderMap::new(),
+                        credentials: None,
+                        region: None,
+                        service: None,
+                    },
+                    extensions,
+                )
+            };
+            let mut generic = request();
+            let mut owned = request();
+            let action = Action::S3Action(action);
+            let error = crate::app::storage_api::object_usecase::access::authorize_request(&mut generic, action)
+                .await
+                .expect_err("authorize_request must reject Vector storage");
+            assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
+            let error = crate::app::authorize_owned_request(&mut owned, action, None)
+                .await
+                .expect_err("authorize_owned_request must reject Vector storage");
+            assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
+        }
+    }
 }

@@ -285,7 +285,9 @@ pub(crate) fn classify_storage_error(error: &EcstoreError) -> HealErrorClass {
         EcstoreError::NoHealRequired => HealErrorClass::NoHealRequired,
         // An ambiguous legacy delete residue needs operator inspection;
         // retrying the same heal cannot resolve it (backlog#2902).
-        EcstoreError::DeleteRecoveryLegacyAmbiguous => HealErrorClass::Permanent,
+        EcstoreError::DeleteRecoveryLegacyAmbiguous | EcstoreError::DeleteRecoveryGenerationConflict { .. } => {
+            HealErrorClass::Permanent
+        }
         EcstoreError::Timeout => HealErrorClass::LockContention,
         EcstoreError::DiskNotFound
         | EcstoreError::VolumeNotFound
@@ -574,7 +576,7 @@ mod tests {
             tonic::Status::internal("operation was canceled"),
         ] {
             assert!(
-                !Error::Storage(EcstoreError::from(status).clone()).is_recoverable_heal(),
+                !Error::Storage(EcstoreError::from(status)).is_recoverable_heal(),
                 "cancellation text alone must not change application error classification"
             );
         }
@@ -722,7 +724,7 @@ mod tests {
             for error in [
                 Error::Disk(DiskError::from(status.clone())),
                 Error::Storage(EcstoreError::from(status.clone())),
-                Error::Io(std::io::Error::from(DiskError::from(status.clone()))),
+                Error::Io(std::io::Error::from(DiskError::from(status))),
             ] {
                 assert!(!error.is_recoverable_heal(), "application RPC errors must stay terminal: {error:?}");
             }

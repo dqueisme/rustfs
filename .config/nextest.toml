@@ -62,6 +62,10 @@ command = ['sh', '-c', 'echo RUST_MIN_STACK=33554432 >> "$NEXTEST_ENV"']
 [scripts.setup.ecstore-receipt-tmpdir]
 command = ['sh', 'scripts/ci/receipt-fixture-tmpdir.sh']
 
+# Keep host fsync latency out of the namespace deadlock deadline.
+[scripts.setup.ecstore-namespace-lock-tmpdir]
+command = ['sh', 'scripts/ci/receipt-fixture-tmpdir.sh', 'namespace-locks']
+
 # The serial ILM selection builds the same deep storage futures in both the
 # lifecycle transition module and scanner integration binary. Different tests
 # in each have overflowed first across otherwise unrelated CI runs.
@@ -85,7 +89,8 @@ package(rustfs-ecstore) & (
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-filter = 'package(rustfs) & test(/^connect::diagnostics::schedule::tests::/)'
+# Both scheduler fixtures write receipts to disk under real retry deadlines.
+filter = 'package(rustfs) & (test(/^connect::diagnostics::schedule::tests::/) | (binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt)))'
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
@@ -97,6 +102,11 @@ threads-required = "num-test-threads"
 # preserving the probes' internal concurrency, deadlines, and assertions.
 [[profile.default.overrides]]
 filter = '(package(rustfs-ecstore) & (test(/^core::pools_test::decommission_lock_order_tests::(active_decommission_migration_does_not_invert_capacity_and_delete_object(_tag)?_locks|decommission_moves_a_transitioned_version_expired_by_a_delete_all_rule_without_stalling)$/) | test(=services::integrity::tests::audit_migration_and_ack_recovery_preserve_source_and_reject_conflicts))) | (package(rustfs-heal) & test(=heal::mrf_queue::partial_write::tests::durable_retry_submission_error_keeps_checkpoint_and_uses_backoff))'
+threads-required = "num-test-threads"
+
+# These eight-disk namespace-owner probes overlap durable cleanup with a lock contender. Reserve capacity so sibling disk fixtures cannot consume their lock and completion budgets.
+[[profile.default.overrides]]
+filter = 'package(rustfs-ecstore) & test(/^store::object::tests::(canceled_create_retains_usage_cleanup_namespace_owner|batch_delete_excludes_recovery_on_nonzero_pool|delete_excludes_recovery_with_(disjoint|identical|overlapping)_pool_lock_clients)$/)'
 threads-required = "num-test-threads"
 
 # These eight-disk decommission fixtures exercise concurrent retries,
@@ -136,24 +146,26 @@ setup = 'ecstore-large-stack'
 filter = '(package(rustfs) & test(/^(admin::handlers::replication::target_repair_tests::[a-z_]+|admin::handlers::plugin_attempt::v2_tests::delegation_v2_persists_and_vends_with_real_parent_intersection|admin::handlers::site_replication::tests::durable_iam_state_apply_iam_item_rejects_a_stale_recreate_after_a_replicated_delete|admin::service::federated_identity::tests::(binding_keeps_explicit_iam_mapping_strict|markerless_legacy_oidc_session_crosses_auth_and_iam_deletion_boundaries)|storage::scanner_dirty_journal::tests::(clear_callback_keeps_unknown_coverage_until_all_pending_work_is_confirmed|owned_journals_keep_peer_records_after_interleaved_writes_and_clear))$/)) | (package(rustfs-heal) & ((binary(heal_b5_versioned_regression_test) & test(/^serial_tests::(test_heal_unversioned_bucket_e2e|test_historical_null_recursive_heal_restores_physical_versions|test_recursive_deep_heal_reports_stale_delete_marker_repair)$/)) | (binary(usage_observation_read_repair_test) & test(=usage_observation_read_repair_survives_snapshot_cleanup)))) | (package(rustfs-test-utils) & test(=data_usage_snapshot_tests::data_usage_snapshot_recovery_wires_primary_backup_and_negative_cache))'
 setup = 'ecstore-base-stack'
 
+# The multipart refusal fixture composes real-store setup, abort, quota and legal-hold futures.
 [[profile.default.scripts]]
-filter = 'package(rustfs-ecstore) | package(rustfs-s3select-api) | package(rustfs-scanner) | (package(rustfs) & test(/^(app::multipart_usecase::complete::tests::concurrent_completions_share_durable_bucket_quota_reservations|app::object::delete::tests::compressed_delete_requests_update_observed_usage_without_releasing_quota_floor|app::object::internal_put::tests::internal_multipart_roundtrip_completes_and_abort_leaves_nothing|app::object::restore::tests::execute_restore_object_maps_failures_to_typed_s3_errors|storage::access::tests::(delete_object_access_captures_authorized_bucket_incarnation|copy_operations_reject_recreated_source_bucket_after_authorization|request_slot_keeps_bucket_policy_bound_to_its_store))$/))'
+filter = 'package(rustfs-ecstore) | package(rustfs-s3select-api) | package(rustfs-scanner) | (package(rustfs) & test(/^(app::multipart_usecase::complete::tests::completion_absent_binding_refusal_order_baseline|app::multipart_usecase::complete::tests::concurrent_completions_share_durable_bucket_quota_reservations|app::object::delete::tests::compressed_delete_requests_update_observed_usage_without_releasing_quota_floor|app::object::internal_put::tests::internal_multipart_roundtrip_completes_and_abort_leaves_nothing|app::object::restore::tests::execute_restore_object_maps_failures_to_typed_s3_errors|storage::access_owned::tests::generation_guards::(delete_object_access_captures_authorized_bucket_incarnation|copy_operations_reject_recreated_source_bucket_after_authorization|request_slot_keeps_bucket_policy_bound_to_its_store))$/))'
 setup = 'ecstore-base-stack'
 
 # These handler/store fixtures and the relocated-pool GET compose deep storage
-# futures in libtest threads; on Linux they overflow the default 2 MiB stack.
+# futures in libtest threads; they overflow the default 2 MiB stack.
+# The real Lance Catalog fixture composes the same ECStore publication path.
 [[profile.default.scripts]]
-filter = 'package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body))'
+filter = 'package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body) | test(=startup_services::tests::managed_lance_ecstore_catalog_commits_exact_files))'
 setup = 'ecstore-base-stack'
 
 [[profile.default.scripts]]
 filter = 'binary(lifecycle_integration_test) | (package(rustfs) & test(/^app::lifecycle_transition_api_test::/))'
 setup = 'lifecycle-large-stack'
 
-# This conditional GET fixture composes real-store futures that overflowed
-# the default Linux test-thread stack.
+# These conditional GET and delete-marker fixtures overflowed the default
+# Linux test-thread stack while composing real-store futures.
 [[profile.default.scripts]]
-filter = 'package(rustfs) & test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data)'
+filter = 'package(rustfs) & (test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data) | test(=app::delete_objects_stat_gating_test::batch_delete_can_purge_an_explicit_delete_marker_version))'
 setup = 'ecstore-large-stack'
 
 # These heal fixtures compose deep real-store recovery futures that can
@@ -247,7 +259,7 @@ threads-required = "num-test-threads"
 # peers complete durable IO. Reserve capacity from unrelated test processes;
 # the shared fixture's durable_iam_state_ prefix keeps the whole family together.
 [[profile.default.overrides]]
-filter = 'package(rustfs) & test(/^admin::handlers::site_replication::tests::durable_iam_state_/)'
+filter = 'package(rustfs) & test(/^admin::handlers::site_replication::(tests::durable_iam_state_|removal_tests::decommission_durable_)/)'
 threads-required = "num-test-threads"
 
 # Real target-repair and rebalance-stop fixtures commit durable metadata while
@@ -391,7 +403,7 @@ package(rustfs-ecstore) & (
 threads-required = "num-test-threads"
 
 [[profile.ci.overrides]]
-filter = 'package(rustfs) & test(/^connect::diagnostics::schedule::tests::/)'
+filter = 'package(rustfs) & (test(/^connect::diagnostics::schedule::tests::/) | (binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt)))'
 threads-required = "num-test-threads"
 
 [[profile.ci.overrides]]
@@ -403,6 +415,26 @@ threads-required = "num-test-threads"
 # preserving the probes' internal concurrency, deadlines, and assertions.
 [[profile.ci.overrides]]
 filter = '(package(rustfs-ecstore) & (test(/^core::pools_test::decommission_lock_order_tests::(active_decommission_migration_does_not_invert_capacity_and_delete_object(_tag)?_locks|decommission_moves_a_transitioned_version_expired_by_a_delete_all_rule_without_stalling)$/) | test(=services::integrity::tests::audit_migration_and_ack_recovery_preserve_source_and_reject_conflicts))) | (package(rustfs-heal) & test(=heal::mrf_queue::partial_write::tests::durable_retry_submission_error_keeps_checkpoint_and_uses_backoff))'
+threads-required = "num-test-threads"
+
+# These eight-disk namespace-owner probes overlap durable cleanup with a lock contender. Reserve capacity so sibling disk fixtures cannot consume their lock and completion budgets.
+[[profile.ci.overrides]]
+filter = 'package(rustfs-ecstore) & test(/^store::object::tests::(canceled_create_retains_usage_cleanup_namespace_owner|batch_delete_excludes_recovery_on_nonzero_pool|delete_excludes_recovery_with_(disjoint|identical|overlapping)_pool_lock_clients)$/)'
+threads-required = "num-test-threads"
+
+# Isolate the quota, physical Apply barrier and same-name multipart lock probes from
+# competing disk fixtures. Keep their deadlines and internal concurrency.
+[[profile.ci.overrides]]
+filter = """
+package(rustfs-ecstore) & (
+    test(=bucket::quota::checker::tests::concurrent_puts_across_protocol_migration_are_accounted_exactly_once)
+    | test(=bucket::quota::checker::tests::reporting_retirement::durable_quota_reporting_retires_degraded_floors_without_changing_ledger_admission)
+    | test(=bucket::quota::reservation::tests::quota_reconciliation_survives_waiter_cancellation_and_rechecks_configuration)
+    | test(=core::pools::native_recovery::integration_tests::pool_meta_native_physical_runtime_fork_after_apply_latches_original_gate)
+    | test(=set_disk::ops::multipart::same_name_object_namespace_lock_tests::same_name_key_writes_succeed_on_unversioned_versioned_and_hard_quota_buckets)
+    | test(=set_disk::ops::multipart::same_name_object_namespace_lock_tests::same_name_object_write_lock_does_not_block_other_keys_on_versioned_bucket)
+)
+"""
 threads-required = "num-test-threads"
 
 # These eight-disk decommission fixtures exercise concurrent retries,
@@ -446,6 +478,15 @@ filter = 'package(rustfs-ecstore) & test(=store::init::tests::decommission_durab
 setup = 'ecstore-receipt-tmpdir'
 
 [[profile.ci.scripts]]
+filter = """
+package(rustfs-ecstore) & (
+    test(=set_disk::ops::multipart::same_name_object_namespace_lock_tests::same_name_key_writes_succeed_on_unversioned_versioned_and_hard_quota_buckets)
+    | test(=set_disk::ops::multipart::same_name_object_namespace_lock_tests::same_name_object_write_lock_does_not_block_other_keys_on_versioned_bucket)
+)
+"""
+setup = 'ecstore-namespace-lock-tmpdir'
+
+[[profile.ci.scripts]]
 filter = 'package(rustfs-ecstore) & test(/^(bucket::lifecycle::bucket_lifecycle_ops::tests::manual_transition_worker_result_recovery_marks_unknown_for_corrupt_marker|services::rebalance::entry::tests::real_rebalance_run_fence_loss_blocks_multipart_publication|store::init::tests::(batch_transitioned_delete_uses_free_version_per_item|decommission_entry_(allows_free_version_consumed_before_source_lock|rejects_subquorum_free_version_conflict_and_retains_source|skips_cleanup_only_marker_when_free_version_is_present)|dispatched_tier_delete_recovery_(checks_later_pool_then_commits_after_source_removal|finds_directory_source_on_encoded_set|retains_journal_on_source_metadata_error)|force_tier_remove_blocks_on_physical_free_version_hidden_by_other_pool|legacy_unknown_transition_delete_falls_back_for_single_batch_and_blocks_prefix|multi_pool_(recursive_prefix_rejects_legacy_or_hidden_merge_loser_before_delete|same_remote_tuple_(batch|single)_delete_waits_for_all_sources|same_tuple_recursive_prefix_uses_one_journal_owner|transitioned_delete_persists_one_free_version_per_remote_tuple)|recursive_prefix_partial_(pool|set)_failure_keeps_prepared_cleanup_owners|restored_transitioned_delete_uses_free_version_as_cleanup_owner|stable_transitioned_recursive_prefix_delete_uses_journal_owners|suspended_null_transition_delete_uses_free_version_as_sole_owner|tier_mutation_peer_handler_applies_prepare_commit_and_abort_idempotently|transition_response_loss_persists_unknown_outcome_for_provider_recovery|transition_transaction_recovery_(drops_record_after_confirmed_local_commit|keeps_cleanup_pending_local_commit)|transitioned_delete_(free_version_replays_after_store_restart|local_quorum_failure_rolls_back_without_cleanup_owner|uses_free_version_as_cleanup_owner)|versioned_delete_marker_keeps_transitioned_source_and_remote_object|versioned_explicit_transition_delete_preserves_other_version_then_allows_bucket_delete))$/)'
 setup = 'ecstore-large-stack'
 
@@ -455,21 +496,21 @@ filter = '(package(rustfs) & test(/^(admin::handlers::replication::target_repair
 setup = 'ecstore-base-stack'
 
 [[profile.ci.scripts]]
-filter = 'package(rustfs-ecstore) | package(rustfs-s3select-api) | package(rustfs-scanner) | (package(rustfs) & test(/^(app::multipart_usecase::complete::tests::concurrent_completions_share_durable_bucket_quota_reservations|app::object::delete::tests::compressed_delete_requests_update_observed_usage_without_releasing_quota_floor|app::object::internal_put::tests::internal_multipart_roundtrip_completes_and_abort_leaves_nothing|app::object::restore::tests::execute_restore_object_maps_failures_to_typed_s3_errors|storage::access::tests::(delete_object_access_captures_authorized_bucket_incarnation|copy_operations_reject_recreated_source_bucket_after_authorization|request_slot_keeps_bucket_policy_bound_to_its_store))$/))'
+filter = 'package(rustfs-ecstore) | package(rustfs-s3select-api) | package(rustfs-scanner) | (package(rustfs) & test(/^(app::multipart_usecase::complete::tests::completion_absent_binding_refusal_order_baseline|app::multipart_usecase::complete::tests::concurrent_completions_share_durable_bucket_quota_reservations|app::object::delete::tests::compressed_delete_requests_update_observed_usage_without_releasing_quota_floor|app::object::internal_put::tests::internal_multipart_roundtrip_completes_and_abort_leaves_nothing|app::object::restore::tests::execute_restore_object_maps_failures_to_typed_s3_errors|storage::access_owned::tests::generation_guards::(delete_object_access_captures_authorized_bucket_incarnation|copy_operations_reject_recreated_source_bucket_after_authorization|request_slot_keeps_bucket_policy_bound_to_its_store))$/))'
 setup = 'ecstore-base-stack'
 
 [[profile.ci.scripts]]
-filter = 'package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body))'
+filter = 'package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body) | test(=startup_services::tests::managed_lance_ecstore_catalog_commits_exact_files))'
 setup = 'ecstore-base-stack'
 
 [[profile.ci.scripts]]
 filter = 'binary(lifecycle_integration_test) | (package(rustfs) & test(/^app::lifecycle_transition_api_test::/))'
 setup = 'lifecycle-large-stack'
 
-# This conditional GET fixture composes real-store futures that overflowed
-# the default Linux test-thread stack.
+# These conditional GET and delete-marker fixtures overflowed the default
+# Linux test-thread stack while composing real-store futures.
 [[profile.ci.scripts]]
-filter = 'package(rustfs) & test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data)'
+filter = 'package(rustfs) & (test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data) | test(=app::delete_objects_stat_gating_test::batch_delete_can_purge_an_explicit_delete_marker_version))'
 setup = 'ecstore-large-stack'
 
 # These heal fixtures compose deep real-store recovery futures that can
@@ -571,7 +612,7 @@ threads-required = "num-test-threads"
 # Keep the same IAM/state fixture capacity reservation in CI without changing the
 # production lock deadline, internal concurrency, assertions, or retry policy.
 [[profile.ci.overrides]]
-filter = 'package(rustfs) & test(/^admin::handlers::site_replication::tests::durable_iam_state_/)'
+filter = 'package(rustfs) & test(/^admin::handlers::site_replication::(tests::durable_iam_state_|removal_tests::decommission_durable_)/)'
 threads-required = "num-test-threads"
 
 # Match the real admin fixture capacity reservation without retries or changes
@@ -712,16 +753,25 @@ test-group = 'ecstore-serial-flaky'
 # fixture as the existing smoke modules.
 #
 # Dual-stack differential (rustfs/backlog#2740): `dual_stack_differential::`
-# starts two single-node servers from the same binary, one per
-# RUSTFS_S3_STACK value, on random ports with isolated temp dirs, and runs one
-# SDK script covering every operation of `impl S3 for FS` against both. Its
+# starts two single-node servers on random ports with isolated temp
+# dirs, and runs one SDK script covering every S3 operation against both. Its
 # comparator unit tests need no server. It meets the admission criteria
 # unchanged; the module clause admits a new differential test without another
 # filter edit.
+#
+# Force-delete authorization, table LIST isolation, OIDC web-identity, and
+# auth-failure audit (rustfs/backlog#2675, rustfs/backlog#2724,
+# rustfs/backlog#1151 sec-15): fast, single-node, random-port security
+# regressions using in-process mocks only.
+# Exact test names are pinned for `delete_authorization_test` and
+# `table_list_isolation_test` so the 1001-object / 1050-object large-page
+# fixtures remain in `e2e-full` without slowing the PR smoke lane.
 [profile.e2e-smoke]
 default-filter = """
     package(e2e_test) & (
-        test(/^(delete_marker_migration_semantics|version_id_regression|list_objects_v2_pagination|list_object_versions_regression|list_objects_duplicates|list_buckets_double_slash|list_buckets_auth|list_buckets_iam_filter|leading_slash_key|special_chars|create_bucket_region|delete_objects_versioning|head_object_consistency|head_object_range|copy_object_metadata|copy_object_tagging|copy_source_invalid_date|content_encoding|compression|multipart_storage_class|multipart_upload_id|storage_class_capability|ssec_copy|anonymous_access|bucket_policy_check|presigned_negative|negative_sigv4|admin_auth|notification_webhook|tls_hot_reload|console_smoke|admin_iam_crud|admin_pools|sts_query_compat|data_usage)_test::|^fake_s3_target::/)
+        test(/^(access_request_validation|delete_marker_migration_semantics|version_id_regression|list_objects_v2_pagination|list_object_versions_regression|list_objects_duplicates|list_buckets_double_slash|list_buckets_auth|list_buckets_iam_filter|leading_slash_key|special_chars|create_bucket_region|delete_objects_versioning|head_object_consistency|head_object_range|copy_object_metadata|copy_object_tagging|copy_source_invalid_date|content_encoding|compression|multipart_storage_class|multipart_upload_id|storage_class_capability|ssec_copy|anonymous_access|bucket_policy_check|presigned_negative|negative_sigv4|admin_auth|auth_failure_audit|oidc_web_identity_e2e|notification_webhook|tls_hot_reload|console_smoke|admin_iam_crud|admin_pools|sts_query_compat|data_usage)_test::|^fake_s3_target::/)
+        | test(/^delete_authorization_test::(sdk_version_deletion_requires_only_delete_object_version|sdk_list_bucket_and_list_bucket_versions_permissions_are_independent|explicit_force_delete_permission_removes_prefix_versions_and_delete_markers|force_delete_header_requires_explicit_permission|force_delete_authorizes_only_its_path_scope_without_list_permissions|force_directory_delete_cannot_remove_an_unauthorized_colliding_parent|force_unversioned_directory_requires_only_delete_object|force_delete_denied_child_preserves_every_object_despite_bucket_allow|force_delete_denied_historical_version_preserves_versions_and_markers|sdk_ordinary_deletion_preserves_versions_and_directory_children|sdk_delete_objects_force_header_keeps_explicit_item_scope|anonymous_force_delete_and_spoofed_replica_headers_are_denied_despite_public_bucket_policy|force_delete_enforces_object_lock_governance_bypass_compliance_and_legal_hold)$/)
+        | test(/^table_list_isolation_test::table_list_isolation_covers_v2_versions_multipart_uploads_and_cursor_attacks$/)
         | test(/^replication_extension_test::(test_replication_check_succeeds_with_remote_target|test_replication_check_rejects_target_without_object_lock|test_set_remote_target_rejects_unversioned_source_bucket|test_replication_check_rejects_unversioned_source_bucket|test_replication_check_rejects_missing_replication_config|test_replication_check_rejects_invalid_bucket|test_set_remote_target_rejects_same_bucket_on_same_deployment|test_set_remote_target_rejects_unversioned_target_bucket|test_set_remote_target_update_requires_arn|test_set_remote_target_update_rejects_missing_target|test_set_remote_target_rejects_invalid_target_url|test_set_remote_target_rejects_self_signed_https_target_without_skip_tls_verify|test_set_remote_target_rejects_private_ca_https_target_without_ca_cert_pem|test_list_remote_targets_rejects_empty_bucket|test_list_remote_targets_rejects_invalid_bucket|test_remove_remote_target_rejects_missing_target|test_remove_remote_target_rejects_missing_arn|test_remove_remote_target_rejects_invalid_bucket|test_remove_remote_target_rejects_target_used_by_replication|test_delete_bucket_replication_removes_remote_target)$/)
         | test(/^reliant::lifecycle::/)
         | test(/^conditional_delete_objects_test::/)
@@ -862,6 +912,34 @@ slow-timeout = { period = "120s", terminate-after = 6 }
 [profile.e2e-distributed.junit]
 path = "junit.xml"
 
+# This recovery case waits for the production 900-second lease to expire.
+[[profile.e2e-distributed.overrides]]
+filter = 'package(e2e_test) & test(=distributed::catalog_fault_acceptance_test::catalog_m4_acceptance_test::catalog_m4_d05_test::catalog_m4_d05_ann_result_interruption_recovers_after_process_restart)'
+slow-timeout = { period = "120s", terminate-after = 15 }
+
+# These GC cases wait for the production orphan retention interval.
+[[profile.e2e-distributed.overrides]]
+filter = 'package(e2e_test) & test(=distributed::catalog_fault_acceptance_test::catalog_m4_acceptance_test::catalog_m4_d08_test::catalog_m4_d08_long_query_gc_and_restart_preserve_references)'
+slow-timeout = { period = "120s", terminate-after = 15 }
+
+[[profile.e2e-distributed.overrides]]
+filter = 'package(e2e_test) & test(=distributed::catalog_fault_acceptance_test::catalog_m4_acceptance_test::catalog_m4_d10_test::catalog_m4_d10_failed_sdk_candidate_retains_v2_charge_until_physical_gc)'
+slow-timeout = { period = "120s", terminate-after = 20 }
+
+
+# These bucket-retirement cases retain the production 900-second GC age.
+[[profile.e2e-distributed.overrides]]
+filter = 'package(e2e_test) & test(=distributed::catalog_fault_acceptance_test::catalog_m4_acceptance_test::catalog_m4_d09_bucket_delete_test::catalog_m4_d09_used_bucket_delete_recreate_and_isolation)'
+slow-timeout = { period = "120s", terminate-after = 18 }
+
+[[profile.e2e-distributed.overrides]]
+filter = 'package(e2e_test) & test(=distributed::catalog_fault_acceptance_test::catalog_m4_acceptance_test::catalog_m4_d09_bucket_delete_test::catalog_m4_d09_catalog_cleanup_restarts_from_published_progress)'
+slow-timeout = { period = "120s", terminate-after = 20 }
+
+[[profile.e2e-distributed.overrides]]
+filter = 'package(e2e_test) & test(=distributed::catalog_fault_acceptance_test::catalog_m4_acceptance_test::catalog_m4_d09_bucket_delete_test::catalog_m4_d09_unconfirmed_catalog_delete_remains_protected)'
+slow-timeout = { period = "120s", terminate-after = 18 }
+
 [[profile.e2e-distributed.overrides]]
 filter = 'package(e2e_test)'
 test-group = 'e2e-cluster-nightly'
@@ -950,10 +1028,11 @@ path = "junit.xml"
 # differential picks side A (shell-script stand-ins, no server, no reference
 # binary). They already run on every pull request in e2e-smoke, so e2e-full
 # excludes them to keep its selection digest unchanged.
+# ACL admission protocol tests already run on every PR in e2e-smoke.
 [profile.e2e-full]
 default-filter = """
     package(e2e_test)
-    & !test(/^protocols::/)
+    & !test(/^(protocols|access_request_validation_test)::/)
     & !test(/^(admin_timeout_regression_test|cluster_concurrency_test|cluster_multidrive_pool_test|degraded_listing_availability_test|namespace_lock_quorum_test|object_lambda_test|stale_multipart_cleanup_cluster_test)::/)
     & !test(/^distributed::/)
     & !test(/^replication_extension_test::/)
@@ -984,6 +1063,18 @@ test-group = 'e2e-inline-boundaries'
 # just as the nightly lane does, without changing membership or retry policy.
 [[profile.e2e-full.overrides]]
 filter = 'package(e2e_test) & test(/^heal_erasure_disk_rebuild_test::/)'
+test-group = 'e2e-cluster-nightly'
+
+# macOS can exceed the capability timeout when both startup CAS fixtures first
+# execute their private copies of the debug server at the same time.
+[[profile.e2e-full.overrides]]
+platform = { host = 'cfg(target_os = "macos")' }
+filter = """
+    package(e2e_test) & (
+        test(=distributed_startup_regression_test::tests::test_fresh_four_node_bootstrap_metadata_cas)
+        | test(=distributed_startup_regression_test::tests::test_two_pool_restart_repairs_missing_pool_metadata_via_bootstrap_cas)
+    )
+"""
 test-group = 'e2e-cluster-nightly'
 
 # The multi-pool crash fixture seeds three nodes and 36 drives. Reserve this
@@ -1020,4 +1111,12 @@ test-threads = 1
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 [profile.core-contract.junit]
+path = "junit.xml"
+
+# The same compiled Vector SDK cases run with KMS policy enforcement enabled.
+[profile.vector-kms]
+retries = 0
+fail-fast = false
+
+[profile.vector-kms.junit]
 path = "junit.xml"

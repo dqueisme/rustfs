@@ -15,7 +15,7 @@ Pick the lowest layer that can prove the change; add a higher-layer test only wh
 | s3s-e2e conformance | External S3 conformance tool against a live server | `./scripts/e2e-run.sh ./target/debug/rustfs <data-dir>` | Non-documentation PRs, required through `Test and Lint` (second half of the `End-to-End Tests` job) |
 | S3 compatibility | `ceph/s3-tests` (boto3; allow-list `scripts/s3-tests/implemented_tests.txt`) and MinIO `mint` | `scripts/s3-tests/run.sh`; mint via `.github/workflows/mint.yml` | Non-documentation PRs: implemented and lifecycle S3 lanes required through `Test and Lint`; the separate s3-tests workflow provides additional PR reporting and a weekly full sweep; mint: weekly, report-only |
 | Chaos / fault-injection | Single-node disk fault injection (`crates/e2e_test/src/chaos.rs`, `crates/e2e_test/src/fault_proxy.rs`) plus the 4-node kill/fresh-drive/blackhole cases in `crates/e2e_test/src/distributed/chaos_test.rs` | Part of the e2e crate (`e2e-reliability` and `e2e-distributed`) | Reliability cases with `e2e-full`; 4-node chaos nightly via `e2e-distributed` |
-| Fuzz | `cargo-fuzz` targets over untrusted parsing surfaces; isolated sub-workspace under `fuzz/` | `./scripts/fuzz/run.sh` (see [`fuzz/README.md`](../../fuzz/README.md)) | PR smoke on the paths listed in `.github/workflows/fuzz.yml`, plus nightly corpus |
+| Fuzz | `cargo-fuzz` targets over untrusted parsing surfaces in the `fuzz/` sub-workspace | `./scripts/fuzz/run.sh` (see [`fuzz/README.md`](../../fuzz/README.md)) | PR smoke on the paths listed in `scripts/fuzz/select_targets.py`, plus nightly corpus |
 | Benchmarks | Criterion benches under each crate's `benches/` | `cargo bench -p <crate>` | On demand; never a gate |
 | Conditional reads | Paired ordinary/hit/miss GET latency, throughput and read-lock measurements | `scripts/run_conditional_read_abba.py` | Local conditional-read acceptance; [guide and scope](conditional-read-benchmark.md) |
 
@@ -100,6 +100,24 @@ cargo nextest list -p e2e_test --profile e2e-smoke --message-format json \
   | jq -r '.["rust-suites"][].testcases | to_entries[] | select(.value["filter-match"].status == "matches") | .key | split("::")[0]' \
   | sort | uniq -c
 ```
+
+## Record requests from a test server
+
+The debug-only `corpus-record` feature captures S3 requests and response heads at the native S3 handler boundary. Bind the test server to loopback and use a disposable fixture with synthetic data and an allowlisted test identity. The shared E2E fixture uses `rustfsadmin-ci` when recording is enabled. The recorder rejects the shipped default root and refuses to start without an approved source. Console, admin and internode traffic are outside the S3 capture. For changes made by the outer HTTP middleware, compare the client-observed response separately.
+
+From a clean checkout, run a selected E2E scenario with the verified server:
+
+```sh
+export TMPDIR="$(mktemp -d)"
+export RUSTFS_CORPUS_DIR="$TMPDIR/capture"
+mkdir -m 700 "$RUSTFS_CORPUS_DIR"
+export RUSTFS_CORPUS_RECORD=1
+export RUSTFS_CORPUS_RECORD_SRC="rustfs-e2e@$(git rev-parse HEAD)"
+python3 scripts/e2e_binary.py build --features corpus-record
+python3 scripts/e2e_binary.py run --features corpus-record -- cargo nextest run -p e2e_test --profile e2e-full -E 'test(listing_regression_test)' --no-tests fail
+```
+
+For the Ceph implemented suite, use `s3-tests@<Ceph commit>` as the source. Keep the JSONL files in the private temporary directory. Each server process writes a separate file. The pinned gateway recorder limits memory and sanitizes entries before writing. Ingest and strictly verify the captured files with the matching gateway corpus CLI before counting unique entries. Record the suite selection, source revisions, number of recorded and admitted entries, and reference-binary comparison separately.
 
 ## Flake policy
 

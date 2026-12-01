@@ -23,13 +23,16 @@ use crate::storage::storage_api::rpc_consumer::node_service::STORAGE_CLASS_SUB_S
 #[cfg(test)]
 use crate::storage::storage_api::rpc_consumer::node_service::{CollectMetricsOpts, MetricType, find_local_disk_by_ref};
 use crate::storage::storage_api::rpc_consumer::node_service::{
-    DiskStore, ECStore, Error, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS,
-    RemoteBackgroundIo, SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION,
-    SCANNER_ACTIVITY_V6_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS, SERVICE_SIGNAL_REFRESH_CONFIG,
+    DiskStore, ECStore, Error, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
+    PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, RemoteBackgroundIo,
+    SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION,
+    SCANNER_ACTIVITY_V7_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS, SERVICE_SIGNAL_REFRESH_CONFIG,
     SERVICE_SIGNAL_RELOAD_DYNAMIC, StorageDiskRpcExt as _, StorageResult, all_local_disk_path, find_local_disk_by_ref_for_rpc,
     reload_transition_tier_config, with_remote_background_io,
 };
-use crate::storage::storage_api::runtime_sources_consumer::{EndpointServerPools, ServerContextSlot, runtime_sources};
+use crate::storage::storage_api::runtime_sources_consumer::{
+    EndpointServerPools, HealTopologyFingerprintCache, ServerContextSlot, runtime_sources,
+};
 use crate::storage::storage_api::{
     BootstrapLocalTarget, sign_tonic_rpc_response_proof, verify_tonic_canonical_body_digest, verify_tonic_mutation_body_digest,
     verify_tonic_mutation_body_digest_reject_unsigned,
@@ -72,6 +75,7 @@ use uuid::Uuid;
 #[cfg(feature = "e2e-test-hooks")]
 mod e2e_rpc_delay;
 pub(crate) mod heal;
+pub(crate) mod mrf;
 
 const LOG_COMPONENT_STORAGE: &str = "storage";
 const HEAL_CONTROL_FINGERPRINT_MAX_SIZE: usize = 256;
@@ -322,6 +326,7 @@ fn scanner_activity_response(
 ) -> ScannerActivityResponse {
     ScannerActivityResponse {
         instance_id: rustfs_scanner::scanner_activity_epoch().to_string(),
+        checkpoint_instance_id: Some(rustfs_scanner::scanner_checkpoint_instance_id().to_owned()),
         namespace_generation,
         maintenance_generation: rustfs_scanner::scanner_maintenance_generation(),
         protocol_version: rustfs_scanner::SCANNER_ACTIVITY_PROTOCOL_VERSION,
@@ -378,8 +383,31 @@ fn scanner_activity_response_v7(
     publication_blocked: bool,
 ) -> ScannerActivityResponse {
     let mut response = scanner_activity_response(namespace_generation, topology_digest, data_movement_active, dirty_usage);
+    response.protocol_version = SCANNER_ACTIVITY_V7_PROTOCOL_VERSION;
+    response.checkpoint_instance_id = None;
     response.movement_generation = Some(movement_generation);
     response.publication_blocked = Some(publication_blocked);
+    response
+}
+
+fn scanner_activity_response_v8(
+    namespace_generation: u64,
+    topology_digest: [u8; 32],
+    data_movement_active: bool,
+    dirty_usage: rustfs_scanner::ScannerDirtyUsageState,
+    movement_generation: u64,
+    publication_blocked: bool,
+) -> ScannerActivityResponse {
+    let mut response = scanner_activity_response_v7(
+        namespace_generation,
+        topology_digest,
+        data_movement_active,
+        dirty_usage,
+        movement_generation,
+        publication_blocked,
+    );
+    response.protocol_version = rustfs_scanner::SCANNER_ACTIVITY_PROTOCOL_VERSION;
+    response.checkpoint_instance_id = Some(rustfs_scanner::scanner_checkpoint_instance_id().to_owned());
     response
 }
 
@@ -389,6 +417,7 @@ fn previous_scanner_activity_response(
     data_movement_active: bool,
 ) -> ScannerActivityResponse {
     ScannerActivityResponse {
+        checkpoint_instance_id: None,
         instance_id: rustfs_scanner::scanner_activity_epoch().to_string(),
         namespace_generation,
         maintenance_generation: rustfs_scanner::scanner_maintenance_generation(),
@@ -405,6 +434,7 @@ fn previous_scanner_activity_response(
 
 fn legacy_scanner_activity_response(namespace_generation: u64) -> ScannerActivityResponse {
     ScannerActivityResponse {
+        checkpoint_instance_id: None,
         instance_id: rustfs_scanner::scanner_activity_epoch().to_string(),
         namespace_generation,
         maintenance_generation: rustfs_scanner::scanner_maintenance_generation(),
@@ -426,6 +456,7 @@ fn v6_scanner_activity_response(
     dirty_usage: rustfs_scanner::ScannerDirtyUsageState,
 ) -> ScannerActivityResponse {
     ScannerActivityResponse {
+        checkpoint_instance_id: None,
         instance_id: rustfs_scanner::scanner_activity_epoch().to_string(),
         namespace_generation,
         maintenance_generation: rustfs_scanner::scanner_maintenance_generation(),
@@ -604,6 +635,7 @@ struct QuotaTopologyCacheEntry {
     fingerprint: String,
 }
 
+#[derive(Clone)]
 enum LocalMutationTarget {
     Ready(Arc<ECStore>),
     Bootstrap(BootstrapLocalTarget),
@@ -703,9 +735,19 @@ impl std::fmt::Debug for NodeService {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn make_scanner_control_server() -> scanner_control_service_server::ScannerControlServiceServer<NodeService> {
     let limit = rustfs_protos::scoped_dirty_usage::SCOPED_DIRTY_USAGE_MAX_REQUEST_BYTES as usize;
     scanner_control_service_server::ScannerControlServiceServer::new(make_server())
+        .max_decoding_message_size(limit)
+        .max_encoding_message_size(limit)
+}
+
+pub(crate) fn make_scanner_control_server_for_slot(
+    server_ctx: Arc<ServerContextSlot>,
+) -> scanner_control_service_server::ScannerControlServiceServer<NodeService> {
+    let limit = rustfs_protos::scoped_dirty_usage::SCOPED_DIRTY_USAGE_MAX_REQUEST_BYTES as usize;
+    scanner_control_service_server::ScannerControlServiceServer::new(make_server_for_slot(server_ctx))
         .max_decoding_message_size(limit)
         .max_encoding_message_size(limit)
 }
@@ -728,9 +770,10 @@ pub fn make_server_for_context(context: Option<Arc<runtime_sources::AppContext>>
 }
 
 pub(crate) fn make_server_for_slot(server_ctx: Arc<ServerContextSlot>) -> NodeService {
-    // Unrelated RPCs retain their existing context policy. Target mutations
-    // resolve exclusively through this listener slot on each request.
-    let mut service = make_server();
+    // Do not pin the boot AppContext in `self.context`; resolve dynamically
+    // through `server_ctx` (or `current_app_context`) on every RPC so retired
+    // ECStore generations are released immediately after hot-reload.
+    let mut service = make_server_for_context(None);
     service.server_ctx = Some(server_ctx);
     service
 }
@@ -739,17 +782,17 @@ pub(crate) fn make_server_for_slot(server_ctx: Arc<ServerContextSlot>) -> NodeSe
 pub struct HealControlRpcService {
     #[cfg(test)]
     endpoint_pools: Option<EndpointServerPools>,
-    topology_fingerprint: Arc<tokio::sync::OnceCell<String>>,
+    topology_fingerprint: Arc<HealTopologyFingerprintCache>,
     #[cfg(test)]
     endpoint_pools_source: Option<Arc<tokio::sync::RwLock<Option<EndpointServerPools>>>>,
 }
 
 pub fn make_heal_control_server() -> HealControlRpcService {
-    make_heal_control_server_with_cache(Arc::new(tokio::sync::OnceCell::new()))
+    make_heal_control_server_with_cache(Arc::new(HealTopologyFingerprintCache::new()))
 }
 
 pub(crate) fn make_heal_control_server_with_cache(
-    topology_fingerprint: Arc<tokio::sync::OnceCell<String>>,
+    topology_fingerprint: Arc<HealTopologyFingerprintCache>,
 ) -> HealControlRpcService {
     HealControlRpcService {
         topology_fingerprint,
@@ -767,7 +810,7 @@ pub(crate) fn make_heal_control_server_for_source()
     (
         HealControlRpcService {
             endpoint_pools: None,
-            topology_fingerprint: Arc::new(tokio::sync::OnceCell::new()),
+            topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),
             endpoint_pools_source: Some(Arc::clone(&source)),
         },
         source,
@@ -775,27 +818,23 @@ pub(crate) fn make_heal_control_server_for_source()
 }
 
 impl HealControlRpcService {
-    async fn capability_fingerprint(&self) -> Result<&str, Status> {
+    async fn capability_fingerprint(&self) -> Result<String, Status> {
         if let Some(fingerprint) = self.topology_fingerprint.get() {
             return Ok(fingerprint);
         }
 
         #[cfg(test)]
         {
-            return self
-                .topology_fingerprint
-                .get_or_try_init(|| async {
-                    let endpoint_pools = self
-                        .endpoint_pools()
-                        .await
-                        .ok_or_else(|| Status::failed_precondition("heal control topology is not initialized"))?;
-                    tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
-                        .await
-                        .map_err(|_| Status::internal("heal control topology calculation failed"))?
-                        .map_err(|_| Status::failed_precondition("heal control topology is invalid"))
-                })
+            let endpoint_pools = self
+                .endpoint_pools()
                 .await
-                .map(String::as_str);
+                .ok_or_else(|| Status::failed_precondition("heal control topology is not initialized"))?;
+            let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
+                .await
+                .map_err(|_| Status::internal("heal control topology calculation failed"))?
+                .map_err(|_| Status::failed_precondition("heal control topology is invalid"))?;
+            let _ = self.topology_fingerprint.set(fingerprint.clone());
+            Ok(self.topology_fingerprint.get().unwrap_or(fingerprint))
         }
 
         #[cfg(not(test))]
@@ -817,7 +856,7 @@ impl HealControlRpcService {
 }
 
 pub(crate) async fn initialize_heal_topology_fingerprint(
-    cache: Arc<tokio::sync::OnceCell<String>>,
+    cache: Arc<HealTopologyFingerprintCache>,
     endpoint_pools: EndpointServerPools,
 ) -> Result<(), String> {
     initialize_heal_topology_fingerprint_with_probe(
@@ -828,12 +867,32 @@ pub(crate) async fn initialize_heal_topology_fingerprint(
     .await
 }
 
+/// Compute the heal-control topology fingerprint without mutating live caches,
+/// allowing staged topology hot-reloads to swap caches atomically at cutover.
+pub(crate) async fn compute_heal_topology_fingerprint(endpoint_pools: EndpointServerPools) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
+        .await
+        .map_err(|_| "heal control topology calculation task failed".to_string())?
+}
+
+/// Recompute and atomically replace the server's cached heal-control topology
+/// fingerprint during a live zero-downtime topology reload.
+#[allow(dead_code)]
+pub(crate) async fn refresh_heal_topology_fingerprint(
+    cache: Arc<HealTopologyFingerprintCache>,
+    endpoint_pools: EndpointServerPools,
+) -> Result<String, String> {
+    let fingerprint = compute_heal_topology_fingerprint(endpoint_pools).await?;
+    cache.replace(fingerprint.clone());
+    Ok(fingerprint)
+}
+
 async fn initialize_heal_topology_fingerprint_with_probe(
-    cache: Arc<tokio::sync::OnceCell<String>>,
+    cache: Arc<HealTopologyFingerprintCache>,
     endpoint_pools: EndpointServerPools,
     start_probe: impl FnOnce(String),
 ) -> Result<(), String> {
-    if cache.get().is_some() {
+    if cache.is_initialized() {
         return Ok(());
     }
     let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
@@ -950,12 +1009,13 @@ async fn execute_heal_control_envelope_with_manager(
 #[derive(Clone, Default)]
 pub struct TierMutationControlRpcService {
     context: Option<Arc<runtime_sources::AppContext>>,
+    server_ctx: Option<Arc<ServerContextSlot>>,
 }
 
 impl std::fmt::Debug for TierMutationControlRpcService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TierMutationControlRpcService")
-            .field("context_present", &self.context.is_some())
+            .field("context_present", &(self.context.is_some() || self.server_ctx.is_some()))
             .finish()
     }
 }
@@ -963,6 +1023,14 @@ impl std::fmt::Debug for TierMutationControlRpcService {
 pub fn make_tier_mutation_control_server() -> TierMutationControlRpcService {
     TierMutationControlRpcService {
         context: runtime_sources::current_app_context(),
+        server_ctx: None,
+    }
+}
+
+pub(crate) fn make_tier_mutation_control_server_for_slot(server_ctx: Arc<ServerContextSlot>) -> TierMutationControlRpcService {
+    TierMutationControlRpcService {
+        context: None,
+        server_ctx: Some(server_ctx),
     }
 }
 
@@ -970,12 +1038,25 @@ pub fn make_tier_mutation_control_server() -> TierMutationControlRpcService {
 pub(crate) fn make_tier_mutation_control_server_for_context(
     context: Option<Arc<runtime_sources::AppContext>>,
 ) -> TierMutationControlRpcService {
-    TierMutationControlRpcService { context }
+    TierMutationControlRpcService {
+        context,
+        server_ctx: None,
+    }
 }
 
 impl TierMutationControlRpcService {
     fn resolve_object_store(&self) -> Option<Arc<ECStore>> {
-        let context = self.context.clone().or_else(runtime_sources::current_app_context);
+        if let Some(slot) = self.server_ctx.as_ref()
+            && let Some(store) = slot.installed_object_store()
+        {
+            return Some(store);
+        }
+        let context = self
+            .server_ctx
+            .as_ref()
+            .and_then(|slot| slot.app_context())
+            .or_else(|| self.context.clone())
+            .or_else(runtime_sources::current_app_context);
         runtime_sources::current_object_store_handle_for_context(context.as_deref())
     }
 
@@ -1212,13 +1293,13 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
             return Err(Status::failed_precondition("unsupported heal control protocol version"));
         }
         let fingerprint = self.capability_fingerprint().await?;
-        if request.get_ref().topology_fingerprint != *fingerprint {
+        if request.get_ref().topology_fingerprint != fingerprint {
             return Err(Status::failed_precondition("heal control topology does not match"));
         }
         if rustfs_protos::is_heal_control_capability_probe(&request.get_ref().command) {
             let canonical_ack = rustfs_protos::canonical_heal_control_capability_ack(
                 request.get_ref().version,
-                fingerprint,
+                &fingerprint,
                 &request.get_ref().command,
             )
             .map_err(|_| Status::internal("heal control acknowledgement length cannot be represented"))?;
@@ -1298,7 +1379,7 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
         let envelope =
             rustfs_protos::heal_control::decode_envelope(&request.get_ref().command).map_err(Status::invalid_argument)?;
         let coordinator_epoch =
-            rustfs_protos::heal_control_coordinator_epoch(fingerprint).map_err(Status::failed_precondition)?;
+            rustfs_protos::heal_control_coordinator_epoch(&fingerprint).map_err(Status::failed_precondition)?;
         let result = execute_heal_control_envelope(envelope, coordinator_epoch, &endpoints).await?;
         let canonical_response = rustfs_protos::canonical_heal_control_response_body(
             request.get_ref().version,
@@ -1338,7 +1419,17 @@ impl NodeService {
     }
 
     fn resolve_object_store(&self) -> Option<Arc<ECStore>> {
-        let context = self.context.clone().or_else(runtime_sources::current_app_context);
+        if let Some(slot) = self.server_ctx.as_ref()
+            && let Some(store) = slot.installed_object_store()
+        {
+            return Some(store);
+        }
+        let context = self
+            .server_ctx
+            .as_ref()
+            .and_then(|slot| slot.app_context())
+            .or_else(|| self.context.clone())
+            .or_else(runtime_sources::current_app_context);
         runtime_sources::current_object_store_handle_for_context(context.as_deref())
     }
 
@@ -1359,8 +1450,115 @@ impl NodeService {
     }
 }
 
+/// Bound both queued and active watch work. A brief burst may wait for one of
+/// four workers, but cannot create an unbounded semaphore waiter list or gain
+/// a new operation budget after admission.
+async fn acquire_scanner_usage_watch_admission<'a>(
+    admission: &'a tokio::sync::Semaphore,
+    workers: &'a tokio::sync::Semaphore,
+    deadline: tokio::time::Instant,
+) -> Result<(tokio::sync::SemaphorePermit<'a>, tokio::sync::SemaphorePermit<'a>), Status> {
+    let admitted = admission
+        .try_acquire()
+        .map_err(|_| Status::resource_exhausted("usage watch receiver is busy"))?;
+    let worker = tokio::time::timeout_at(deadline, workers.acquire())
+        .await
+        .map_err(|_| Status::deadline_exceeded("usage watch admission timed out"))?
+        .map_err(|_| Status::unavailable("usage watch receiver stopped"))?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Status::deadline_exceeded("usage watch admission timed out"));
+    }
+    Ok((admitted, worker))
+}
+
 #[tonic::async_trait]
 impl scanner_control_service_server::ScannerControlService for NodeService {
+    async fn scanner_usage_watch(
+        &self,
+        request: Request<ScannerUsageWatchRequest>,
+    ) -> Result<Response<ScannerUsageWatchResponse>, Status> {
+        use rustfs_protos::usage_watch::*;
+        static ADMISSION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let canonical =
+            canonical_usage_watch_request(request.get_ref()).map_err(|error| Status::invalid_argument(error.to_string()))?;
+        verify_tonic_canonical_body_digest(&request, &canonical)
+            .map_err(|_| Status::permission_denied("usage watch authentication failed"))?;
+        let _admission = acquire_scanner_usage_watch_admission(&ADMISSION, &WORKERS, deadline).await?;
+        let request = request.into_inner();
+        let store = self
+            .resolve_object_store()
+            .ok_or_else(|| Status::unavailable("storage layer is not initialized"))?;
+        if store.id.is_nil() || request.owner_id != store.id.to_string() {
+            return Err(Status::failed_precondition("usage watch storage owner changed"));
+        }
+        let requests = request
+            .entries
+            .iter()
+            .map(|entry| {
+                Ok(crate::storage::storage_api::ecstore_runtime::ScannerUsageWatchRequest {
+                    bucket: entry.bucket.clone(),
+                    bucket_incarnation: Uuid::from_slice(entry.bucket_incarnation.as_ref())
+                        .map_err(|_| Status::invalid_argument("invalid watch bucket incarnation"))?,
+                    watch_id: if entry.watch_id.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            Uuid::from_slice(entry.watch_id.as_ref())
+                                .map_err(|_| Status::invalid_argument("invalid watch token"))?,
+                        )
+                    },
+                    release: entry.release,
+                    session_id: if entry.session_id.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            Uuid::from_slice(entry.session_id.as_ref())
+                                .map_err(|_| Status::invalid_argument("invalid watch session"))?,
+                        )
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+        let observations = tokio::time::timeout_at(deadline, store.scanner_usage_watch(&requests))
+            .await
+            .map_err(|_| Status::deadline_exceeded("usage watch incarnation validation timed out"))?;
+        let entries = observations
+            .into_iter()
+            .map(|observation| {
+                let mut entry = ScannerUsageWatchResult {
+                    bucket: observation.bucket,
+                    ..Default::default()
+                };
+                if let Some(known) = observation.known {
+                    entry.known = true;
+                    entry.bucket_incarnation = known.bucket_incarnation.as_bytes().to_vec().into();
+                    entry.watch_id = known.watch_id.as_bytes().to_vec().into();
+                    entry.revision = known.revision;
+                    entry.inflight = known.inflight;
+                    entry.coverage_version = known.coverage_version;
+                    entry.coverage_epoch = known.coverage_epoch;
+                    entry.lease_remaining_ms = known.lease_remaining_ms;
+                }
+                entry
+            })
+            .collect();
+        let mut response = ScannerUsageWatchResponse {
+            protocol_version: USAGE_WATCH_PROTOCOL_VERSION,
+            owner_id: store.id.to_string(),
+            session_id: store.scanner_usage_watch_session_id().as_bytes().to_vec().into(),
+            entries,
+            response_proof: Bytes::new(),
+        };
+        let body = canonical_usage_watch_response(&canonical, &response)
+            .map_err(|_| Status::internal("usage watch response is too large"))?;
+        response.response_proof = sign_tonic_rpc_response_proof(&body)
+            .map_err(|_| Status::unavailable("usage watch response authentication is unavailable"))?
+            .into();
+        Ok(Response::new(response))
+    }
+
     async fn scanner_scoped_dirty_usage_ack(
         &self,
         request: Request<ScannerScopedDirtyUsageAckRequest>,
@@ -1583,6 +1781,13 @@ impl Node for NodeService {
 
     async fn write_all(&self, request: Request<WriteAllRequest>) -> Result<Response<WriteAllResponse>, Status> {
         self.handle_write_all(request).await
+    }
+
+    async fn write_format_control(
+        &self,
+        request: Request<WriteFormatControlRequest>,
+    ) -> Result<Response<WriteAllResponse>, Status> {
+        self.handle_write_format_control(request).await
     }
 
     async fn compare_and_update_file(
@@ -1810,6 +2015,19 @@ impl Node for NodeService {
             return Err(Status::invalid_argument("incarnation-bound rename requires RenameDataAtIncarnation"));
         }
         self.handle_rename_data(request, false, false, false).await
+    }
+
+    type RenameDataBatchStream = ResponseStream<RenameDataBatchResult>;
+    async fn rename_data_batch(
+        &self,
+        request: Request<RenameDataBatchRequest>,
+    ) -> Result<Response<Self::RenameDataBatchStream>, Status> {
+        if !rustfs_utils::get_env_bool("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", false) {
+            // The feature gate is checked before authentication or mutation so
+            // mixed-version clients may safely use call-level UNIMPLEMENTED.
+            return Err(unimplemented_rpc("rename_data_batch"));
+        }
+        self.handle_rename_data_batch(request).await
     }
 
     async fn rename_multipart_data(&self, request: Request<RenameDataRequest>) -> Result<Response<RenameDataResponse>, Status> {
@@ -2136,7 +2354,12 @@ impl Node for NodeService {
         if bucket.is_empty() {
             return Err(Status::invalid_argument("bucket is required"));
         }
-        let context = self.context.clone().or_else(runtime_sources::current_app_context);
+        let context = self
+            .server_ctx
+            .as_ref()
+            .and_then(|slot| slot.app_context())
+            .or_else(|| self.context.clone())
+            .or_else(runtime_sources::current_app_context);
         let Some(stats) = runtime_sources::current_replication_stats_handle_for_context(context.as_deref()) else {
             return Ok(Response::new(GetBucketStatsDataResponse {
                 success: false,
@@ -2545,6 +2768,20 @@ impl Node for NodeService {
                 if sub_system == KMS_SIGNAL_SUBSYSTEM {
                     return Ok(kms_dynamic_config_signal_response(dry_run).await);
                 }
+                if sub_system == POOL_RELOAD_SIGNAL_SUBSYSTEM {
+                    let op = vars.get(PEER_REST_POOL_RELOAD_OP).map(String::as_str).unwrap_or_default();
+                    let payload = vars
+                        .get(PEER_REST_POOL_RELOAD_PAYLOAD)
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    return Ok(crate::pool_reload::handle_peer_pool_reload_signal(
+                        self.server_ctx.as_ref(),
+                        op,
+                        payload,
+                        dry_run,
+                    )
+                    .await);
+                }
                 let supported = sub_system == MODULE_SWITCHES_SIGNAL_SUBSYSTEM || supports_dynamic_config_rpc(sub_system);
                 if !supported {
                     return Ok(signal_service_response(
@@ -2595,7 +2832,9 @@ impl Node for NodeService {
                     return Err(Status::invalid_argument("scanner activity protocol v4 cannot acknowledge dirty usage"));
                 }
             }
-            SCANNER_ACTIVITY_V6_PROTOCOL_VERSION | rustfs_scanner::SCANNER_ACTIVITY_PROTOCOL_VERSION => {
+            SCANNER_ACTIVITY_V6_PROTOCOL_VERSION
+            | SCANNER_ACTIVITY_V7_PROTOCOL_VERSION
+            | rustfs_scanner::SCANNER_ACTIVITY_PROTOCOL_VERSION => {
                 let canonical = rustfs_protos::canonical_scanner_activity_request_body(request.get_ref())
                     .map_err(|_| Status::invalid_argument("scanner activity request is too large to authenticate"))?;
                 verify_tonic_canonical_body_digest(&request, &canonical)
@@ -2653,7 +2892,15 @@ impl Node for NodeService {
                 data_movement_active,
                 rustfs_scanner::scanner_dirty_usage_state(),
             ),
-            rustfs_scanner::SCANNER_ACTIVITY_PROTOCOL_VERSION => scanner_activity_response_v7(
+            SCANNER_ACTIVITY_V7_PROTOCOL_VERSION => scanner_activity_response_v7(
+                namespace_generation,
+                topology_digest,
+                data_movement_active,
+                rustfs_scanner::scanner_dirty_usage_state(),
+                movement_generation,
+                publication_blocked || store.scanner_data_movement_generation_exhausted(),
+            ),
+            rustfs_scanner::SCANNER_ACTIVITY_PROTOCOL_VERSION => scanner_activity_response_v8(
                 namespace_generation,
                 topology_digest,
                 data_movement_active,
@@ -2674,8 +2921,11 @@ impl Node for NodeService {
             SCANNER_ACTIVITY_V6_PROTOCOL_VERSION => {
                 rustfs_protos::canonical_scanner_activity_response_body(&challenge, &response)
             }
-            rustfs_scanner::SCANNER_ACTIVITY_PROTOCOL_VERSION => {
+            SCANNER_ACTIVITY_V7_PROTOCOL_VERSION => {
                 rustfs_protos::canonical_scanner_activity_v7_response_body(&challenge, &response)
+            }
+            rustfs_scanner::SCANNER_ACTIVITY_PROTOCOL_VERSION => {
+                rustfs_protos::canonical_scanner_activity_v8_response_body(&challenge, &response)
             }
             version => {
                 return Err(Status::internal(format!(
@@ -2856,6 +3106,59 @@ impl Node for NodeService {
                 .map_err(|_| Status::internal("scanner publication lease response is too large to authenticate"))?;
         response.response_proof = sign_tonic_rpc_response_proof(&response_body)
             .map_err(|_| Status::unavailable("scanner publication lease response authentication is unavailable"))?
+            .into();
+        Ok(Response::new(response))
+    }
+
+    async fn mrf_lifecycle(&self, request: Request<MrfLifecycleRequest>) -> Result<Response<MrfLifecycleResponse>, Status> {
+        if request.get_ref().command.len() > rustfs_protos::MRF_LIFECYCLE_MAX_COMMAND_BYTES
+            || request.get_ref().topology_fingerprint.len() != 64
+            || request.get_ref().node_id.len() != 64
+            || request.get_ref().challenge.len() != 16
+        {
+            return Err(Status::invalid_argument("invalid MRF request bounds"));
+        }
+        let canonical = request
+            .get_ref()
+            .canonical_body()
+            .map_err(|_| Status::invalid_argument("invalid MRF request size"))?;
+        verify_tonic_canonical_body_digest(&request, &canonical)
+            .map_err(|_| Status::permission_denied("MRF body authentication failed"))?;
+        let request = request.into_inner();
+        if request.protocol_version != rustfs_protos::MRF_LIFECYCLE_PROTOCOL_VERSION {
+            return Err(Status::unimplemented("unsupported MRF protocol version"));
+        }
+        let store = self
+            .resolve_object_store()
+            .ok_or_else(|| Status::unavailable("storage not initialized"))?;
+        let endpoints = store
+            .instance_endpoints()
+            .ok_or_else(|| Status::unavailable("topology unavailable"))?;
+        let fingerprint = heal::heal_topology_fingerprint(&endpoints).map_err(|_| Status::unavailable("topology unavailable"))?;
+        if fingerprint != request.topology_fingerprint
+            || !endpoints
+                .get_nodes()
+                .iter()
+                .any(|node| node.is_local && mrf::node_id(&node.grid_host) == request.node_id)
+        {
+            return Err(Status::failed_precondition("MRF target topology changed"));
+        }
+        let operation: mrf::MrfOperation =
+            serde_json::from_slice(&request.command).map_err(|_| Status::invalid_argument("invalid MRF command"))?;
+        let result = mrf::execute(operation).await;
+        let bytes = serde_json::to_vec(&result).map_err(|_| Status::internal("MRF result encoding failed"))?;
+        if bytes.len() > rustfs_protos::MRF_LIFECYCLE_MAX_MESSAGE_BYTES / 2 {
+            return Err(Status::resource_exhausted("MRF response exceeds budget"));
+        }
+        let mut response = MrfLifecycleResponse {
+            protocol_version: rustfs_protos::MRF_LIFECYCLE_PROTOCOL_VERSION,
+            result: bytes.into(),
+            response_proof: Bytes::new(),
+        };
+        let canonical = rustfs_protos::canonical_mrf_lifecycle_response_body(&request, &response)
+            .map_err(|_| Status::internal("MRF result authentication failed"))?;
+        response.response_proof = sign_tonic_rpc_response_proof(&canonical)
+            .map_err(|_| Status::unavailable("MRF result authentication unavailable"))?
             .into();
         Ok(Response::new(response))
     }
@@ -3046,6 +3349,14 @@ impl Node for NodeService {
         log_load_rebalance_meta_response_emitted!(start_rebalance);
 
         if start_rebalance {
+            if let Some(mode) = crate::pool_reload::active_maintenance_mode_reconciled(self.server_ctx.as_ref()).await {
+                let message = format!("cannot start rebalance while cluster pool maintenance mode ({}) is active", mode.as_str());
+                return Ok(Response::new(LoadRebalanceMetaResponse {
+                    error_code: None,
+                    success: false,
+                    error_info: Some(message),
+                }));
+            }
             log_background_rebalance_task_spawned!(start_rebalance);
             if let Some(message) =
                 background_rebalance_start_error_message(retry_rebalance_start_fleet_proof(|| store.start_rebalance()).await)
@@ -3080,13 +3391,21 @@ impl Node for NodeService {
         request: Request<StartDecommissionRequest>,
     ) -> Result<Response<StartDecommissionResponse>, Status> {
         verify_node_mutation_body(&request, "start decommission")?;
-        let Some(store) = runtime_sources::current_object_store_handle() else {
+        let Some(store) = self.resolve_object_store() else {
             return Ok(Response::new(StartDecommissionResponse {
                 success: false,
                 error_info: Some("errServerNotInitialized".to_string()),
                 error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
             }));
         };
+        if matches!(
+            crate::pool_reload::active_maintenance_mode_reconciled(self.server_ctx.as_ref()).await,
+            Some(crate::storage_api::pool_reload::TopologyReloadMode::Expand)
+        ) {
+            return Ok(Response::new(start_decommission_failure_response(Error::other(
+                "cannot start pool decommission while pool expansion maintenance mode is active",
+            ))));
+        }
 
         let mut indices = Vec::with_capacity(request.get_ref().pool_indices.len());
         for idx in request.into_inner().pool_indices {
@@ -3096,13 +3415,20 @@ impl Node for NodeService {
             );
         }
 
-        match store.decommission(CancellationToken::new(), indices).await {
+        match store.decommission(CancellationToken::new(), indices.clone()).await {
             Ok(()) => Ok(Response::new(StartDecommissionResponse {
                 error_code: None,
                 success: true,
                 error_info: None,
             })),
-            Err(err) => Ok(Response::new(start_decommission_failure_response(err))),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    pool_indices = ?indices,
+                    "peer start_decommission RPC failed"
+                );
+                Ok(Response::new(start_decommission_failure_response(err)))
+            }
         }
     }
 
@@ -3218,6 +3544,53 @@ impl Node for NodeService {
 #[cfg(test)]
 #[allow(unused_imports)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn usage_watch_receiver_bounds_bursts_without_rejecting_queued_work() {
+        let admission = tokio::sync::Semaphore::new(8);
+        let workers = tokio::sync::Semaphore::new(4);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut active = Vec::new();
+        for _ in 0..4 {
+            active.push(
+                super::acquire_scanner_usage_watch_admission(&admission, &workers, deadline)
+                    .await
+                    .expect("first four watch requests run"),
+            );
+        }
+        let mut queued = Vec::new();
+        for _ in 0..4 {
+            let mut waiting = Box::pin(super::acquire_scanner_usage_watch_admission(&admission, &workers, deadline));
+            assert!(
+                futures::poll!(waiting.as_mut()).is_pending(),
+                "a bounded burst waits instead of self-rejecting"
+            );
+            queued.push(waiting);
+        }
+        assert_eq!(admission.available_permits(), 0);
+        assert_eq!(workers.available_permits(), 0);
+        let overflow = super::acquire_scanner_usage_watch_admission(&admission, &workers, deadline)
+            .await
+            .expect_err("a ninth request cannot enlarge the bounded queue");
+        assert_eq!(overflow.code(), tonic::Code::ResourceExhausted);
+        drop(active);
+        let resumed = futures_util::future::join_all(queued).await;
+        assert!(resumed.iter().all(Result::is_ok));
+        assert_eq!(workers.available_permits(), 0);
+        drop(resumed);
+        assert_eq!(admission.available_permits(), 8);
+        assert_eq!(workers.available_permits(), 4);
+
+        let held = workers.acquire_many(4).await.expect("hold all processing slots");
+        let mut expired = Box::pin(super::acquire_scanner_usage_watch_admission(&admission, &workers, deadline));
+        assert!(futures::poll!(expired.as_mut()).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        let error = expired.await.expect_err("admission shares the original operation deadline");
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(admission.available_permits(), 8, "timed-out waiters release admission");
+        drop(held);
+        assert_eq!(workers.available_permits(), 4);
+    }
+
     use super::{
         CROSS_POOL_FENCE_SUPPORTED_VERSION, CollectMetricsOpts, DiskStore, Error, HEAL_CONTROL_PAYLOAD_MAX_SIZE,
         KMS_SIGNAL_SUBSYSTEM, MetricType, Node as _, NodeService, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS,
@@ -3228,7 +3601,7 @@ mod tests {
         is_rebalance_start_fleet_proof_retryable, legacy_scanner_activity_response, make_heal_control_server,
         make_heal_control_server_with_cache, make_server, make_server_for_context, make_tier_mutation_control_server_for_context,
         previous_scanner_activity_response, remove_heal_control_replay, retry_rebalance_start_fleet_proof,
-        scanner_activity_response_v7, start_decommission_failure_response, stop_rebalance_response,
+        scanner_activity_response_v7, scanner_activity_response_v8, start_decommission_failure_response, stop_rebalance_response,
         validate_admin_heal_control_start,
     };
     use crate::storage::rpc::node_service::heal::heal_topology_fingerprint;
@@ -3271,15 +3644,16 @@ mod tests {
         HealControlRequest, HealControlResponse, ListBucketRequest, ListDirRequest, ListVolumesRequest,
         LoadBucketMetadataRequest, LoadGroupRequest, LoadPolicyMappingRequest, LoadPolicyRequest, LoadRebalanceMetaRequest,
         LoadServiceAccountRequest, LoadTransitionTierConfigRequest, LoadUserRequest, LocalStorageInfoRequest, MakeBucketRequest,
-        MakeVolumeRequest, MakeVolumesRequest, Mss, PingRequest, PoolMetaNativeRecoveryRequest, PreparePartTransactionRequest,
-        ReadAllRequest, ReadAtRequest, ReadMultipleRequest, ReadVersionRequest, ReadXlRequest, RecoverDeleteTransactionRequest,
-        RecoverMultipartSourceRequest, ReloadPoolMetaRequest, ReloadSiteReplicationConfigRequest, RenameDataRequest,
-        RenameFileRequest, RenamePartRequest, ScannerActivityRequest, ScannerDirtyUsageSnapshotRequest,
-        ScannerPublicationLeaseReleaseRequest, ScannerPublicationLeaseRequest, ServerInfoRequest, SettlePartTransactionRequest,
-        SignalServiceRequest, SnapshotLeaseReleaseRequest, SnapshotLeaseRenewRequest, SnapshotLeaseRequest,
-        StartDecommissionRequest, StartProfilingRequest, StatVolumeRequest, StopRebalanceRequest, TierMutationAbortRequest,
-        TierMutationFailureClass, TierMutationPeerState, TierMutationPrepareRequest, UpdateMetacacheListingRequest,
-        UpdateMetadataRequest, VerifyFileRequest, WriteAllRequest, WriteMetadataRequest, WriteRequest,
+        MakeVolumeRequest, MakeVolumesRequest, MrfLifecycleRequest, Mss, PingRequest, PoolMetaNativeRecoveryRequest,
+        PreparePartTransactionRequest, ReadAllRequest, ReadAtRequest, ReadMultipleRequest, ReadVersionRequest, ReadXlRequest,
+        RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest, ReloadPoolMetaRequest,
+        ReloadSiteReplicationConfigRequest, RenameDataBatchItem, RenameDataBatchRequest, RenameDataRequest, RenameFileRequest,
+        RenamePartRequest, ScannerActivityRequest, ScannerDirtyUsageSnapshotRequest, ScannerPublicationLeaseReleaseRequest,
+        ScannerPublicationLeaseRequest, ServerInfoRequest, SettlePartTransactionRequest, SignalServiceRequest,
+        SnapshotLeaseReleaseRequest, SnapshotLeaseRenewRequest, SnapshotLeaseRequest, StartDecommissionRequest,
+        StartProfilingRequest, StatVolumeRequest, StopRebalanceRequest, TierMutationAbortRequest, TierMutationFailureClass,
+        TierMutationPeerState, TierMutationPrepareRequest, UpdateMetacacheListingRequest, UpdateMetadataRequest,
+        VerifyFileRequest, WriteAllRequest, WriteFormatControlRequest, WriteMetadataRequest, WriteRequest,
         heal_control_service_client::HealControlServiceClient,
         heal_control_service_server::{HealControlService as _, HealControlServiceServer},
         node_service_client::NodeServiceClient,
@@ -3297,8 +3671,9 @@ mod tests {
     use tonic::{Request, Response, Status};
     use uuid::Uuid;
 
-    const DISK_MUTATION_RPC_METHODS: [&str; 34] = [
+    const DISK_MUTATION_RPC_METHODS: [&str; 36] = [
         "renamedata",
+        "renamedatabatch",
         "renamemultipartdata",
         "recovermultipartsource",
         "renamedataatincarnation",
@@ -3316,6 +3691,7 @@ mod tests {
         "writemetadata",
         "updatemetadata",
         "writeall",
+        "writeformatcontrol",
         "compareandupdatefile",
         "delete",
         "deletepaths",
@@ -3362,6 +3738,41 @@ mod tests {
         }
         assert!(!policies.is_empty(), "NodeService must declare RPC methods");
         policies
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rename_data_batch_requires_explicit_enable_and_body_digest() {
+        let request = || {
+            Request::new(RenameDataBatchRequest {
+                src_volume: "src".to_owned(),
+                src_path: "object".to_owned(),
+                dst_volume: "dst".to_owned(),
+                dst_path: "object".to_owned(),
+                items: vec![RenameDataBatchItem {
+                    item_index: 0,
+                    disk: "disk".to_owned(),
+                    file_info_msgpack: vec![0x80].into(),
+                }],
+            })
+        };
+
+        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", Some("false"))], async {
+            let error = match make_server().rename_data_batch(request()).await {
+                Err(error) => error,
+                Ok(_) => panic!("disabled batch must be unimplemented"),
+            };
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
+        })
+        .await;
+        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", Some("true"))], async {
+            let error = match make_server().rename_data_batch(request()).await {
+                Err(error) => error,
+                Ok(_) => panic!("unsigned batch must fail closed"),
+            };
+            assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        })
+        .await;
     }
 
     #[test]
@@ -4461,6 +4872,239 @@ mod tests {
         assert!(format!("{:?}", service.local_peer).contains("LocalPeerS3Client"));
     }
 
+    mod mrf_lifecycle_rpc_tests {
+        use super::{make_server_for_context, mark_v2_authenticated, target_rpc_fixture};
+        use crate::storage::rpc::node_service::heal::heal_topology_fingerprint;
+        use crate::storage::rpc::node_service::mrf;
+        use crate::storage::storage_api::set_tonic_canonical_body_digest;
+        use bytes::Bytes;
+        use rustfs_protos::CanonicalMutationBody as _;
+        use rustfs_protos::proto_gen::node_service::MrfLifecycleRequest;
+        use rustfs_protos::proto_gen::node_service::node_service_server::NodeService as _;
+        use rustfs_protos::{
+            MRF_LIFECYCLE_MAX_COMMAND_BYTES, MRF_LIFECYCLE_PROTOCOL_VERSION, canonical_mrf_lifecycle_response_body,
+        };
+        use tonic::Request;
+
+        fn request_body() -> MrfLifecycleRequest {
+            MrfLifecycleRequest {
+                protocol_version: MRF_LIFECYCLE_PROTOCOL_VERSION,
+                topology_fingerprint: "a".repeat(64),
+                node_id: "b".repeat(64),
+                command: Bytes::from_static(br#"{"operation":"summary"}"#),
+                challenge: Bytes::from_static(&[7; 16]),
+            }
+        }
+
+        fn signed_request(body: MrfLifecycleRequest) -> Request<MrfLifecycleRequest> {
+            let canonical = body.canonical_body().expect("MRF canonical request");
+            let mut request = Request::new(body);
+            set_tonic_canonical_body_digest(&mut request, &canonical).expect("MRF body digest");
+            // Direct-handler precondition; wire authentication is owned by the interceptor.
+            mark_v2_authenticated(&mut request);
+            request
+        }
+
+        #[tokio::test]
+        async fn mrf_lifecycle_requires_body_bound_auth_before_storage_lookup() {
+            let service = make_server_for_context(None);
+            let body = request_body();
+            let mut digest_only = Request::new(body.clone());
+            set_tonic_canonical_body_digest(&mut digest_only, &body.canonical_body().expect("canonical body"))
+                .expect("MRF body digest");
+            let mut marker_only = Request::new(body.clone());
+            mark_v2_authenticated(&mut marker_only);
+            for request in [Request::new(body.clone()), digest_only, marker_only] {
+                assert_eq!(
+                    service
+                        .mrf_lifecycle(request)
+                        .await
+                        .expect_err("MRF reads require authenticated body binding")
+                        .code(),
+                    tonic::Code::PermissionDenied
+                );
+            }
+            for change in [
+                |r: &mut MrfLifecycleRequest| r.protocol_version += 1,
+                |r: &mut MrfLifecycleRequest| r.topology_fingerprint = "c".repeat(64),
+                |r: &mut MrfLifecycleRequest| r.node_id = "d".repeat(64),
+                |r: &mut MrfLifecycleRequest| r.command = Bytes::from_static(br#"{"operation":"list","limit":1}"#),
+                |r: &mut MrfLifecycleRequest| r.challenge = Bytes::from_static(&[8; 16]),
+            ] {
+                let mut request = signed_request(body.clone());
+                change(request.get_mut());
+                assert_eq!(
+                    service
+                        .mrf_lifecycle(request)
+                        .await
+                        .expect_err("tampering with any signed request field must fail")
+                        .code(),
+                    tonic::Code::PermissionDenied
+                );
+            }
+            assert_eq!(
+                service
+                    .mrf_lifecycle(signed_request(body))
+                    .await
+                    .expect_err("authenticated request still needs storage")
+                    .code(),
+                tonic::Code::Unavailable
+            );
+        }
+
+        #[tokio::test]
+        async fn mrf_lifecycle_rejects_unsupported_protocol_and_invalid_bounds() {
+            let service = make_server_for_context(None);
+            let baseline = request_body();
+            let mut unsupported = baseline.clone();
+            unsupported.protocol_version += 1;
+            assert_eq!(
+                service
+                    .mrf_lifecycle(signed_request(unsupported))
+                    .await
+                    .expect_err("unknown MRF protocol must fail before storage lookup")
+                    .code(),
+                tonic::Code::Unimplemented
+            );
+            for change in [
+                |r: &mut MrfLifecycleRequest| r.topology_fingerprint.truncate(63),
+                |r: &mut MrfLifecycleRequest| r.topology_fingerprint.push('a'),
+                |r: &mut MrfLifecycleRequest| r.node_id.truncate(63),
+                |r: &mut MrfLifecycleRequest| r.node_id.push('b'),
+                |r: &mut MrfLifecycleRequest| r.challenge = Bytes::from_static(&[7; 15]),
+                |r: &mut MrfLifecycleRequest| r.challenge = Bytes::from_static(&[7; 17]),
+                |r: &mut MrfLifecycleRequest| r.command = vec![b' '; MRF_LIFECYCLE_MAX_COMMAND_BYTES + 1].into(),
+            ] {
+                let mut body = baseline.clone();
+                change(&mut body);
+                assert_eq!(
+                    service
+                        .mrf_lifecycle(Request::new(body))
+                        .await
+                        .expect_err("invalid bounds must be rejected before canonical copying")
+                        .code(),
+                    tonic::Code::InvalidArgument
+                );
+            }
+            let mut at_limit = baseline;
+            let mut command = at_limit.command.to_vec();
+            command.resize(MRF_LIFECYCLE_MAX_COMMAND_BYTES, b' ');
+            at_limit.command = command.into();
+            assert_eq!(
+                service
+                    .mrf_lifecycle(signed_request(at_limit))
+                    .await
+                    .expect_err("maximum-sized request passes bounds but needs storage")
+                    .code(),
+                tonic::Code::Unavailable
+            );
+        }
+
+        #[tokio::test]
+        async fn mrf_lifecycle_checks_target_and_signs_observation_for_exact_request() {
+            let _ = rustfs_credentials::set_global_rpc_secret("mrf-node-observation-test-secret".into());
+            let fixture = target_rpc_fixture().await;
+            fixture.instance.set_endpoints(fixture.env.endpoint_pools.clone());
+            let endpoints = fixture.env.ecstore.instance_endpoints().expect("fixture topology");
+            let local_id = endpoints
+                .get_nodes()
+                .iter()
+                .find(|node| node.is_local)
+                .map(|node| mrf::node_id(&node.grid_host))
+                .expect("fixture local node");
+            let body = MrfLifecycleRequest {
+                topology_fingerprint: heal_topology_fingerprint(&endpoints).expect("fixture topology fingerprint"),
+                node_id: local_id,
+                ..request_body()
+            };
+            let service = make_server_for_context(Some(fixture.context.clone()));
+            for change in [
+                |r: &mut MrfLifecycleRequest| r.topology_fingerprint = "0".repeat(64),
+                |r: &mut MrfLifecycleRequest| r.node_id = mrf::node_id("not-a-cluster-node"),
+            ] {
+                let mut changed = body.clone();
+                change(&mut changed);
+                assert_eq!(
+                    service
+                        .mrf_lifecycle(signed_request(changed))
+                        .await
+                        .expect_err("signed requests cannot target another topology or node")
+                        .code(),
+                    tonic::Code::FailedPrecondition
+                );
+            }
+            for command in [
+                br#"{"operation":"summary","force":true}"#.as_slice(),
+                br#"{"operation":"unknown"}"#,
+                b"not-json",
+            ] {
+                let mut malformed = body.clone();
+                malformed.command = Bytes::copy_from_slice(command);
+                assert_eq!(
+                    service
+                        .mrf_lifecycle(signed_request(malformed))
+                        .await
+                        .expect_err("unsupported MRF commands must not execute")
+                        .code(),
+                    tonic::Code::InvalidArgument
+                );
+            }
+            let response = service
+                .mrf_lifecycle(signed_request(body.clone()))
+                .await
+                .expect("valid authenticated target returns a signed observation")
+                .into_inner();
+            assert_eq!(response.protocol_version, MRF_LIFECYCLE_PROTOCOL_VERSION);
+            assert!(
+                matches!(
+                    serde_json::from_slice::<mrf::MrfReply>(&response.result).expect("MRF observation result"),
+                    mrf::MrfReply::Error { code } if code == "unavailable"
+                ),
+                "an uninitialized controller must not become an empty healthy summary"
+            );
+            let canonical = canonical_mrf_lifecycle_response_body(&body, &response).expect("MRF response body");
+            crate::storage::storage_api::verify_tonic_rpc_response_proof(&canonical, &response.response_proof)
+                .expect("response proof must authenticate the observation");
+            for change in [
+                |r: &mut MrfLifecycleRequest| r.protocol_version += 1,
+                |r: &mut MrfLifecycleRequest| r.topology_fingerprint = "1".repeat(64),
+                |r: &mut MrfLifecycleRequest| r.node_id = "2".repeat(64),
+                |r: &mut MrfLifecycleRequest| r.command = Bytes::from_static(br#"{"operation":"list","limit":1}"#),
+                |r: &mut MrfLifecycleRequest| r.challenge = Bytes::from_static(&[8; 16]),
+            ] {
+                let mut changed = body.clone();
+                change(&mut changed);
+                let changed_canonical =
+                    canonical_mrf_lifecycle_response_body(&changed, &response).expect("changed request context");
+                assert!(
+                    crate::storage::storage_api::verify_tonic_rpc_response_proof(&changed_canonical, &response.response_proof)
+                        .is_err(),
+                    "response proof must not replay for another request"
+                );
+            }
+            for changed in [
+                rustfs_protos::proto_gen::node_service::MrfLifecycleResponse {
+                    protocol_version: response.protocol_version + 1,
+                    ..response.clone()
+                },
+                rustfs_protos::proto_gen::node_service::MrfLifecycleResponse {
+                    result: Bytes::from_static(br#"{"result":"error","code":"checkpoint_unreadable"}"#),
+                    ..response.clone()
+                },
+            ] {
+                let changed_canonical = canonical_mrf_lifecycle_response_body(&body, &changed).expect("changed response");
+                assert!(
+                    crate::storage::storage_api::verify_tonic_rpc_response_proof(&changed_canonical, &response.response_proof)
+                        .is_err(),
+                    "altered response fields must invalidate the proof"
+                );
+            }
+            let mut changed_proof = response.response_proof.to_vec();
+            changed_proof[0] ^= 1;
+            assert!(crate::storage::storage_api::verify_tonic_rpc_response_proof(&canonical, &changed_proof).is_err());
+        }
+    }
+
     fn heal_control_request(command: &[u8]) -> Request<HealControlRequest> {
         Request::new(HealControlRequest {
             version: rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION,
@@ -4920,6 +5564,7 @@ mod tests {
     /// realistic across these copy-pasted call sites and are otherwise invisible to the digestless
     /// fail-open tests.
     #[tokio::test]
+    #[serial_test::serial]
     async fn every_mutating_handler_enforces_its_body_digest() {
         let service = make_server();
         let disk = "http://node-a:9000/data/rustfs0".to_string();
@@ -4975,6 +5620,48 @@ mod tests {
                 );
             }};
         }
+
+        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", Some("true"))], async {
+            assert!(covered_methods.insert(normalized_rpc_method("rename_data_batch")));
+            let message = RenameDataBatchRequest {
+                src_volume: "src".into(),
+                src_path: "sp".into(),
+                dst_volume: "dst".into(),
+                dst_path: "dp".into(),
+                items: vec![RenameDataBatchItem {
+                    item_index: 0,
+                    disk: disk.clone(),
+                    file_info_msgpack: vec![0x80].into(),
+                }],
+            };
+
+            let mut ok = Request::new(message.clone());
+            let body = rustfs_protos::canonical_rename_data_batch_request_body(ok.get_ref())
+                .expect("canonical batch body should encode");
+            set_tonic_canonical_body_digest(&mut ok, &body).expect("batch digest metadata should encode");
+            mark_v2_authenticated(&mut ok);
+            if let Err(status) = service.rename_data_batch(ok).await {
+                assert_ne!(
+                    status.code(),
+                    tonic::Code::PermissionDenied,
+                    "rename_data_batch: a correctly body-bound request must pass the digest gate",
+                );
+            }
+
+            let mut bad = Request::new(message);
+            set_tonic_canonical_body_digest(&mut bad, b"unrelated-canonical-body").expect("batch digest metadata should encode");
+            mark_v2_authenticated(&mut bad);
+            let error = match service.rename_data_batch(bad).await {
+                Err(error) => error,
+                Ok(_) => panic!("rename_data_batch: a tampered body must be rejected"),
+            };
+            assert_eq!(
+                error.code(),
+                tonic::Code::PermissionDenied,
+                "rename_data_batch must fail closed on a body-digest mismatch",
+            );
+        })
+        .await;
 
         assert_gated!(
             rename_data,
@@ -5146,6 +5833,15 @@ mod tests {
                 data: vec![0x01, 0x02].into(),
             },
             rustfs_protos::canonical_write_all_request_body
+        );
+        assert_gated!(
+            write_format_control,
+            WriteFormatControlRequest {
+                disk: disk.clone(),
+                path: "format.json.bootstrap".into(),
+                data: vec![0x01, 0x02].into(),
+            },
+            rustfs_protos::canonical_write_format_control_request_body
         );
         assert_gated!(
             compare_and_update_file,
@@ -6935,7 +7631,7 @@ mod tests {
     async fn server_owned_heal_topology_initialization_only_publishes_valid_layouts() {
         let topology = heal_control_test_endpoints("node-d");
         let expected = heal_topology_fingerprint(&topology).expect("test topology should hash");
-        let cache = Arc::new(tokio::sync::OnceCell::new());
+        let cache = Arc::new(super::HealTopologyFingerprintCache::new());
         let started_probe = Arc::new(std::sync::Mutex::new(None));
         let started_probe_capture = Arc::clone(&started_probe);
         initialize_heal_topology_fingerprint_with_probe(Arc::clone(&cache), topology, move |fingerprint| {
@@ -6943,12 +7639,12 @@ mod tests {
         })
         .await
         .expect("valid topology should initialize");
-        assert_eq!(cache.get(), Some(&expected));
+        assert_eq!(cache.get(), Some(expected.clone()));
         assert_eq!(started_probe.lock().expect("probe capture should not poison").as_ref(), Some(&expected));
 
         let mut invalid = heal_control_test_endpoints("node-d");
         invalid.as_mut()[0].endpoints.as_mut()[0].pool_idx = -1;
-        let invalid_cache = Arc::new(tokio::sync::OnceCell::new());
+        let invalid_cache = Arc::new(super::HealTopologyFingerprintCache::new());
         initialize_heal_topology_fingerprint(Arc::clone(&invalid_cache), invalid)
             .await
             .expect_err("invalid topology must fail closed");
@@ -7797,6 +8493,146 @@ mod tests {
             CompareAndUpdateFileOutcome::CompareAndUpdateFileMissing
         );
         assert!(matches!(disk.read_all(volume, &path).await, Err(DiskError::FileNotFound)));
+    }
+
+    #[tokio::test]
+    async fn format_control_rpc_publishes_unformatted_listener_target_in_one_call() {
+        use crate::storage::storage_api::{init_local_disks_with_instance_ctx, new_instance_ctx};
+        use rustfs_protos::proto_gen::node_service::node_service_client::NodeServiceClient;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower_http::trace::TraceLayer;
+
+        let root = tempfile::tempdir().expect("format-control RPC disk");
+        let mut endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 disk path")).expect("local endpoint");
+        endpoint.set_pool_index(0);
+        endpoint.set_set_index(0);
+        endpoint.set_disk_index(0);
+        let instance = new_instance_ctx();
+        let pool = PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 1,
+            endpoints: Endpoints::from(vec![endpoint.clone()]),
+            cmd_line: "format-control-rpc".into(),
+            platform: "test".into(),
+        };
+        init_local_disks_with_instance_ctx(&instance, EndpointServerPools::from(vec![pool]))
+            .await
+            .expect("register unformatted listener target");
+        assert!(!root.path().join(".rustfs.sys/format.json").exists());
+        let slot = super::ServerContextSlot::with_instance_context(instance);
+        let service = super::make_server_for_slot(slot);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("format-control listener");
+        let address = listener.local_addr().expect("listener address");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = calls.clone();
+        let trace = TraceLayer::new_for_grpc().on_request(move |request: &http::Request<_>, _: &tracing::Span| {
+            if request.uri().path() == "/node_service.NodeService/WriteFormatControl" {
+                recorded.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .layer(trace)
+                .add_service(NodeServiceServer::new(service))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = stopped.await;
+                })
+                .await
+                .expect("serve format-control target");
+        });
+        let mut client = NodeServiceClient::connect(format!("http://{address}"))
+            .await
+            .expect("connect real format-control client");
+        let drive_id = Uuid::new_v4();
+        let payload = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "version": "1",
+                "format": "xl-single",
+                "id": Uuid::new_v4(),
+                "xl": {
+                    "version": "3",
+                    "this": drive_id,
+                    "sets": [[drive_id]],
+                    "distributionAlgo": "SIPMOD+PARITY",
+                },
+            }))
+            .expect("encode a valid single-drive format plan"),
+        );
+        let message = WriteFormatControlRequest {
+            disk: endpoint.to_string(),
+            path: "format.json.bootstrap".into(),
+            data: payload.clone(),
+        };
+        let sign = |message: WriteFormatControlRequest| {
+            let mut request = Request::new(message);
+            let canonical =
+                rustfs_protos::canonical_write_format_control_request_body(request.get_ref()).expect("canonical control request");
+            set_tonic_canonical_body_digest(&mut request, &canonical).expect("body digest");
+            mark_v2_authenticated(&mut request);
+            request
+        };
+        let metrics = rustfs_io_metrics::internode_metrics::global_internode_metrics();
+        let before = metrics.snapshot();
+        let response = super::timeout(Duration::from_secs(10), client.write_format_control(sign(message.clone())))
+            .await
+            .expect("bounded atomic control RPC")
+            .expect("atomic control response")
+            .into_inner();
+        assert!(response.success, "{:?}", response.error);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one atomic publication uses one unary RPC");
+        let successful = metrics.snapshot();
+        assert_eq!(successful.incoming_requests_total - before.incoming_requests_total, 1);
+        assert_eq!(
+            successful.recv_bytes_total - before.recv_bytes_total,
+            u64::try_from(payload.len()).expect("payload length")
+        );
+        assert_eq!(successful.errors_total, before.errors_total);
+        assert_eq!(
+            tokio::fs::read(root.path().join(".rustfs.sys/format.json.bootstrap"))
+                .await
+                .expect("published control"),
+            payload
+        );
+        assert!(
+            !root.path().join(".rustfs.sys/format.json").exists(),
+            "an endpoint route needs no disk UUID"
+        );
+
+        let mut invalid = message.clone();
+        invalid.path = "../outside".into();
+        let error = client
+            .write_format_control(sign(invalid))
+            .await
+            .expect_err("invalid control path rejected before disk work");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let mut missing = message.clone();
+        missing.disk = "unregistered-format-target".into();
+        let response = client
+            .write_format_control(sign(missing))
+            .await
+            .expect("typed missing-target response")
+            .into_inner();
+        assert!(!response.success);
+        assert_eq!(response.error.expect("typed target failure").code, DiskError::DiskNotFound.to_u32());
+        let error = client
+            .write_format_control(Request::new(message))
+            .await
+            .expect_err("unsigned control mutation rejected");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        let completed = metrics.snapshot();
+        assert_eq!(completed.incoming_requests_total - before.incoming_requests_total, 2);
+        assert_eq!(
+            completed.recv_bytes_total - before.recv_bytes_total,
+            2 * u64::try_from(payload.len()).expect("payload length")
+        );
+        assert_eq!(completed.errors_total - before.errors_total, 1);
+        shutdown.send(()).expect("stop format-control server");
+        super::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("bounded server shutdown")
+            .expect("server task");
     }
 
     #[cfg(not(windows))]
@@ -8884,20 +9720,34 @@ mod tests {
     }
 
     #[cfg(not(windows))]
-    #[tokio::test]
-    async fn target_delete_quorum_failure_restores_remote_marker_and_retries_fail() {
+    struct DeleteRpcTarget {
+        remote: super::DiskStore,
+        local_disks: Vec<super::DiskStore>,
+        shutdown: tokio::sync::oneshot::Sender<()>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(not(windows))]
+    impl DeleteRpcTarget {
+        async fn close(self) {
+            self.remote.close().await.expect("close remote client");
+            let _ = self.shutdown.send(());
+            super::timeout(Duration::from_secs(10), self.server)
+                .await
+                .expect("server shuts down")
+                .expect("server task");
+        }
+    }
+
+    #[cfg(not(windows))]
+    async fn start_delete_rpc_target(fixture: &TargetRpcFixture) -> DeleteRpcTarget {
         use crate::storage::storage_api::{
-            contract::object::ObjectOperations,
-            ecstore_disk::{DeleteOptions, DiskOption, ReadOptions, new_disk},
-            ecstore_error::StorageError,
+            ecstore_disk::{DiskOption, new_disk},
             init_local_disks_with_instance_ctx,
         };
-
-        let fixture = target_rpc_fixture().await;
         let _ = rustfs_credentials::set_global_rpc_secret(Uuid::new_v4().to_string());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind DELETE target");
         let addr = listener.local_addr().expect("target address");
-        let set = fixture.env.ecstore.all_set_disks().into_iter().next().expect("erasure set");
         let mut endpoints = fixture.env.endpoint_pools.as_ref()[0].endpoints.as_ref().clone();
         let mut remote_endpoint = Endpoint::try_from(format!("http://{addr}{}", fixture.env.disk_paths[0].display()).as_str())
             .expect("remote endpoint");
@@ -8945,6 +9795,104 @@ mod tests {
         .await
         .expect("remote disk client");
         assert!(!remote.is_local());
+        DeleteRpcTarget {
+            remote,
+            local_disks,
+            shutdown,
+            server,
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn delete_versions_wire_roundtrip_preserves_json_and_binary_only_batches() {
+        use crate::storage::DiskError;
+        use crate::storage::storage_api::ecstore_disk::{DeleteOptions, FileInfoVersions, ReadOptions};
+        let fixture = target_rpc_fixture().await;
+        let target = start_delete_rpc_target(&fixture).await;
+        let disk = &target.local_disks[0];
+        let mut framed = rustfs_utils::HashAlgorithm::HighwayHash256S
+            .hash_encode(b"abc")
+            .as_ref()
+            .to_vec();
+        framed.extend_from_slice(b"abc");
+        let framed = Bytes::from(framed);
+        for (mode, enabled) in [("json", "false"), ("binary", "true")] {
+            temp_env::async_with_vars(
+                [
+                    (rustfs_config::ENV_INTERNODE_RPC_MSGPACK_ONLY, Some(enabled)),
+                    (rustfs_config::ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED, Some(enabled)),
+                ],
+                async {
+                    rustfs_protos::reset_internode_rpc_msgpack_only_cache();
+                    let bucket = format!("batch-delete-{mode}");
+                    disk.make_volume(&bucket).await.expect("create isolated batch bucket");
+                    let mut groups = Vec::new();
+                    for object in ["first", "second", "retained"] {
+                        let mut info = rustfs_filemeta::FileInfo::new(object, 1, 0);
+                        info.erasure.index = 1;
+                        info.version_id = Some(Uuid::new_v4());
+                        info.mod_time = Some(OffsetDateTime::now_utc());
+                        info.size = 3;
+                        info.add_object_part(1, "etag".to_owned(), 3, info.mod_time, 3, None, None);
+                        info.data = Some(framed.clone());
+                        info.set_inline_data();
+                        disk.write_metadata(&bucket, &bucket, object, info.clone())
+                            .await
+                            .expect("seed version");
+                        if object != "retained" {
+                            groups.push(FileInfoVersions {
+                                volume: bucket.clone(),
+                                name: object.to_owned(),
+                                versions: vec![info],
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    let errors = target.remote.delete_versions(&bucket, groups, DeleteOptions::default()).await;
+                    assert_eq!(errors, vec![None, None], "{mode} batch must delete both entries");
+                    for object in ["first", "second"] {
+                        let result = disk.read_version(&bucket, &bucket, object, "", &ReadOptions::default()).await;
+                        assert!(
+                            matches!(result, Err(DiskError::FileNotFound | DiskError::FileVersionNotFound)),
+                            "{mode} {object}: {result:?}"
+                        );
+                    }
+                    let retained = disk
+                        .read_version(
+                            &bucket,
+                            &bucket,
+                            "retained",
+                            "",
+                            &ReadOptions {
+                                read_data: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("unselected version remains readable");
+                    assert_eq!(retained.data, Some(framed.clone()));
+                    rustfs_protos::reset_internode_rpc_msgpack_only_cache();
+                },
+            )
+            .await;
+        }
+        target.close().await;
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn target_delete_quorum_failure_restores_remote_marker_and_retries_fail() {
+        use crate::storage::storage_api::{
+            contract::object::ObjectOperations,
+            ecstore_disk::{DeleteOptions, ReadOptions},
+            ecstore_error::StorageError,
+        };
+        let fixture = target_rpc_fixture().await;
+        let target = start_delete_rpc_target(&fixture).await;
+        let remote = &target.remote;
+        let local_disks = &target.local_disks;
+        let set = fixture.env.ecstore.all_set_disks().into_iter().next().expect("erasure set");
 
         let bucket = "delete-quorum-rpc";
         let object = "versioned-object";
@@ -8963,7 +9911,7 @@ mod tests {
         original.data = Some(payload.clone());
         original.set_inline_data();
         let mut before = Vec::new();
-        for disk in &local_disks {
+        for disk in local_disks {
             disk.make_volume(bucket).await.expect("create target bucket");
             disk.write_metadata(bucket, bucket, object, original.clone())
                 .await
@@ -9078,13 +10026,8 @@ mod tests {
                 assert_eq!(restored.data, Some(payload.clone()));
             }
         }
-        *set.disks.write().await = local_disks.into_iter().map(Some).collect();
-        remote.close().await.expect("close remote client");
-        let _ = shutdown.send(());
-        super::timeout(Duration::from_secs(10), server)
-            .await
-            .expect("server shuts down")
-            .expect("server task");
+        *set.disks.write().await = local_disks.iter().cloned().map(Some).collect();
+        target.close().await;
     }
 
     #[cfg(not(windows))]
@@ -10643,6 +11586,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cluster_scanner_rpc_returns_compact_node_sample() {
+        let service = create_test_node_service();
+        let request = GetMetricsRequest {
+            metric_type: rmp_serde::to_vec(&MetricType::SCANNER_SUMMARY)
+                .expect("encode scanner selector")
+                .into(),
+            opts: rmp_serde::to_vec(&CollectMetricsOpts::default())
+                .expect("encode empty filters")
+                .into(),
+        };
+        let response = service
+            .get_metrics(Request::new(request))
+            .await
+            .expect("GetMetrics")
+            .into_inner();
+        assert!(response.success);
+        let sample: rustfs_madmin::metrics::RealtimeMetrics =
+            rmp_serde::from_slice(&response.realtime_metrics).expect("named reply");
+        assert!(sample.scanner_node.is_some());
+        assert!(
+            sample.aggregated.scanner.is_none(),
+            "peer probe excludes the full scanner report and paths"
+        );
+    }
+
+    #[tokio::test]
     async fn test_get_metrics_round_trip() {
         let service = create_test_node_service();
         let metric_type = MetricType::DISK;
@@ -11303,6 +12272,16 @@ mod tests {
         assert_tampered!(reload_site_replication_config, ReloadSiteReplicationConfigRequest::default());
         assert_tampered!(signal_service, SignalServiceRequest::default());
         assert_tampered!(
+            mrf_lifecycle,
+            MrfLifecycleRequest {
+                protocol_version: rustfs_protos::MRF_LIFECYCLE_PROTOCOL_VERSION,
+                topology_fingerprint: "a".repeat(64),
+                node_id: "b".repeat(64),
+                command: Bytes::new(),
+                challenge: vec![7; 16].into(),
+            }
+        );
+        assert_tampered!(
             scanner_activity,
             ScannerActivityRequest {
                 challenge: vec![7; 16].into(),
@@ -11828,7 +12807,7 @@ mod tests {
 
     #[test]
     fn test_scanner_activity_response_uses_process_epoch_and_generations() {
-        let response = scanner_activity_response_v7(
+        let response = scanner_activity_response_v8(
             17,
             [7; 32],
             true,
@@ -11841,6 +12820,10 @@ mod tests {
         );
 
         assert_eq!(response.instance_id, rustfs_scanner::scanner_activity_epoch());
+        assert_eq!(
+            response.checkpoint_instance_id.as_deref(),
+            Some(rustfs_scanner::scanner_checkpoint_instance_id())
+        );
         assert_eq!(response.namespace_generation, 17);
         assert_eq!(response.maintenance_generation, rustfs_scanner::scanner_maintenance_generation());
         assert_eq!(response.protocol_version, rustfs_scanner::SCANNER_ACTIVITY_PROTOCOL_VERSION);
@@ -11850,6 +12833,24 @@ mod tests {
         assert!(response.dirty_usage_pending);
         assert_eq!(response.movement_generation, Some(23));
         assert_eq!(response.publication_blocked, Some(true));
+    }
+
+    #[test]
+    fn test_scanner_activity_v7_response_omits_checkpoint_continuity() {
+        let response = scanner_activity_response_v7(
+            17,
+            [7; 32],
+            false,
+            rustfs_scanner::ScannerDirtyUsageState {
+                generation: 0,
+                pending: false,
+            },
+            23,
+            false,
+        );
+        assert_eq!(response.protocol_version, 7);
+        assert_eq!(response.checkpoint_instance_id, None);
+        assert_eq!(response.movement_generation, Some(23));
     }
 
     #[test]

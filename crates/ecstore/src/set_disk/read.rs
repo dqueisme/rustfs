@@ -17,17 +17,18 @@ use super::{
     GetObjectFileInfo, GetObjectMetadataCacheCapability, GetObjectMetadataCacheEntry, GetObjectMetadataCacheGeneration,
     GetObjectMetadataCacheKey, GetObjectMetadataCacheLookupKey, GetObjectReadPolicy, HashAlgorithm, LOG_COMPONENT_ECSTORE,
     LOG_SUBSYSTEM_SET_DISK, OBJECT_OP_IGNORED_ERRS, ObjectInfo, ObjectOptions, RUSTFS_META_BUCKET, ReadOptions, Result, SetDisks,
-    StorageError, adaptive_duplex_buffer_size, build_get_codec_streaming_decode_engine, build_inline_bitrot_readers_from_refs,
-    collect_inline_data_shard_fileinfos_by_index, debug, error, get_codec_streaming_metrics_path,
-    get_codec_streaming_multipart_max_parts, get_object_read_policy, is_codec_streaming_multipart_enabled,
-    is_multipart_reader_setup_prefetch_enabled, object_fits_single_block, reduce_read_quorum_errs, to_object_err,
-    try_read_inline_data_shards_direct, warn,
+    StorageError, adaptive_duplex_buffer_size, build_get_codec_streaming_decode_engine,
+    build_inline_bitrot_readers_from_refs_with_frame_size, collect_inline_data_shard_fileinfos_by_index, debug, error,
+    get_codec_streaming_metrics_path, get_codec_streaming_multipart_max_parts, get_object_read_policy,
+    is_codec_streaming_multipart_enabled, is_multipart_reader_setup_prefetch_enabled, object_fits_single_block,
+    part_checksum_algorithm, reduce_read_quorum_errs, to_object_err, try_read_inline_data_shards_direct, warn,
 };
 use crate::diagnostics::get::{
     GET_DIRECT_MEMORY_SUBPATH_DISK_DATA_BLOCKS, GET_DIRECT_MEMORY_SUBPATH_INLINE_BUFFERED, GET_METADATA_CACHE_DECISION_HIT,
     GET_METADATA_CACHE_DECISION_MISS, GET_METADATA_CACHE_DECISION_REJECT, GET_METADATA_CACHE_DECISION_SKIP,
     GET_METADATA_CACHE_REASON_BODY_LAYOUT_REQUIRED, GET_METADATA_CACHE_REASON_DATA_MOVEMENT,
-    GET_METADATA_CACHE_REASON_DELETE_MARKER, GET_METADATA_CACHE_REASON_DIST_ERASURE,
+    GET_METADATA_CACHE_REASON_DELETE_MARKER, GET_METADATA_CACHE_REASON_DIST_ERASURE, GET_METADATA_CACHE_REASON_FENCE_LOCK_LOST,
+    GET_METADATA_CACHE_REASON_FENCE_PROOF_MISMATCH, GET_METADATA_CACHE_REASON_FENCE_PROOF_UNAVAILABLE,
     GET_METADATA_CACHE_REASON_INCL_FREE_VERSIONS, GET_METADATA_CACHE_REASON_INSUFFICIENT_CACHED_QUORUM,
     GET_METADATA_CACHE_REASON_META_BUCKET, GET_METADATA_CACHE_REASON_NO_LOCK, GET_METADATA_CACHE_REASON_NOT_FOUND_OR_EXPIRED,
     GET_METADATA_CACHE_REASON_NOT_READ_DATA, GET_METADATA_CACHE_REASON_PART_CHECKSUMS, GET_METADATA_CACHE_REASON_PART_NUMBER,
@@ -40,7 +41,7 @@ use crate::diagnostics::get::{
     get_stage_timer_if_enabled, mark_get_object_downstream_closed, record_get_object_pipeline_failure,
     record_get_object_pipeline_failure_for_path, record_get_stage_duration_if_enabled,
 };
-use crate::disk::{DiskAPI, new_disk};
+use crate::disk::{DiskAPI, new_disk_for_instance};
 use crate::io_support::bitrot::{BitrotReaderStageMetrics, DeferredReaderStripeHandle, object_mmap_read_enabled};
 use crate::set_disk::coding;
 use crate::set_disk::runtime_sources;
@@ -57,10 +58,38 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(super) const GET_OBJECT_PATH_MID_SIZE_STREAMING: &str = "mid_size_streaming";
 
+#[derive(Clone)]
+struct MetadataCacheAuthority {
+    proof: Arc<rustfs_lock::CacheFenceProof>,
+    fence: crate::object_api::NamespaceLockFence,
+}
+
+impl MetadataCacheAuthority {
+    fn from_options(opts: &ObjectOptions) -> Option<Self> {
+        Some(Self {
+            proof: opts.metadata_cache_fence_proof.clone()?,
+            fence: opts.namespace_lock_fence.clone()?,
+        })
+    }
+
+    fn is_current(&self) -> bool {
+        !self.fence.is_lock_lost()
+    }
+}
+
+struct MetadataCachePublication {
+    fi: FileInfo,
+    capability: GetObjectMetadataCacheCapability,
+    verified_inline_body: Option<Bytes>,
+    authority: Option<MetadataCacheAuthority>,
+}
+
 #[cfg(test)]
 use super::DEFAULT_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES;
 #[cfg(test)]
 use super::DEFAULT_RUSTFS_GET_CODEC_STREAMING_MIN_SIZE;
+#[cfg(test)]
+use super::ENV_RUSTFS_EXPERIMENTAL_GET_OBJECT_METADATA_CACHE_DISTRIBUTED_PROOF_ENABLE;
 #[cfg(test)]
 use super::ENV_RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED;
 #[cfg(test)]
@@ -119,16 +148,17 @@ use super::core::io_primitives::{
     BitrotReaderSetup, BitrotReaderSetupAttribution, BitrotReaderSetupMode, DeferredReaderReopener, EVENT_SET_DISK_READ,
     GetCodecStreamingReaderBuildOutcome, MetadataCacheLookup, ObjectBitrotReader, ReadRepairAdmissionSubmitter,
     ReadRepairHealSubmission, SLOW_OBJECT_READ_LOG_THRESHOLD, codec_streaming_reader_setup_fallback_reason,
-    create_bitrot_readers_until_quorum_with_preference, create_data_block_bitrot_readers, resolved_read_repair_version_id,
-    send_read_repair_heal_request, shard_read_costs_for_disks, submit_read_repair_heal, submit_read_repair_heal_with_submitter,
+    create_bitrot_readers_until_quorum_with_preference_and_frame_size, create_data_block_bitrot_readers_with_frame_size,
+    resolved_read_repair_version_id, send_read_repair_heal_request, shard_read_costs_for_disks, submit_read_repair_heal,
+    submit_read_repair_heal_with_submitter,
 };
 #[cfg(test)]
 use super::core::io_primitives::{
     ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_READER_SETUP, ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
     MultipartCodecStreamingReader, ReadRepairAdmissionFuture, ReadRepairAdmissionOutcome, collect_read_multiple_results,
     collect_read_parts_results, create_bitrot_readers_until_quorum, create_bitrot_readers_until_quorum_all_shards,
-    release_read_repair_heal_reservation, reserve_read_repair_heal, resolve_read_part_from_responses, shard_read_cost_for_disk,
-    shard_read_cost_for_endpoint,
+    create_bitrot_readers_until_quorum_with_preference, release_read_repair_heal_reservation, reserve_read_repair_heal,
+    resolve_read_part_from_responses, shard_read_cost_for_disk, shard_read_cost_for_endpoint,
 };
 #[cfg(test)]
 use super::core::metadata_quorum::{MetadataEarlyStopDecision, MetadataQuorumAccumulator};
@@ -419,7 +449,8 @@ impl SetDisks {
         // An unregistered probe must not leave a health monitor running after
         // failure/cancellation. Only an identity-validated published handle gets
         // monitoring. No replacement formatting or healing is initiated here.
-        let probe = new_disk(
+        let probe = new_disk_for_instance(
+            &self.ctx,
             endpoint,
             &DiskOption {
                 cleanup: false,
@@ -431,7 +462,8 @@ impl SetDisks {
         if self.find_disk_index(&format)? != (self.set_index, index) {
             return Err(Error::CorruptedFormat);
         }
-        let disk = new_disk(
+        let disk = new_disk_for_instance(
+            &self.ctx,
             endpoint,
             &DiskOption {
                 cleanup: false,
@@ -452,28 +484,39 @@ impl SetDisks {
         if let Some(reason) = get_object_metadata_cache_request_bypass_reason(bucket, opts, read_data) {
             return Some(reason);
         }
-        self.ctx
-            .is_dist_erasure()
-            .await
-            .then_some(GET_METADATA_CACHE_REASON_DIST_ERASURE)
+        if self.ctx.is_dist_erasure().await {
+            if !super::is_get_object_metadata_cache_distributed_proof_enabled() {
+                return Some(GET_METADATA_CACHE_REASON_DIST_ERASURE);
+            }
+            return match MetadataCacheAuthority::from_options(opts) {
+                None => Some(GET_METADATA_CACHE_REASON_FENCE_PROOF_UNAVAILABLE),
+                Some(authority) if !authority.is_current() => Some(GET_METADATA_CACHE_REASON_FENCE_LOCK_LOST),
+                Some(_) => None,
+            };
+        }
+        None
     }
 
     #[allow(dead_code, reason = "asserted by this file's tests (backlog#1823)")]
     async fn cached_get_object_fileinfo(&self, bucket: &str, object: &str) -> Option<Arc<GetObjectMetadataCacheEntry>> {
         match self.lookup_cached_get_object_fileinfo(bucket, object).await {
             MetadataCacheLookup::Hit(entry) => Some(entry),
-            MetadataCacheLookup::Miss | MetadataCacheLookup::RejectedInsufficientQuorum => None,
+            MetadataCacheLookup::Miss
+            | MetadataCacheLookup::RejectedInsufficientQuorum
+            | MetadataCacheLookup::RejectedFenceProof => None,
         }
     }
 
     async fn lookup_cached_get_object_fileinfo(&self, bucket: &str, object: &str) -> MetadataCacheLookup {
-        self.lookup_cached_get_object_fileinfo_after_get(bucket, object, || {}).await
+        self.lookup_cached_get_object_fileinfo_with_authority(bucket, object, None, || {})
+            .await
     }
 
-    async fn lookup_cached_get_object_fileinfo_after_get(
+    async fn lookup_cached_get_object_fileinfo_with_authority(
         &self,
         bucket: &str,
         object: &str,
+        authority: Option<&MetadataCacheAuthority>,
         after_get: impl FnOnce(),
     ) -> MetadataCacheLookup {
         let Some(generation) = self.get_object_metadata_cache_generation(bucket, object) else {
@@ -489,11 +532,28 @@ impl SetDisks {
             self.get_object_metadata_cache.invalidate(&key).await;
             return MetadataCacheLookup::Miss;
         }
+        if authority.is_some_and(|authority| !authority.is_current())
+            || entry.distributed_fence_proof.as_deref() != authority.map(|authority| authority.proof.as_ref())
+        {
+            self.get_object_metadata_cache.invalidate(&key).await;
+            return MetadataCacheLookup::RejectedFenceProof;
+        }
         if entry.online_disks.iter().filter(|disk| disk.is_some()).count() >= entry.read_quorum {
             MetadataCacheLookup::Hit(entry)
         } else {
             MetadataCacheLookup::RejectedInsufficientQuorum
         }
+    }
+
+    #[cfg(test)]
+    async fn lookup_cached_get_object_fileinfo_after_get(
+        &self,
+        bucket: &str,
+        object: &str,
+        after_get: impl FnOnce(),
+    ) -> MetadataCacheLookup {
+        self.lookup_cached_get_object_fileinfo_with_authority(bucket, object, None, after_get)
+            .await
     }
 
     #[cfg(test)]
@@ -511,7 +571,12 @@ impl SetDisks {
             .cache_get_object_fileinfo_owned(
                 identity,
                 generation,
-                (fi.clone(), capability, None),
+                MetadataCachePublication {
+                    fi: fi.clone(),
+                    capability,
+                    verified_inline_body: None,
+                    authority: None,
+                },
                 parts_metadata.to_vec(),
                 online_disks.to_vec(),
                 read_quorum,
@@ -523,12 +588,17 @@ impl SetDisks {
         &self,
         identity: (&str, &str),
         generation: Option<GetObjectMetadataCacheGeneration>,
-        selected: (FileInfo, GetObjectMetadataCacheCapability, Option<Bytes>),
+        publication: MetadataCachePublication,
         parts_metadata: Vec<FileInfo>,
         online_disks: Vec<Option<DiskStore>>,
         read_quorum: usize,
     ) -> GetObjectFileInfo {
-        let (fi, capability, verified_inline_body) = selected;
+        let MetadataCachePublication {
+            fi,
+            capability,
+            verified_inline_body,
+            authority,
+        } = publication;
         if fi.deleted || !fi.has_valid_erasure_geometry() {
             let mut snapshot = GetObjectFileInfo::owned(fi, parts_metadata, online_disks);
             snapshot.set_verified_inline_body(verified_inline_body);
@@ -549,25 +619,56 @@ impl SetDisks {
         };
 
         let key = GetObjectMetadataCacheKey::new(bucket, object, generation);
+        let shuffled_non_inline = (!fi.inline_data()
+            && fi.data.is_none()
+            && !parts_metadata.is_empty()
+            && online_disks.len() == parts_metadata.len()
+            && fi.erasure.distribution.len() == parts_metadata.len())
+        .then(|| {
+            let (shuffled_disks, shuffled_files) =
+                Self::shuffle_disks_and_parts_metadata_by_index(&online_disks, &parts_metadata, &fi);
+            (Arc::new(shuffled_files), Arc::new(shuffled_disks))
+        });
         let entry = Arc::new(GetObjectMetadataCacheEntry {
             created_at: Instant::now(),
             fi,
             parts_metadata,
             online_disks,
+            shuffled_non_inline,
             read_quorum,
             capability,
             verified_inline_body,
+            distributed_fence_proof: authority.as_ref().map(|authority| Arc::clone(&authority.proof)),
         });
-        self.insert_get_object_metadata_cache_entry_after_insert(key, generation, Arc::clone(&entry), || {})
-            .await;
+        self.insert_get_object_metadata_cache_entry_with_authority_after_insert(
+            key,
+            generation,
+            Arc::clone(&entry),
+            authority,
+            || {},
+        )
+        .await;
         GetObjectFileInfo::owned_published(entry)
     }
 
+    #[cfg(test)]
     async fn insert_get_object_metadata_cache_entry_after_insert(
         &self,
         key: GetObjectMetadataCacheKey,
         generation: GetObjectMetadataCacheGeneration,
         entry: Arc<GetObjectMetadataCacheEntry>,
+        after_insert: impl FnOnce(),
+    ) {
+        self.insert_get_object_metadata_cache_entry_with_authority_after_insert(key, generation, entry, None, after_insert)
+            .await;
+    }
+
+    async fn insert_get_object_metadata_cache_entry_with_authority_after_insert(
+        &self,
+        key: GetObjectMetadataCacheKey,
+        generation: GetObjectMetadataCacheGeneration,
+        entry: Arc<GetObjectMetadataCacheEntry>,
+        authority: Option<MetadataCacheAuthority>,
         after_insert: impl FnOnce(),
     ) {
         // Every publisher shares Moka's per-key compute lock. A partial snapshot
@@ -577,6 +678,7 @@ impl SetDisks {
             .and_compute_with(|current| {
                 std::future::ready(
                     if !self.is_get_object_metadata_cache_generation_current(generation)
+                        || authority.as_ref().is_some_and(|authority| !authority.is_current())
                         || (entry.capability != GetObjectMetadataCacheCapability::Full
                             && current
                                 .as_ref()
@@ -590,7 +692,9 @@ impl SetDisks {
             })
             .await;
         after_insert();
-        if self.is_get_object_metadata_cache_generation_current(generation) {
+        if self.is_get_object_metadata_cache_generation_current(generation)
+            && !authority.as_ref().is_some_and(|authority| !authority.is_current())
+        {
             return;
         }
 
@@ -838,6 +942,9 @@ impl SetDisks {
         let metadata_cache_lookup_start = get_stage_timer_if_enabled(stage_metrics_enabled);
         let cache_bypass_reason = self.get_object_metadata_cache_bypass_reason(bucket, opts, read_data).await;
         let use_metadata_cache = cache_bypass_reason.is_none();
+        let metadata_cache_authority = use_metadata_cache
+            .then(|| MetadataCacheAuthority::from_options(opts))
+            .flatten();
         if let Some(reason) = cache_bypass_reason {
             rustfs_io_metrics::record_get_object_metadata_cache_decision(
                 GET_OBJECT_PATH_SET_DISK,
@@ -845,7 +952,10 @@ impl SetDisks {
                 reason,
             );
         } else if vid.is_empty() {
-            match self.lookup_cached_get_object_fileinfo(bucket, object).await {
+            match self
+                .lookup_cached_get_object_fileinfo_with_authority(bucket, object, metadata_cache_authority.as_ref(), || {})
+                .await
+            {
                 MetadataCacheLookup::Hit(cached)
                     if cached.capability == GetObjectMetadataCacheCapability::Full
                         || (cached.capability == GetObjectMetadataCacheCapability::QuorumSelected
@@ -900,6 +1010,13 @@ impl SetDisks {
                         GET_OBJECT_PATH_SET_DISK,
                         GET_METADATA_CACHE_DECISION_REJECT,
                         GET_METADATA_CACHE_REASON_INSUFFICIENT_CACHED_QUORUM,
+                    );
+                }
+                MetadataCacheLookup::RejectedFenceProof => {
+                    rustfs_io_metrics::record_get_object_metadata_cache_decision(
+                        GET_OBJECT_PATH_SET_DISK,
+                        GET_METADATA_CACHE_DECISION_REJECT,
+                        GET_METADATA_CACHE_REASON_FENCE_PROOF_MISMATCH,
                     );
                 }
             }
@@ -1102,9 +1219,9 @@ impl SetDisks {
             self.cache_get_object_fileinfo_owned(
                 (bucket, object),
                 metadata_cache_generation,
-                (
+                MetadataCachePublication {
                     fi,
-                    if metadata_fanout_complete {
+                    capability: if metadata_fanout_complete {
                         GetObjectMetadataCacheCapability::Full
                     } else if condition_stopped {
                         GetObjectMetadataCacheCapability::ConditionOnly
@@ -1112,7 +1229,8 @@ impl SetDisks {
                         GetObjectMetadataCacheCapability::QuorumSelected
                     },
                     verified_inline_body,
-                ),
+                    authority: metadata_cache_authority,
+                },
                 parts_metadata,
                 op_online_disks,
                 read_quorum,
@@ -1300,7 +1418,11 @@ impl SetDisks {
         object: &str,
         opts: &ObjectOptions,
     ) -> (ObjectInfo, FileInfo, usize, Option<StorageError>) {
-        let snapshot = match self.get_object_fileinfo(bucket, object, opts, false, false).await {
+        // Unversioned/latest-version deletes discard `parts_metadata` and
+        // `op_online_disks`, and `latest_early_stop_decision` requires write
+        // quorum agreement with zero conflicts, NotFound, or hard errors.
+        let allow_early_stop = opts.version_id.as_deref().is_none_or(str::is_empty);
+        let snapshot = match self.get_object_fileinfo(bucket, object, opts, false, allow_early_stop).await {
             Ok(snapshot) => snapshot,
             Err(e) => return (ObjectInfo::default(), FileInfo::default(), 0, Some(e)),
         };
@@ -1343,6 +1465,7 @@ impl SetDisks {
         (oi, fi, write_quorum, None)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn try_get_object_direct_data_shards_with_fileinfo(
         bucket: &str,
@@ -1351,6 +1474,34 @@ impl SetDisks {
         fi: &FileInfo,
         files: &[FileInfo],
         disks: &[Option<DiskStore>],
+        skip_verify_bitrot: bool,
+        metrics_object_class: &'static str,
+        metrics_size_bucket: &'static str,
+    ) -> Result<Option<Bytes>> {
+        Self::try_get_object_direct_data_shards_with_fileinfo_and_shuffled(
+            bucket,
+            object,
+            erasure_cache,
+            fi,
+            files,
+            disks,
+            None,
+            skip_verify_bitrot,
+            metrics_object_class,
+            metrics_size_bucket,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn try_get_object_direct_data_shards_with_fileinfo_and_shuffled(
+        bucket: &str,
+        object: &str,
+        erasure_cache: Arc<ErasureCache>,
+        fi: &FileInfo,
+        files: &[FileInfo],
+        disks: &[Option<DiskStore>],
+        pre_shuffled: Option<(&[FileInfo], &[Option<DiskStore>])>,
         skip_verify_bitrot: bool,
         metrics_object_class: &'static str,
         metrics_size_bucket: &'static str,
@@ -1369,13 +1520,9 @@ impl SetDisks {
         }
 
         let erasure = erasure_cache.get_for_file_info(fi)?;
+        let frame_size = read_frame_size_for_file_info(fi, &erasure)?;
 
-        let checksum_info = fi.erasure.get_checksum_info(part.number);
-        let checksum_algo = if fi.uses_legacy_checksum && checksum_info.algorithm == HashAlgorithm::HighwayHash256S {
-            HashAlgorithm::HighwayHash256SLegacy
-        } else {
-            checksum_info.algorithm
-        };
+        let checksum_algo = part_checksum_algorithm(fi, part.number);
         let read_length = erasure.shard_file_offset(0, object_size, object_size);
 
         if fi.data.is_some() {
@@ -1390,12 +1537,13 @@ impl SetDisks {
             };
 
             let reader_setup_stage_start = Instant::now();
-            let mut readers = build_inline_bitrot_readers_from_refs(
+            let mut readers = build_inline_bitrot_readers_from_refs_with_frame_size(
                 &data_files,
                 bucket,
                 object,
                 read_length,
                 erasure.shard_size(),
+                frame_size,
                 &checksum_algo,
                 skip_verify_bitrot,
             )
@@ -1444,26 +1592,33 @@ impl SetDisks {
             return Ok(body);
         }
 
-        let (disks, files) = Self::shuffle_disks_and_parts_metadata_by_index(disks, files, fi);
+        let owned_shuffled;
+        let (files_ref, disks_ref) = if let Some((shuffled_files, shuffled_disks)) = pre_shuffled {
+            (shuffled_files, shuffled_disks)
+        } else {
+            owned_shuffled = Self::shuffle_disks_and_parts_metadata_by_index(disks, files, fi);
+            (owned_shuffled.1.as_slice(), owned_shuffled.0.as_slice())
+        };
         let use_mmap_read = object_mmap_read_enabled();
 
         let reader_setup_stage_start = Instant::now();
-        let mut reader_setup = create_data_block_bitrot_readers(
-            &files,
-            &disks,
+        let mut reader_setup = create_data_block_bitrot_readers_with_frame_size(
+            files_ref,
+            disks_ref,
             bucket,
             object,
             part.number,
             0,
             read_length,
             erasure.shard_size(),
+            frame_size,
             checksum_algo,
             skip_verify_bitrot,
             use_mmap_read,
             erasure.data_shards,
         )
         .await;
-        reader_setup.bind_integrity(part.integrity.as_ref(), &files, &disks, bucket, object, 0)?;
+        reader_setup.bind_integrity(part.integrity.as_ref(), files_ref, disks_ref, bucket, object, 0)?;
         let reader_setup_elapsed = reader_setup_stage_start.elapsed();
         rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
         rustfs_io_metrics::record_get_object_stage_duration_by_size(
@@ -1530,12 +1685,60 @@ impl SetDisks {
     where
         W: AsyncWrite + Send + Sync + Unpin + 'static,
     {
-        let pipeline_started = Instant::now();
-        debug!(bucket, object, requested_length = length, offset, "get_object_with_fileinfo start");
         // Owned shuffle (backlog#873): `files` is consumed and its FileInfo
         // entries move into their shuffled slots, avoiding one deep clone per
         // disk; the disk handles are Arc clones and stay cheap.
         let (disks, files) = Self::shuffle_disks_and_parts_metadata_by_index_owned(disks.to_vec(), files, &fi);
+        Self::get_object_with_shuffled_fileinfo(
+            bucket,
+            object,
+            erasure_cache,
+            offset,
+            length,
+            writer,
+            &fi,
+            Arc::new(files),
+            Arc::new(disks),
+            set_index,
+            pool_index,
+            skip_verify_bitrot,
+            suppress_read_repair,
+            prefer_data_blocks_first_reader_setup,
+            require_reconstruction_surplus,
+            metrics_path,
+            metrics_object_class,
+            metrics_size_bucket,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[hotpath::measure(impl_type = "SetDisks")]
+    pub(super) async fn get_object_with_shuffled_fileinfo<W>(
+        bucket: &str,
+        object: &str,
+        erasure_cache: Arc<ErasureCache>,
+        offset: usize,
+        length: i64,
+        writer: &mut W,
+        fi: &FileInfo,
+        files: Arc<Vec<FileInfo>>,
+        disks: Arc<Vec<Option<DiskStore>>>,
+        set_index: usize,
+        pool_index: usize,
+        skip_verify_bitrot: bool,
+        suppress_read_repair: bool,
+        prefer_data_blocks_first_reader_setup: bool,
+        require_reconstruction_surplus: bool,
+        metrics_path: &'static str,
+        metrics_object_class: &'static str,
+        metrics_size_bucket: &'static str,
+    ) -> Result<()>
+    where
+        W: AsyncWrite + Send + Sync + Unpin + 'static,
+    {
+        let pipeline_started = Instant::now();
+        debug!(bucket, object, requested_length = length, offset, "get_object_with_fileinfo start");
 
         let total_size = fi.size as usize;
 
@@ -1607,7 +1810,8 @@ impl SetDisks {
             object, offset, length, end_offset, part_index, last_part_index, last_part_relative_offset, "Multipart read bounds"
         );
 
-        let erasure = erasure_cache.get_for_file_info(&fi)?;
+        let erasure = erasure_cache.get_for_file_info(fi)?;
+        let frame_size = read_frame_size_for_file_info(fi, &erasure)?;
 
         let part_indices: Vec<usize> = (part_index..=last_part_index).collect();
         debug!(bucket, object, ?part_indices, "Multipart part indices to stream");
@@ -1618,8 +1822,39 @@ impl SetDisks {
         // reads no longer serialize setup latency between parts. Depth is one
         // part; shared inputs move behind Arc so the prefetch task is 'static.
         let use_mmap_read = object_mmap_read_enabled();
-        let files = Arc::new(files);
-        let disks = Arc::new(disks);
+
+        // A small Range GET only needs the authenticated q-aligned slice that
+        // contains each requested data-shard segment. Permit one complete
+        // logical block as well as a single physical shard: the 64 KiB layout
+        // has 32 KiB shards, so a normal 64 KiB range otherwise bypasses the
+        // bounded reader and reopens parity on the legacy path.
+        if frame_size != erasure.shard_size() && length > 0 && length <= erasure.block_size {
+            return Self::read_quantized_range(
+                bucket,
+                object,
+                writer,
+                fi,
+                files.as_ref(),
+                disks.as_ref(),
+                &erasure,
+                frame_size,
+                length,
+                part_index,
+                last_part_index,
+                part_offset,
+                skip_verify_bitrot,
+                suppress_read_repair,
+                prefer_data_blocks_first_reader_setup,
+                require_reconstruction_surplus,
+                pool_index,
+                set_index,
+                metrics_path,
+                metrics_object_class,
+                metrics_size_bucket,
+            )
+            .await;
+        }
+
         let prefetch_enabled = multipart_reader_setup_prefetch_enabled(get_object_read_policy());
         let mut prefetched: Option<(usize, PrefetchedReaderSetup)> = None;
 
@@ -1663,7 +1898,7 @@ impl SetDisks {
                 "Streaming multipart part"
             );
 
-            let checksum_algo = multipart_part_checksum_algo(&fi, part_number);
+            let checksum_algo = part_checksum_algorithm(fi, part_number);
             let read_length = till_offset.saturating_sub(read_offset);
 
             let read_costs = coding::decode::should_collect_shard_read_costs().then(|| shard_read_costs_for_disks(&disks));
@@ -1672,6 +1907,7 @@ impl SetDisks {
                 part_number,
                 read_offset,
                 read_length,
+                frame_size,
                 checksum_algo,
             };
             let mut setup_result = None;
@@ -1690,7 +1926,7 @@ impl SetDisks {
                     );
                 }
             }
-            let (reader_setup, reader_setup_elapsed) = match setup_result {
+            let (mut reader_setup, mut reader_setup_elapsed) = match setup_result {
                 Some(result) => result,
                 None => {
                     setup_multipart_part_readers(
@@ -1698,7 +1934,7 @@ impl SetDisks {
                         &disks,
                         bucket,
                         object,
-                        sync_spec,
+                        sync_spec.clone(),
                         erasure.shard_size(),
                         erasure.data_shards,
                         erasure.parity_shards,
@@ -1712,6 +1948,55 @@ impl SetDisks {
                     .await
                 }
             };
+
+            // If read quorum is about to fail because some remote disks are still in `Returning`
+            // or `Offline` (e.g. immediately after a peer restarted in a rolling upgrade/rollback),
+            // probe those faulty drives on demand once before failing with 503.
+            if reader_setup.available_shards() < erasure.data_shards {
+                let faulty_disks: Vec<DiskStore> = reader_setup
+                    .errors
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, err)| {
+                        if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)) {
+                            disks.get(idx).and_then(|d| d.as_ref()).filter(|d| d.is_faulty()).cloned()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !faulty_disks.is_empty() {
+                    let mut probes: FuturesUnordered<_> = faulty_disks
+                        .into_iter()
+                        .map(|disk| async move { disk.probe_quorum_recovery_if_faulty().await })
+                        .collect();
+                    let mut recovered_any = false;
+                    while let Some(recovered) = probes.next().await {
+                        recovered_any |= recovered;
+                    }
+                    if recovered_any {
+                        let (retried_setup, retried_elapsed) = setup_multipart_part_readers(
+                            &files,
+                            &disks,
+                            bucket,
+                            object,
+                            sync_spec,
+                            erasure.shard_size(),
+                            erasure.data_shards,
+                            erasure.parity_shards,
+                            skip_verify_bitrot,
+                            use_mmap_read,
+                            prefer_data_blocks_first_reader_setup,
+                            metrics_path,
+                            metrics_object_class,
+                            metrics_size_bucket,
+                        )
+                        .await;
+                        reader_setup = retried_setup;
+                        reader_setup_elapsed = reader_setup_elapsed.saturating_add(retried_elapsed);
+                    }
+                }
+            }
 
             // Kick off the next part's reader setup before decoding this one
             // so the disk opens overlap with decode + client writeback
@@ -1727,7 +2012,8 @@ impl SetDisks {
                     part_number: next_number,
                     read_offset: 0,
                     read_length: erasure.shard_file_offset(0, next_length, next_size),
-                    checksum_algo: multipart_part_checksum_algo(&fi, next_number),
+                    frame_size,
+                    checksum_algo: part_checksum_algorithm(fi, next_number),
                 };
                 let files = Arc::clone(&files);
                 let disks = Arc::clone(&disks);
@@ -1736,7 +2022,7 @@ impl SetDisks {
                 let shard_size = erasure.shard_size();
                 let data_shards = erasure.data_shards;
                 let parity_shards = erasure.parity_shards;
-                let handle = tokio::task::spawn(async move {
+                let handle = tokio::task::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                     setup_multipart_part_readers(
                         &files,
                         &disks,
@@ -1754,7 +2040,7 @@ impl SetDisks {
                         metrics_size_bucket,
                     )
                     .await
-                });
+                }));
                 prefetched = Some((next_part, PrefetchedReaderSetup::new(handle)));
             }
             rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
@@ -1766,13 +2052,17 @@ impl SetDisks {
                 reader_setup_elapsed.as_secs_f64(),
             );
             let setup_available_readers = reader_setup.available_shards();
+            let request_id = crate::cluster::rpc::context_propagation::propagated_request_id();
+            let version_id = fi.version_id.map(|v| v.to_string()).unwrap_or_default();
             if reader_setup_elapsed >= SLOW_OBJECT_READ_LOG_THRESHOLD {
                 warn!(
                     event = EVENT_SET_DISK_READ,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_SET_DISK,
+                    request_id = %request_id,
                     bucket,
                     object,
+                    version_id = %version_id,
                     part_index = current_part,
                     part_number,
                     read_offset,
@@ -1800,8 +2090,10 @@ impl SetDisks {
                         event = EVENT_SET_DISK_READ,
                         component = LOG_COMPONENT_ECSTORE,
                         subsystem = LOG_SUBSYSTEM_SET_DISK,
+                        request_id = %request_id,
                         bucket,
                         object,
+                        version_id = %version_id,
                         part_index = current_part,
                         part_number,
                         part_offset,
@@ -1828,8 +2120,10 @@ impl SetDisks {
                     event = EVENT_SET_DISK_READ,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_SET_DISK,
+                    request_id = %request_id,
                     bucket,
                     object,
+                    version_id = %version_id,
                     part_index = current_part,
                     part_number,
                     part_offset,
@@ -1909,7 +2203,9 @@ impl SetDisks {
                 error: err,
                 exact_quorum,
                 repair,
+                ..
             } = erasure
+                .clone()
                 .decode_with_stripe_handles_and_reopeners_with_diagnostics(
                     writer,
                     readers,
@@ -2045,7 +2341,286 @@ impl SetDisks {
 
         Ok(())
     }
+    /// Read a small q-enabled range one data-shard segment at a time. Each setup
+    /// opens the same q-aligned logical slice on every shard, so Reed-Solomon sees
+    /// equal-length vectors while the caller receives only the requested bytes.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_quantized_range<W>(
+        bucket: &str,
+        object: &str,
+        writer: &mut W,
+        fi: &FileInfo,
+        files: &[FileInfo],
+        disks: &[Option<DiskStore>],
+        erasure: &coding::Erasure,
+        frame_size: usize,
+        length: usize,
+        part_index: usize,
+        last_part_index: usize,
+        mut part_offset: usize,
+        skip_verify_bitrot: bool,
+        suppress_read_repair: bool,
+        prefer_data_blocks_first_reader_setup: bool,
+        require_reconstruction_surplus: bool,
+        pool_index: usize,
+        set_index: usize,
+        metrics_path: &'static str,
+        metrics_object_class: &'static str,
+        metrics_size_bucket: &'static str,
+    ) -> Result<()>
+    where
+        W: AsyncWrite + Send + Sync + Unpin + 'static,
+    {
+        let logical_shard_size = erasure.shard_size();
+        if frame_size == 0
+            || logical_shard_size == 0
+            || erasure.block_size == 0
+            || erasure.data_shards == 0
+            || !logical_shard_size.is_multiple_of(frame_size)
+        {
+            return Err(Error::other("invalid EC read quantum geometry"));
+        }
 
+        let use_mmap_read = object_mmap_read_enabled();
+        let quantum_label = quantized_range_quantum_label(frame_size);
+        rustfs_io_metrics::record_get_object_quantized_range_request(
+            metrics_path,
+            metrics_object_class,
+            metrics_size_bucket,
+            quantum_label,
+            u64::try_from(length).unwrap_or(u64::MAX),
+        );
+        let mut total_read = 0usize;
+        for current_part in part_index..=last_part_index {
+            if total_read == length {
+                break;
+            }
+
+            let part_number = fi.parts[current_part].number;
+            let part_size = fi.parts[current_part].size;
+            let part_remaining = quantized_part_remaining(part_size, part_offset)?;
+            let part_length = part_remaining.min(length - total_read);
+            let mut segment_offset = part_offset;
+            let mut segment_remaining = part_length;
+
+            while segment_remaining > 0 {
+                rustfs_io_metrics::record_get_object_quantized_range_segment(
+                    metrics_path,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    quantum_label,
+                );
+                let block_index = segment_offset / erasure.block_size;
+                let within_block = segment_offset % erasure.block_size;
+                let block_data_start = block_index
+                    .checked_mul(erasure.block_size)
+                    .ok_or_else(|| Error::other("EC read quantum block offset overflows"))?;
+                if block_data_start >= part_size {
+                    return Err(Error::other("EC read quantum block offset exceeds part size"));
+                }
+                let block_data_len = (part_size - block_data_start).min(erasure.block_size);
+                let block_shard_size = coding::calc_shard_size(block_data_len, erasure.data_shards);
+                if block_shard_size == 0 {
+                    return Err(Error::other("EC read quantum block has zero shard length"));
+                }
+                let shard_index = within_block / block_shard_size;
+                if shard_index >= erasure.data_shards {
+                    return Err(Error::other("EC read quantum data shard index is out of range"));
+                }
+                let within_shard = within_block % block_shard_size;
+                let block_remaining = erasure.block_size - within_block;
+                if within_shard >= block_shard_size {
+                    return Err(Error::other("EC read quantum shard offset exceeds encoded block"));
+                }
+                let shard_remaining = block_shard_size - within_shard;
+                let block_data_remaining = block_data_len - within_block;
+                let block_segment_length = segment_remaining.min(block_data_remaining);
+                let read_full_block = shard_index == 0 && within_shard < frame_size && block_segment_length > shard_remaining;
+                let (segment_length, read_shard_size, read_offset, output_offset) = if read_full_block {
+                    // A range that begins in the first q-frame of shard 0 and
+                    // crosses into shard 1 already requires all frames of
+                    // shard 0. Group its data-shard segments into one decode so
+                    // we do not reopen the block's shards a second time.
+                    let read_offset = block_index
+                        .checked_mul(logical_shard_size)
+                        .ok_or_else(|| Error::other("EC read quantum offset overflows"))?;
+                    (block_segment_length, block_shard_size, read_offset, within_block)
+                } else {
+                    let segment_length = segment_remaining.min(block_remaining).min(shard_remaining);
+                    if segment_length == 0 {
+                        return Err(Error::other("EC read quantum segment is empty"));
+                    }
+
+                    let q_base = (within_shard / frame_size) * frame_size;
+                    let relative_offset = within_shard - q_base;
+                    let covered = relative_offset
+                        .checked_add(segment_length)
+                        .ok_or_else(|| Error::other("EC read quantum segment overflows"))?;
+                    let frame_count = covered.div_ceil(frame_size);
+                    let frame_aligned_size = frame_count
+                        .checked_mul(frame_size)
+                        .ok_or_else(|| Error::other("EC read quantum frame size overflows"))?;
+                    let read_shard_size = frame_aligned_size.min(block_shard_size - q_base);
+                    let read_offset = block_index
+                        .checked_mul(logical_shard_size)
+                        .and_then(|base| base.checked_add(q_base))
+                        .ok_or_else(|| Error::other("EC read quantum offset overflows"))?;
+                    let output_offset = shard_index
+                        .checked_mul(read_shard_size)
+                        .and_then(|base| base.checked_add(relative_offset))
+                        .ok_or_else(|| Error::other("EC read quantum output offset overflows"))?;
+                    (segment_length, read_shard_size, read_offset, output_offset)
+                };
+
+                let spec = PartReaderSetupSpec {
+                    integrity: fi.parts[current_part].integrity.clone(),
+                    part_number,
+                    read_offset,
+                    read_length: read_shard_size,
+                    frame_size,
+                    checksum_algo: part_checksum_algorithm(fi, part_number),
+                };
+                let (reader_setup, reader_setup_elapsed) = setup_multipart_part_readers(
+                    files,
+                    disks,
+                    bucket,
+                    object,
+                    spec,
+                    logical_shard_size,
+                    erasure.data_shards,
+                    erasure.parity_shards,
+                    skip_verify_bitrot,
+                    use_mmap_read,
+                    prefer_data_blocks_first_reader_setup,
+                    metrics_path,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                )
+                .await;
+                rustfs_io_metrics::record_get_object_quantized_range_reader_setup(
+                    metrics_path,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    quantum_label,
+                );
+                rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
+                rustfs_io_metrics::record_get_object_stage_duration_by_size(
+                    metrics_path,
+                    GET_STAGE_READER_SETUP,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    reader_setup_elapsed.as_secs_f64(),
+                );
+
+                let available_shards = reader_setup.available_shards();
+                if available_shards < erasure.data_shards {
+                    return Err(DiskError::ErasureReadQuorum.into());
+                }
+
+                let quorum_window_bytes = read_shard_size
+                    .saturating_mul(available_shards)
+                    .try_into()
+                    .unwrap_or(u64::MAX);
+                rustfs_io_metrics::record_get_object_quantized_range_quorum_window_bytes(
+                    metrics_path,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    quantum_label,
+                    quorum_window_bytes,
+                );
+
+                let missing_shards = reader_setup.completed_failed_shards();
+                if !suppress_read_repair && missing_shards > 0 && available_shards >= erasure.data_shards {
+                    let version_id = fi.version_id.as_ref().map(ToString::to_string);
+                    submit_read_repair_heal(
+                        bucket,
+                        object,
+                        version_id.as_deref(),
+                        pool_index,
+                        set_index,
+                        Some(part_number),
+                        "missing_shards",
+                    )
+                    .await;
+                }
+
+                let unattempted_data_shards = !reader_setup.data_shards_attempted(erasure.data_shards);
+                let read_costs = coding::decode::should_collect_shard_read_costs().then(|| shard_read_costs_for_disks(disks));
+                let readers = reader_setup.readers;
+                let deferred_stripe_handles = reader_setup.deferred_stripe_handles;
+                let deferred_reopeners = reader_setup.deferred_reopeners;
+                let outcome = erasure
+                    .clone()
+                    .decode_quantized_range_with_stripe_handles_and_reopeners(
+                        writer,
+                        readers,
+                        output_offset,
+                        segment_length,
+                        read_shard_size,
+                        read_costs,
+                        deferred_stripe_handles,
+                        deferred_reopeners,
+                        !skip_verify_bitrot
+                            && !require_reconstruction_surplus
+                            && part_checksum_algorithm(fi, part_number).size() > 0,
+                    )
+                    .await;
+                rustfs_io_metrics::record_get_object_quantized_range_frames(
+                    metrics_path,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    quantum_label,
+                    u64::try_from(outcome.frame_count).unwrap_or(u64::MAX),
+                );
+                rustfs_io_metrics::record_get_object_quantized_range_read_dispatches(
+                    metrics_path,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    quantum_label,
+                    u64::try_from(outcome.read_dispatch_count).unwrap_or(u64::MAX),
+                );
+                let mut repair_needed = outcome.repair.needed(!unattempted_data_shards);
+                if require_reconstruction_surplus && outcome.exact_quorum && outcome.error.is_none() {
+                    return Err(Error::other("two-phase read completed with exact reconstruction quorum"));
+                }
+                if let Some(error) = outcome.error {
+                    let disk_error: DiskError = error.into();
+                    let mut has_error = true;
+                    if outcome.written == segment_length {
+                        let should_enqueue_heal = matches!(disk_error, DiskError::FileCorrupt)
+                            || (matches!(disk_error, DiskError::FileNotFound) && !unattempted_data_shards);
+                        if should_enqueue_heal {
+                            repair_needed = true;
+                            has_error = false;
+                        }
+                    }
+                    if has_error {
+                        return Err(disk_error.into());
+                    }
+                }
+                if outcome.written != segment_length {
+                    return Err(Error::other("quantized range returned fewer bytes than requested"));
+                }
+                if !suppress_read_repair && repair_needed {
+                    DecodeReadRepairContext::new(bucket, object, fi.version_id, pool_index, set_index, part_number, false)
+                        .submit()
+                        .await;
+                }
+
+                total_read += segment_length;
+                segment_offset += segment_length;
+                segment_remaining -= segment_length;
+            }
+            part_offset = 0;
+        }
+
+        if total_read != length {
+            return Err(StorageError::LessData);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     #[hotpath::measure(impl_type = "SetDisks")]
     pub(super) async fn get_object_decode_reader_with_fileinfo(
@@ -2063,6 +2638,43 @@ impl SetDisks {
         metrics_size_bucket: &'static str,
         prefer_data_blocks_first_reader_setup: bool,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
+        Self::get_object_decode_reader_with_fileinfo_and_shuffled(
+            bucket,
+            object,
+            erasure_cache,
+            fi,
+            files,
+            disks,
+            None,
+            set_index,
+            pool_index,
+            skip_verify_bitrot,
+            suppress_read_repair,
+            metrics_object_class,
+            metrics_size_bucket,
+            prefer_data_blocks_first_reader_setup,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[hotpath::measure(impl_type = "SetDisks")]
+    pub(super) async fn get_object_decode_reader_with_fileinfo_and_shuffled(
+        bucket: &str,
+        object: &str,
+        erasure_cache: Arc<ErasureCache>,
+        fi: &FileInfo,
+        files: &[FileInfo],
+        disks: &[Option<DiskStore>],
+        pre_shuffled: Option<(&[FileInfo], &[Option<DiskStore>])>,
+        set_index: usize,
+        pool_index: usize,
+        skip_verify_bitrot: bool,
+        suppress_read_repair: bool,
+        metrics_object_class: &'static str,
+        metrics_size_bucket: &'static str,
+        prefer_data_blocks_first_reader_setup: bool,
+    ) -> Result<GetCodecStreamingReaderBuildOutcome> {
         Self::get_object_decode_reader_with_fileinfo_inner(
             bucket,
             object,
@@ -2070,6 +2682,7 @@ impl SetDisks {
             fi,
             files,
             disks,
+            pre_shuffled,
             set_index,
             pool_index,
             skip_verify_bitrot,
@@ -2088,6 +2701,7 @@ impl SetDisks {
     /// reuse the shard readers it just opened for an in-place legacy fallback.
     /// This avoids opening every shard twice when a healthy quorum requires
     /// reconstruction.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn get_object_mid_size_reader_with_fileinfo(
         bucket: &str,
@@ -2104,6 +2718,42 @@ impl SetDisks {
         metrics_size_bucket: &'static str,
         prefer_data_blocks_first_reader_setup: bool,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
+        Self::get_object_mid_size_reader_with_fileinfo_and_shuffled(
+            bucket,
+            object,
+            erasure_cache,
+            fi,
+            files,
+            disks,
+            None,
+            set_index,
+            pool_index,
+            skip_verify_bitrot,
+            suppress_read_repair,
+            metrics_object_class,
+            metrics_size_bucket,
+            prefer_data_blocks_first_reader_setup,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn get_object_mid_size_reader_with_fileinfo_and_shuffled(
+        bucket: &str,
+        object: &str,
+        erasure_cache: Arc<ErasureCache>,
+        fi: &FileInfo,
+        files: &[FileInfo],
+        disks: &[Option<DiskStore>],
+        pre_shuffled: Option<(&[FileInfo], &[Option<DiskStore>])>,
+        set_index: usize,
+        pool_index: usize,
+        skip_verify_bitrot: bool,
+        suppress_read_repair: bool,
+        metrics_object_class: &'static str,
+        metrics_size_bucket: &'static str,
+        prefer_data_blocks_first_reader_setup: bool,
+    ) -> Result<GetCodecStreamingReaderBuildOutcome> {
         Self::get_object_decode_reader_with_fileinfo_inner(
             bucket,
             object,
@@ -2111,6 +2761,7 @@ impl SetDisks {
             fi,
             files,
             disks,
+            pre_shuffled,
             set_index,
             pool_index,
             skip_verify_bitrot,
@@ -2133,6 +2784,7 @@ impl SetDisks {
         fi: &FileInfo,
         files: &[FileInfo],
         disks: &[Option<DiskStore>],
+        pre_shuffled: Option<(&[FileInfo], &[Option<DiskStore>])>,
         set_index: usize,
         pool_index: usize,
         skip_verify_bitrot: bool,
@@ -2145,9 +2797,15 @@ impl SetDisks {
         single_inflight: bool,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
         let erasure = erasure_cache.get_for_file_info(fi)?;
-        let (disks, files) = Self::shuffle_disks_and_parts_metadata_by_index(disks, files, fi);
 
         if fi.parts.len() == 1 {
+            let owned_shuffled;
+            let (files_ref, disks_ref) = if let Some((shuffled_files, shuffled_disks)) = pre_shuffled {
+                (shuffled_files, shuffled_disks)
+            } else {
+                owned_shuffled = Self::shuffle_disks_and_parts_metadata_by_index(disks, files, fi);
+                (owned_shuffled.1.as_slice(), owned_shuffled.0.as_slice())
+            };
             let part = &fi.parts[0];
             let part_length =
                 usize::try_from(fi.size).map_err(|_| Error::other("codec streaming reader object size is invalid"))?;
@@ -2157,8 +2815,8 @@ impl SetDisks {
                 fi,
                 pool_index,
                 set_index,
-                &files,
-                &disks,
+                files_ref,
+                disks_ref,
                 &erasure,
                 part.number,
                 0,
@@ -2187,6 +2845,8 @@ impl SetDisks {
                 GetCodecStreamingFallbackReason::MultipartPartLimit,
             ));
         }
+
+        let (disks, files) = Self::shuffle_disks_and_parts_metadata_by_index(disks, files, fi);
 
         let object_length =
             usize::try_from(fi.size).map_err(|_| Error::other("codec streaming reader object size is invalid"))?;
@@ -2261,7 +2921,7 @@ impl SetDisks {
         let builder: LazyPartBuilder = Box::new(move |remaining_index| {
             let ctx = Arc::clone(&ctx);
             let (part_number, part_size) = remaining_parts[remaining_index];
-            tokio::task::spawn(async move {
+            tokio::task::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 SetDisks::build_codec_streaming_part_reader(
                     &ctx.bucket,
                     &ctx.object,
@@ -2289,7 +2949,7 @@ impl SetDisks {
                     ctx.metrics_path,
                 )
                 .await
-            })
+            }))
         });
 
         Ok(GetCodecStreamingReaderBuildOutcome::Reader(Box::new(
@@ -2324,12 +2984,8 @@ impl SetDisks {
         if part_length > part_size {
             return Err(Error::other("codec streaming reader part length exceeds part size"));
         }
-        let checksum_info = fi.erasure.get_checksum_info(part_number);
-        let checksum_algo = if fi.uses_legacy_checksum && checksum_info.algorithm == HashAlgorithm::HighwayHash256S {
-            HashAlgorithm::HighwayHash256SLegacy
-        } else {
-            checksum_info.algorithm
-        };
+        let frame_size = read_frame_size_for_file_info(fi, erasure)?;
+        let checksum_algo = part_checksum_algorithm(fi, part_number);
         let use_mmap_read = object_mmap_read_enabled();
         let till_offset = erasure.shard_file_offset(part_offset, part_length, part_size);
         let read_offset = (part_offset / erasure.block_size) * erasure.shard_size();
@@ -2344,7 +3000,7 @@ impl SetDisks {
         });
         let reader_setup_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
         let read_costs = coding::decode::should_collect_shard_read_costs().then(|| shard_read_costs_for_disks(disks));
-        let mut reader_setup = create_bitrot_readers_until_quorum_with_preference(
+        let mut reader_setup = create_bitrot_readers_until_quorum_with_preference_and_frame_size(
             files,
             disks,
             bucket,
@@ -2353,6 +3009,7 @@ impl SetDisks {
             read_offset,
             read_length,
             erasure.shard_size(),
+            frame_size,
             checksum_algo,
             skip_verify_bitrot,
             use_mmap_read,
@@ -2610,23 +3267,63 @@ impl AsyncRead for RepairReportingReader {
 }
 
 /// Per-part parameters for a multipart bitrot reader setup.
+#[derive(Clone)]
 struct PartReaderSetupSpec {
     integrity: Option<rustfs_filemeta::shard_integrity::PartIntegrity>,
     part_number: usize,
     read_offset: usize,
     read_length: usize,
+    frame_size: usize,
     checksum_algo: HashAlgorithm,
 }
 
-/// Resolve the bitrot checksum algorithm for one part, honoring the legacy
-/// HighwayHash flag.
-fn multipart_part_checksum_algo(fi: &FileInfo, part_number: usize) -> HashAlgorithm {
-    let checksum_info = fi.erasure.get_checksum_info(part_number);
-    if fi.uses_legacy_checksum && checksum_info.algorithm == HashAlgorithm::HighwayHash256S {
-        HashAlgorithm::HighwayHash256SLegacy
-    } else {
-        checksum_info.algorithm
+/// Resolve the physical authenticated frame size for a persisted object while
+/// keeping the original EC layout geometry for offsets and reconstruction.
+pub(in crate::set_disk) fn read_frame_size_for_file_info(fi: &FileInfo, erasure: &coding::Erasure) -> Result<usize> {
+    let Some(quantum) =
+        crate::object_api::persisted_ec_read_quantum(&fi.metadata, erasure.block_size, erasure.data_shards, erasure.shard_size())
+            .map_err(|error| Error::other(error.to_string()))?
+    else {
+        return Ok(erasure.shard_size());
+    };
+
+    if erasure.uses_legacy_codec() {
+        return Err(Error::other("EC read quantum marker is unsupported for legacy erasure objects"));
     }
+    if fi.parts.iter().any(|part| part.integrity.is_some()) {
+        return Err(Error::other("EC read quantum marker cannot be combined with protected shard integrity"));
+    }
+    Ok(quantum)
+}
+
+fn quantized_range_quantum_label(frame_size: usize) -> &'static str {
+    const Q_4KIB: usize = 4 * 1024;
+    const Q_8KIB: usize = 8 * 1024;
+    const Q_16KIB: usize = 16 * 1024;
+    const Q_32KIB: usize = 32 * 1024;
+    const Q_64KIB: usize = 64 * 1024;
+    const Q_128KIB: usize = 128 * 1024;
+    const Q_256KIB: usize = 256 * 1024;
+    const Q_512KIB: usize = 512 * 1024;
+    const Q_1MIB: usize = 1024 * 1024;
+    match frame_size {
+        Q_4KIB => "4kib",
+        Q_8KIB => "8kib",
+        Q_16KIB => "16kib",
+        Q_32KIB => "32kib",
+        Q_64KIB => "64kib",
+        Q_128KIB => "128kib",
+        Q_256KIB => "256kib",
+        Q_512KIB => "512kib",
+        Q_1MIB => "1mib",
+        _ => "other",
+    }
+}
+
+fn quantized_part_remaining(part_size: usize, part_offset: usize) -> Result<usize> {
+    part_size
+        .checked_sub(part_offset)
+        .ok_or_else(|| Error::other("EC read quantum part offset exceeds part size"))
 }
 
 fn multipart_reader_setup_prefetch_enabled(policy: GetObjectReadPolicy) -> bool {
@@ -2754,7 +3451,7 @@ async fn setup_multipart_part_readers(
     metrics_size_bucket: &'static str,
 ) -> (BitrotReaderSetup, Duration) {
     let started = Instant::now();
-    let mut setup = create_bitrot_readers_until_quorum_with_preference(
+    let mut setup = create_bitrot_readers_until_quorum_with_preference_and_frame_size(
         files,
         disks,
         bucket,
@@ -2763,6 +3460,7 @@ async fn setup_multipart_part_readers(
         spec.read_offset,
         spec.read_length,
         shard_size,
+        spec.frame_size,
         spec.checksum_algo,
         skip_verify_bitrot,
         use_mmap_read,
@@ -2770,7 +3468,12 @@ async fn setup_multipart_part_readers(
         parity_shards,
         BitrotReaderSetupMode::ReadQuorum,
         prefer_data_blocks_first,
-        None,
+        rustfs_io_metrics::get_stage_metrics_enabled().then_some(BitrotReaderStageMetrics {
+            path: GET_OBJECT_PATH_LEGACY_DUPLEX,
+            reader_construction_stage: GET_STAGE_READER_TASK_READER_CONSTRUCTION,
+            file_open_stage: GET_STAGE_READER_TASK_FILE_OPEN,
+            bitrot_reader_init_stage: GET_STAGE_READER_TASK_BITROT_READER_INIT,
+        }),
         Some(BitrotReaderSetupAttribution {
             path: metrics_path,
             object_class: metrics_object_class,
@@ -3133,6 +3836,7 @@ mod metadata_cache_tests {
     use super::*;
     use crate::set_disk::core::io_primitives::disk_call_counters;
     use rustfs_heal_contracts::heal_channel::HealAdmissionDropReason;
+    use rustfs_lock::{GlobalLockManager, LocalClient, LockClient, NamespaceLock, ObjectKey};
     use rustfs_utils::path::object_name_disk_identity;
     use serial_test::serial;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4418,8 +5122,10 @@ mod metadata_cache_tests {
                     fi: fi.clone(),
                     parts_metadata: vec![fi],
                     online_disks: vec![None],
+                    shuffled_non_inline: None,
                     read_quorum: 1,
                     verified_inline_body: None,
+                    distributed_fence_proof: None,
                 }),
             )
             .await;
@@ -4566,27 +5272,37 @@ mod metadata_cache_tests {
             disk.make_volume(bucket).await.expect("bucket volume should be created");
         }
         let mut reader = PutObjReader::from_vec(vec![7u8; 1024]);
-        set.put_object(bucket, object, &mut reader, &ObjectOptions::default())
-            .await
-            .expect("test object should be written");
+        // A quorum-acknowledged PUT can leave a rename running on a healthy
+        // disk. This test needs an error-free fanout to reach cache publication.
+        set.put_object(
+            bucket,
+            object,
+            &mut reader,
+            &ObjectOptions {
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the fixture PUT should drain its commit fanout");
 
         let barrier = MetadataCachePublishBarrier::install(bucket, object);
         let stale_generation = set
             .get_object_metadata_cache_generation(bucket, object)
             .expect("metadata cache generation should be active");
-        let reader_set = Arc::clone(&set);
-        let read = tokio::spawn(async move {
-            reader_set
-                .get_object_fileinfo(bucket, object, &ObjectOptions::default(), true, false)
-                .await
-        });
-        barrier.wait_until_paused().await;
+        let opts = ObjectOptions::default();
+        let read = set.get_object_fileinfo(bucket, object, &opts, true, false);
+        tokio::pin!(read);
+        tokio::select! {
+            () = barrier.wait_until_paused() => {}
+            result = &mut read => match result {
+                Ok(_) => panic!("metadata read returned without reaching cache publication"),
+                Err(err) => panic!("metadata read failed before cache publication: {err}"),
+            },
+        }
         set.invalidate_get_object_metadata_cache(bucket, object).await;
         barrier.release();
-        let snapshot = read
-            .await
-            .expect("metadata read task should not panic")
-            .expect("metadata fanout should still return its selected FileInfo");
+        let snapshot = read.await.expect("metadata fanout should still return its selected FileInfo");
         assert!(snapshot.owned.is_some());
         assert!(snapshot.has_valid_representation());
 
@@ -5079,9 +5795,11 @@ mod metadata_cache_tests {
             parts_metadata: vec![fi.clone()],
             fi,
             online_disks: Vec::new(),
+            shuffled_non_inline: None,
             read_quorum: 0,
             capability,
             verified_inline_body: None,
+            distributed_fence_proof: None,
         })
     }
 
@@ -5573,8 +6291,10 @@ mod metadata_cache_tests {
                     fi: fi.clone(),
                     parts_metadata: vec![fi],
                     online_disks: vec![None],
+                    shuffled_non_inline: None,
                     read_quorum: 1,
                     verified_inline_body: None,
+                    distributed_fence_proof: None,
                 }),
             )
             .await;
@@ -5692,8 +6412,10 @@ mod metadata_cache_tests {
             fi: fi.clone(),
             parts_metadata: vec![fi],
             online_disks: Vec::new(),
+            shuffled_non_inline: None,
             read_quorum: 0,
             verified_inline_body: None,
+            distributed_fence_proof: None,
         });
 
         set.insert_get_object_metadata_cache_entry_after_insert(key, generation, entry, || {
@@ -5742,30 +6464,192 @@ mod metadata_cache_tests {
     }
 
     #[tokio::test]
+    #[serial(metadata_cache_distributed_proof_env)]
     async fn metadata_cache_distribution_bypass_uses_set_instance_context() {
-        let distributed_ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
-        distributed_ctx
-            .update_erasure_type(crate::layout::endpoints::SetupType::DistErasure)
-            .await;
-        let standalone_ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
-        standalone_ctx
-            .update_erasure_type(crate::layout::endpoints::SetupType::Erasure)
-            .await;
-        let distributed = new_metadata_cache_test_set_with_ctx(distributed_ctx).await;
-        let standalone = new_metadata_cache_test_set_with_ctx(standalone_ctx).await;
+        temp_env::async_with_vars(
+            [(ENV_RUSTFS_EXPERIMENTAL_GET_OBJECT_METADATA_CACHE_DISTRIBUTED_PROOF_ENABLE, None::<&str>)],
+            async {
+                let distributed_ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+                distributed_ctx
+                    .update_erasure_type(crate::layout::endpoints::SetupType::DistErasure)
+                    .await;
+                let standalone_ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+                standalone_ctx
+                    .update_erasure_type(crate::layout::endpoints::SetupType::Erasure)
+                    .await;
+                let distributed = new_metadata_cache_test_set_with_ctx(distributed_ctx).await;
+                let standalone = new_metadata_cache_test_set_with_ctx(standalone_ctx).await;
 
-        assert_eq!(
-            distributed
-                .get_object_metadata_cache_bypass_reason("bucket", &ObjectOptions::default(), true)
+                assert_eq!(
+                    distributed
+                        .get_object_metadata_cache_bypass_reason("bucket", &ObjectOptions::default(), true)
+                        .await,
+                    Some(GET_METADATA_CACHE_REASON_DIST_ERASURE)
+                );
+                assert_eq!(
+                    standalone
+                        .get_object_metadata_cache_bypass_reason("bucket", &ObjectOptions::default(), true)
+                        .await,
+                    None
+                );
+            },
+        )
+        .await;
+    }
+
+    fn cache_fence_test_lock() -> NamespaceLock {
+        let clients = (0..3)
+            .map(|_| Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))) as Arc<dyn LockClient>)
+            .collect();
+        NamespaceLock::with_clients("metadata-cache-proof".to_owned(), clients)
+    }
+
+    #[tokio::test]
+    #[serial(metadata_cache_distributed_proof_env)]
+    async fn distributed_metadata_cache_requires_live_quorum_proof() {
+        temp_env::async_with_vars(
+            [(ENV_RUSTFS_EXPERIMENTAL_GET_OBJECT_METADATA_CACHE_DISTRIBUTED_PROOF_ENABLE, Some("true"))],
+            async {
+                let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+                ctx.update_erasure_type(crate::layout::endpoints::SetupType::DistErasure)
+                    .await;
+                let set = new_metadata_cache_test_set_with_ctx(ctx).await;
+                assert_eq!(
+                    set.get_object_metadata_cache_bypass_reason("bucket", &ObjectOptions::default(), true)
+                        .await,
+                    Some(GET_METADATA_CACHE_REASON_FENCE_PROOF_UNAVAILABLE)
+                );
+
+                let lock = cache_fence_test_lock();
+                let resource = ObjectKey::new("bucket", "object");
+                let guard = lock
+                    .get_read_lock_with_cache_fence(resource, "reader", Duration::from_secs(1))
+                    .await
+                    .expect("proof-carrying read lock");
+                let mut opts = ObjectOptions {
+                    no_lock: true,
+                    metadata_cache_safe: true,
+                    ..Default::default()
+                };
+                opts.add_metadata_cache_read_guard(&guard);
+                assert!(opts.metadata_cache_fence_proof.is_some());
+                assert_eq!(set.get_object_metadata_cache_bypass_reason("bucket", &opts, true).await, None);
+
+                opts.namespace_lock_fence = Some(crate::object_api::NamespaceLockFence::lost_for_test());
+                assert_eq!(
+                    set.get_object_metadata_cache_bypass_reason("bucket", &opts, true).await,
+                    Some(GET_METADATA_CACHE_REASON_FENCE_LOCK_LOST)
+                );
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn distributed_metadata_cache_rejects_proof_after_write_quorum() {
+        let set = new_metadata_cache_test_set().await;
+        let lock = cache_fence_test_lock();
+        let resource = ObjectKey::new("bucket", "object");
+        let mut first_guard = lock
+            .get_read_lock_with_cache_fence(resource.clone(), "reader-a", Duration::from_secs(1))
+            .await
+            .expect("first proof-carrying read lock");
+        let mut first_opts = ObjectOptions {
+            no_lock: true,
+            metadata_cache_safe: true,
+            ..Default::default()
+        };
+        first_opts.add_metadata_cache_read_guard(&first_guard);
+        let authority = MetadataCacheAuthority::from_options(&first_opts).expect("first read authority");
+        let fi = valid_test_fileinfo("object");
+        let generation = set.get_object_metadata_cache_generation("bucket", "object");
+        set.cache_get_object_fileinfo_owned(
+            ("bucket", "object"),
+            generation,
+            MetadataCachePublication {
+                fi: fi.clone(),
+                capability: GetObjectMetadataCacheCapability::Full,
+                verified_inline_body: None,
+                authority: Some(authority.clone()),
+            },
+            vec![fi],
+            Vec::new(),
+            0,
+        )
+        .await;
+        assert!(matches!(
+            set.lookup_cached_get_object_fileinfo_with_authority("bucket", "object", Some(&authority), || {})
                 .await,
-            Some(GET_METADATA_CACHE_REASON_DIST_ERASURE)
-        );
-        assert_eq!(
-            standalone
-                .get_object_metadata_cache_bypass_reason("bucket", &ObjectOptions::default(), true)
+            MetadataCacheLookup::Hit(_)
+        ));
+        assert!(first_guard.release());
+
+        let mut writer = lock
+            .get_write_lock(resource.clone(), "writer", Duration::from_secs(1))
+            .await
+            .expect("intervening write quorum");
+        assert!(writer.release());
+
+        let mut second_guard = lock
+            .get_read_lock_with_cache_fence(resource, "reader-b", Duration::from_secs(1))
+            .await
+            .expect("second proof-carrying read lock");
+        let mut second_opts = ObjectOptions {
+            no_lock: true,
+            metadata_cache_safe: true,
+            ..Default::default()
+        };
+        second_opts.add_metadata_cache_read_guard(&second_guard);
+        let second_authority = MetadataCacheAuthority::from_options(&second_opts).expect("second read authority");
+        assert!(matches!(
+            set.lookup_cached_get_object_fileinfo_with_authority("bucket", "object", Some(&second_authority), || {})
                 .await,
-            None
+            MetadataCacheLookup::RejectedFenceProof
+        ));
+        assert!(second_guard.release());
+    }
+
+    #[tokio::test]
+    async fn distributed_metadata_cache_does_not_publish_after_read_lock_loss() {
+        let set = new_metadata_cache_test_set().await;
+        let lock = cache_fence_test_lock();
+        let resource = ObjectKey::new("bucket", "lost-reader");
+        let mut guard = lock
+            .get_read_lock_with_cache_fence(resource, "reader", Duration::from_secs(1))
+            .await
+            .expect("proof-carrying read lock");
+        let mut opts = ObjectOptions {
+            no_lock: true,
+            metadata_cache_safe: true,
+            ..Default::default()
+        };
+        opts.add_metadata_cache_read_guard(&guard);
+        opts.namespace_lock_fence = Some(crate::object_api::NamespaceLockFence::lost_for_test());
+        let authority = MetadataCacheAuthority::from_options(&opts).expect("lost authority retains its proof for rejection");
+        let fi = valid_test_fileinfo("lost-reader");
+        let generation = set
+            .get_object_metadata_cache_generation("bucket", "lost-reader")
+            .expect("active local generation");
+        let key = GetObjectMetadataCacheKey::new("bucket", "lost-reader", generation);
+        set.cache_get_object_fileinfo_owned(
+            ("bucket", "lost-reader"),
+            Some(generation),
+            MetadataCachePublication {
+                fi: fi.clone(),
+                capability: GetObjectMetadataCacheCapability::Full,
+                verified_inline_body: None,
+                authority: Some(authority),
+            },
+            vec![fi],
+            Vec::new(),
+            0,
+        )
+        .await;
+        assert!(
+            set.get_object_metadata_cache.get(&key).await.is_none(),
+            "a lost read guard cannot publish a reusable entry"
         );
+        assert!(guard.release());
     }
 
     #[tokio::test]
@@ -5828,8 +6712,10 @@ mod metadata_cache_tests {
                 parts_metadata: vec![fi.clone()],
                 fi,
                 online_disks: Vec::new(),
+                shuffled_non_inline: None,
                 read_quorum: 0,
                 verified_inline_body: None,
+                distributed_fence_proof: None,
             })
         };
 
@@ -6005,6 +6891,199 @@ mod metadata_cache_tests {
             "freshly inserted entry should be retrievable"
         );
     }
+
+    #[tokio::test]
+    async fn get_object_metadata_cache_precomputes_and_shares_shuffled_non_inline_parts() {
+        let (_dirs, set) = read_version_quorum_test_set("bucket", "non-inline-object", 1, 4).await;
+        assert_eq!(set.get_object_metadata_cache_generations.len(), 16_384);
+        let online_disks = set.get_disks_internal().await;
+
+        let mut fi = valid_test_fileinfo("non-inline-object");
+        fi.erasure.distribution = vec![3, 1, 4, 2];
+        let mut parts_metadata = Vec::with_capacity(4);
+        for &idx in &fi.erasure.distribution {
+            let mut slot_fi = fi.clone();
+            slot_fi.erasure.index = idx;
+            parts_metadata.push(slot_fi);
+        }
+
+        let generation = set.get_object_metadata_cache_generation("bucket", "non-inline-object");
+        set.cache_get_object_fileinfo(
+            ("bucket", "non-inline-object"),
+            generation,
+            (&fi, GetObjectMetadataCacheCapability::Full),
+            &parts_metadata,
+            &online_disks,
+            2,
+        )
+        .await;
+
+        let cached = set
+            .cached_get_object_fileinfo("bucket", "non-inline-object")
+            .await
+            .expect("cached non-inline entry");
+        let (expected_files, expected_disks) = cached
+            .shuffled_non_inline
+            .as_ref()
+            .expect("non-inline entry must precompute shuffled metadata");
+        let shuffled_indices: Vec<usize> = expected_files.iter().map(|part| part.erasure.index).collect();
+        assert_eq!(shuffled_indices, vec![1, 2, 3, 4]);
+
+        let snapshot = GetObjectFileInfo::shared(Arc::clone(&cached));
+        assert!(snapshot.shuffled_non_inline().is_some());
+        let (owner, shared_files, shared_disks, _) = snapshot.into_shuffled_read_parts();
+        assert_eq!(owner.name, "non-inline-object");
+        assert!(Arc::ptr_eq(&shared_files, expected_files));
+        assert!(Arc::ptr_eq(&shared_disks, expected_disks));
+
+        // Inline objects must not allocate shuffled_non_inline.
+        let mut inline_fi = valid_test_fileinfo("inline-object");
+        inline_fi.set_inline_data();
+        let inline_gen = set.get_object_metadata_cache_generation("bucket", "inline-object");
+        set.cache_get_object_fileinfo(
+            ("bucket", "inline-object"),
+            inline_gen,
+            (&inline_fi, GetObjectMetadataCacheCapability::Full),
+            std::slice::from_ref(&inline_fi),
+            &[],
+            0,
+        )
+        .await;
+        let cached_inline = set
+            .cached_get_object_fileinfo("bucket", "inline-object")
+            .await
+            .expect("cached inline entry");
+        assert!(cached_inline.shuffled_non_inline.is_none());
+    }
+
+    #[tokio::test]
+    #[serial(metadata_cache_publish_barrier, body_cache_hook)]
+    async fn get_object_info_fileinfo_and_quorum_early_stops_at_write_quorum_and_preserves_explicit_version_fanout() {
+        use crate::object_api::WriteCompletion;
+        use crate::set_disk::core::io_primitives::disk_call_counters;
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
+
+        temp_env::async_with_vars(
+            [
+                ("RUSTFS_GET_METADATA_EARLY_STOP_ENABLE", Some("true")),
+                ("RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT", Some("true")),
+                ("RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE", Some("true")),
+            ],
+            async {
+                let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+                ctx.update_erasure_type(crate::layout::endpoints::SetupType::Erasure).await;
+                let (dirs, set) = crate::ecstore_validation_blackbox::make_local_set_disks_with_ctx(8, 4, ctx).await;
+                let bucket = "delete-preflight-early-stop";
+                let object = "delete-preflight.bin";
+                set.make_bucket(bucket, &MakeBucketOptions::default())
+                    .await
+                    .expect("create bucket");
+                let committed = set
+                    .put_object(
+                        bucket,
+                        object,
+                        &mut PutObjReader::from_vec(vec![0x42; 4096]),
+                        &ObjectOptions {
+                            write_completion: WriteCompletion::TailDrained,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("commit 8 shards");
+                set.invalidate_get_object_metadata_cache(bucket, object).await;
+
+                for version_id in [None, Some(String::new())] {
+                    let calls = disk_call_counters::observe(object);
+                    let opts = ObjectOptions {
+                        version_id,
+                        ..Default::default()
+                    };
+                    let (oi, fi, write_quorum, err) = set.get_object_info_fileinfo_and_quorum(bucket, object, &opts).await;
+                    assert!(err.is_none(), "healthy preflight read must succeed: {err:?}");
+                    assert_eq!(write_quorum, 5);
+                    assert_eq!(oi.etag, committed.etag);
+                    assert_eq!(fi.size, 4096);
+                    assert_eq!(
+                        calls.total(disk_call_counters::KIND_READ_VERSION),
+                        5,
+                        "healthy unversioned/latest delete preflight must early-stop at write quorum (5/8)"
+                    );
+                    assert!(
+                        set.cached_get_object_fileinfo(bucket, object).await.is_none(),
+                        "delete preflight read_data=false early-stop must not populate metadata cache"
+                    );
+                }
+
+                // Remove xl.meta on 3 drives so any 5-drive initial subset sees FileNotFound and expands fanout,
+                // while the remaining 5 drives still satisfy write quorum.
+                for dir in &dirs[..3] {
+                    std::fs::remove_file(dir.path().join(bucket).join(object).join("xl.meta")).expect("remove drive xl.meta");
+                }
+                let calls = disk_call_counters::observe(object);
+                let (oi_degraded, fi_degraded, quorum_degraded, err_degraded) = set
+                    .get_object_info_fileinfo_and_quorum(bucket, object, &ObjectOptions::default())
+                    .await;
+                assert!(err_degraded.is_none(), "5/8 surviving drives must still succeed: {err_degraded:?}");
+                assert_eq!(quorum_degraded, 5);
+                assert_eq!(oi_degraded.etag, committed.etag);
+                assert_eq!(fi_degraded.size, 4096);
+                assert!(
+                    calls.total(disk_call_counters::KIND_READ_VERSION) > 5,
+                    "missing shard in initial subset must expand fanout beyond write quorum"
+                );
+
+                // Explicit versionId on a 6+2 set with RUSTFS_GET_METADATA_VERSION_EARLY_STOP_ENABLE=true
+                // must keep full 8-drive fanout rather than stopping at 4/8.
+                let ctx62 = Arc::new(crate::runtime::instance::InstanceContext::new());
+                ctx62.update_erasure_type(crate::layout::endpoints::SetupType::Erasure).await;
+                let (_dirs62, set62) = crate::ecstore_validation_blackbox::make_local_set_disks_with_ctx(8, 2, ctx62).await;
+                let v_bucket = "delete-preflight-62";
+                let v_object = "delete-preflight-versioned.bin";
+                set62
+                    .make_bucket(
+                        v_bucket,
+                        &MakeBucketOptions {
+                            versioning_enabled: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("create versioned 6+2 bucket");
+                let v_vid = Uuid::new_v4().to_string();
+                let v_committed = set62
+                    .put_object(
+                        v_bucket,
+                        v_object,
+                        &mut PutObjReader::from_vec(vec![0x24; 4096]),
+                        &ObjectOptions {
+                            versioned: true,
+                            version_id: Some(v_vid.clone()),
+                            write_completion: WriteCompletion::TailDrained,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("commit versioned 6+2 object");
+                set62.invalidate_get_object_metadata_cache(v_bucket, v_object).await;
+                let v_calls = disk_call_counters::observe(v_object);
+                let v_opts = ObjectOptions {
+                    versioned: true,
+                    version_id: Some(v_vid),
+                    ..Default::default()
+                };
+                let (v_oi, _v_fi, v_quorum, v_err) = set62.get_object_info_fileinfo_and_quorum(v_bucket, v_object, &v_opts).await;
+                assert!(v_err.is_none(), "explicit-version preflight on 6+2 must succeed: {v_err:?}");
+                assert_eq!(v_quorum, 6);
+                assert_eq!(v_oi.etag, v_committed.etag);
+                assert_eq!(
+                    v_calls.total(disk_call_counters::KIND_READ_VERSION),
+                    8,
+                    "explicit-version delete preflight must keep full fanout even when version early-stop is enabled"
+                );
+            },
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -6031,6 +7110,54 @@ mod tests {
             metadata_quorum_outcome(&StorageError::Io(std::io::Error::other("disk unavailable"))),
             "unavailable"
         );
+    }
+
+    #[test]
+    fn quantized_part_remaining_rejects_offsets_past_part_end() {
+        assert_eq!(quantized_part_remaining(1024, 768).expect("valid part offset"), 256);
+        assert!(quantized_part_remaining(1024, 1025).is_err());
+    }
+
+    #[tokio::test]
+    async fn quantized_range_preserves_typed_quorum_and_short_read_errors() {
+        let erasure = coding::Erasure::new(2, 2, 64 * 1024);
+        let disks = vec![None; erasure.total_shard_count()];
+        for (part_size, expected) in [(1, StorageError::ErasureReadQuorum), (0, StorageError::LessData)] {
+            let mut fi = FileInfo::new(CODEC_STREAMING_TEST_OBJECT, 2, 2);
+            fi.size = 1;
+            fi.erasure.block_size = erasure.block_size;
+            fi.erasure.distribution = (1..=erasure.total_shard_count()).collect();
+            fi.add_object_part(1, "fixture-etag".to_string(), part_size, None, 1, None, None);
+            let files = vec![fi.clone(); erasure.total_shard_count()];
+            let mut output = Vec::new();
+            let error = SetDisks::read_quantized_range(
+                CODEC_STREAMING_TEST_BUCKET,
+                CODEC_STREAMING_TEST_OBJECT,
+                &mut output,
+                &fi,
+                &files,
+                &disks,
+                &erasure,
+                16 * 1024,
+                1,
+                0,
+                0,
+                0,
+                false,
+                true,
+                true,
+                false,
+                0,
+                0,
+                GET_OBJECT_PATH_SET_DISK,
+                "plain",
+                "small",
+            )
+            .await
+            .expect_err("unreadable quantized range must fail");
+            assert_eq!(error, expected);
+            assert!(output.is_empty());
+        }
     }
 
     fn capture_read_repair_submitter(
@@ -6141,6 +7268,227 @@ mod tests {
             disks.push(Some(disk));
         }
         (dirs, disks)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quantized_range_preserves_frame_shard_block_and_odd_tail_boundaries() {
+        const BLOCK_SIZE: usize = 64 * 1024;
+        const FRAME_SIZE: usize = 16 * 1024;
+        const TAIL_SIZE: usize = 17_409;
+        let payload: Vec<u8> = (0..BLOCK_SIZE + TAIL_SIZE)
+            .map(|index| u8::try_from(index % 251).expect("fixture byte fits u8"))
+            .collect();
+        let erasure = coding::Erasure::new(2, 2, BLOCK_SIZE);
+        let mut encoded = vec![Vec::new(); erasure.total_shard_count()];
+        for block in payload.chunks(BLOCK_SIZE) {
+            for (index, shard) in erasure
+                .encode_data(block)
+                .expect("fixture block encodes")
+                .into_iter()
+                .enumerate()
+            {
+                let mut writer = BitrotWriter::new(Vec::new(), FRAME_SIZE, HashAlgorithm::HighwayHash256S);
+                for frame in shard.chunks(FRAME_SIZE) {
+                    writer.write(frame).await.expect("fixture frame writes");
+                }
+                encoded[index].extend(writer.into_inner());
+            }
+        }
+        let mut fi = FileInfo::new(CODEC_STREAMING_TEST_OBJECT, 2, 2);
+        fi.volume = CODEC_STREAMING_TEST_BUCKET.to_string();
+        fi.size = i64::try_from(payload.len()).expect("fixture size fits i64");
+        fi.erasure.block_size = BLOCK_SIZE;
+        fi.erasure.distribution = (1..=erasure.total_shard_count()).collect();
+        crate::object_api::insert_ec_read_quantum(&mut fi.metadata, FRAME_SIZE);
+        fi.add_object_part(1, "fixture-etag".to_string(), payload.len(), None, fi.size, None, None);
+        let files: Vec<FileInfo> = encoded
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let mut file = fi.clone();
+                file.erasure.index = index + 1;
+                file.data = Some(Bytes::copy_from_slice(bytes));
+                file
+            })
+            .collect();
+        let (_dirs, disks) = local_test_disks(erasure.total_shard_count(), CODEC_STREAMING_TEST_BUCKET).await;
+
+        for damage in ["healthy", "corrupt-tail", "missing-data"] {
+            let mut files = files.clone();
+            let mut disks = disks.clone();
+            if damage == "corrupt-tail" {
+                let mut bytes = files[0].data.take().expect("tail shard fixture").to_vec();
+                *bytes.last_mut().expect("odd tail byte") ^= 0x80;
+                files[0].data = Some(Bytes::from(bytes));
+            } else if damage == "missing-data" {
+                disks[0] = None;
+            }
+            for (offset, length) in [
+                (3, 29),
+                (FRAME_SIZE - 3, 9),
+                (erasure.shard_size() - 3, 9),
+                (BLOCK_SIZE - 3, 9),
+                (BLOCK_SIZE + TAIL_SIZE.div_ceil(2) - 3, 9),
+                (BLOCK_SIZE, TAIL_SIZE),
+                (payload.len() - 7, 7),
+                (0, payload.len()),
+            ] {
+                let mut output = Vec::new();
+                SetDisks::get_object_with_fileinfo(
+                    CODEC_STREAMING_TEST_BUCKET,
+                    CODEC_STREAMING_TEST_OBJECT,
+                    Arc::new(ErasureCache::new()),
+                    offset,
+                    i64::try_from(length).expect("range length fits i64"),
+                    &mut output,
+                    fi.clone(),
+                    files.clone(),
+                    &disks,
+                    0,
+                    0,
+                    false,
+                    true,
+                    true,
+                    false,
+                    GET_OBJECT_PATH_SET_DISK,
+                    "plain",
+                    "small",
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{damage}, offset={offset}, length={length}: range must recover: {error}"));
+                assert_eq!(
+                    output,
+                    payload[offset..offset + length],
+                    "{damage}, offset={offset}, length={length}: frame/shard/block/tail order must stay exact"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quantized_range_direct_memory_and_cross_shard_header_offset_coalesce() {
+        const BLOCK_SIZE: usize = 64 * 1024;
+        const FRAME_SIZE: usize = 16 * 1024;
+        let payload: Vec<u8> = (0..BLOCK_SIZE)
+            .map(|index| u8::try_from(index % 251).expect("fixture byte fits u8"))
+            .collect();
+        let erasure = coding::Erasure::new(2, 2, BLOCK_SIZE);
+        let mut encoded = vec![Vec::new(); erasure.total_shard_count()];
+        for (index, shard) in erasure
+            .encode_data(&payload)
+            .expect("fixture block encodes")
+            .into_iter()
+            .enumerate()
+        {
+            let mut writer = BitrotWriter::new(Vec::new(), FRAME_SIZE, HashAlgorithm::HighwayHash256S);
+            for frame in shard.chunks(FRAME_SIZE) {
+                writer.write(frame).await.expect("fixture frame writes");
+            }
+            encoded[index].extend(writer.into_inner());
+        }
+
+        let mut fi = FileInfo::new(CODEC_STREAMING_TEST_OBJECT, 2, 2);
+        fi.volume = CODEC_STREAMING_TEST_BUCKET.to_string();
+        fi.name = CODEC_STREAMING_TEST_OBJECT.to_string();
+        fi.size = i64::try_from(payload.len()).expect("fixture size fits i64");
+        fi.is_latest = true;
+        fi.version_id = Some(Uuid::nil());
+        fi.data_dir = Some(Uuid::nil());
+        fi.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH);
+        fi.metadata.insert("etag".to_string(), "fixture-etag".to_string());
+        fi.erasure.block_size = BLOCK_SIZE;
+        fi.erasure.distribution = (1..=erasure.total_shard_count()).collect();
+        crate::object_api::insert_ec_read_quantum(&mut fi.metadata, FRAME_SIZE);
+        fi.add_object_part(1, "fixture-etag".to_string(), payload.len(), fi.mod_time, fi.size, None, None);
+        fi.set_inline_data();
+
+        let files: Vec<FileInfo> = encoded
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let mut file = fi.clone();
+                file.erasure.index = index + 1;
+                file.data = Some(Bytes::copy_from_slice(bytes));
+                file
+            })
+            .collect();
+        let head_fi = files[0].clone();
+        let (_dirs, disks) = local_test_disks(erasure.total_shard_count(), CODEC_STREAMING_TEST_BUCKET).await;
+
+        let body = SetDisks::try_get_object_direct_data_shards_with_fileinfo(
+            CODEC_STREAMING_TEST_BUCKET,
+            CODEC_STREAMING_TEST_OBJECT,
+            Arc::new(ErasureCache::new()),
+            &head_fi,
+            &files,
+            &disks,
+            false,
+            "plain",
+            "small",
+        )
+        .await
+        .expect("bounded-quantum direct-memory read should not error")
+        .expect("healthy bounded-quantum single-block object should use direct-memory fast path");
+        assert_eq!(body.as_ref(), payload.as_slice());
+
+        let mut corrupted_files = files.clone();
+        let mut shard0 = corrupted_files[0].data.take().expect("shard 0 fixture").to_vec();
+        *shard0.last_mut().expect("second frame byte") ^= 0x80;
+        corrupted_files[0].data = Some(Bytes::from(shard0));
+        let corrupted_head = corrupted_files[0].clone();
+        let fallback = SetDisks::try_get_object_direct_data_shards_with_fileinfo(
+            CODEC_STREAMING_TEST_BUCKET,
+            CODEC_STREAMING_TEST_OBJECT,
+            Arc::new(ErasureCache::new()),
+            &corrupted_head,
+            &corrupted_files,
+            &disks,
+            false,
+            "plain",
+            "small",
+        )
+        .await
+        .expect("corrupted bounded-quantum direct-memory read should return Ok(None) for parity fallback");
+        assert!(fallback.is_none(), "corrupted second frame must fail closed in direct-memory path");
+
+        // A 32 KiB Range GET starting at offset 4 (skipping a 4-byte framing header)
+        // starts in the first q-frame of shard 0 and crosses into shard 1. It must
+        // coalesce into 1 quantized block decode instead of opening the shards twice.
+        let calls = crate::set_disk::disk_call_counters::observe(CODEC_STREAMING_TEST_OBJECT);
+        let mut range_out = Vec::new();
+        SetDisks::read_quantized_range(
+            CODEC_STREAMING_TEST_BUCKET,
+            CODEC_STREAMING_TEST_OBJECT,
+            &mut range_out,
+            &fi,
+            &files,
+            &disks,
+            &erasure,
+            FRAME_SIZE,
+            32 * 1024,
+            0,
+            0,
+            4,
+            false,
+            true,
+            true,
+            false,
+            0,
+            0,
+            GET_OBJECT_PATH_SET_DISK,
+            "plain",
+            "small",
+        )
+        .await
+        .expect("coalesced cross-shard range read must succeed");
+        assert_eq!(range_out, payload[4..4 + 32 * 1024]);
+        assert_eq!(
+            calls.total(crate::set_disk::disk_call_counters::KIND_INLINE_SHARD_OPEN),
+            2,
+            "cross-shard range starting in frame 0 of shard 0 must open each data shard only once"
+        );
     }
 
     #[test]
@@ -8983,6 +10331,80 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn nixl_shard_not_found_triggers_repair_after_reconstruction() {
+        use crate::cluster::rpc::nixl_internode::{
+            READ_FILE_NIXL_PATH,
+            read_test_support::{nixl_reader, read_peer},
+        };
+        use crate::io_support::bitrot::ShardReader;
+        use std::io::Cursor;
+        for (status, marker, body, missing) in [
+            ("404 Not Found", Some(rustfs_rio::INTERNODE_FILE_NOT_FOUND), "missing", true),
+            ("404 Not Found", None, "file not found", true),
+            ("404 Not Found", None, "internode rpc route not found", false),
+            ("404 Not Found", Some("unknown"), "file not found", false),
+            ("503 Service Unavailable", None, "file not found", false),
+        ] {
+            let header = marker
+                .map(|value| format!("{}: {value}\r\n", rustfs_rio::INTERNODE_DISK_ERROR_HEADER))
+                .unwrap_or_default();
+            let response = format!(
+                "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (endpoint, peer) = read_peer(response.into_bytes()).await;
+            let payload = b"abcdefgh";
+            let erasure = coding::Erasure::new(1, 1, payload.len());
+            let algo = HashAlgorithm::HighwayHash256S;
+            let shards = erasure.encode_data(payload).expect("encode data and parity");
+            let mut writer = coding::BitrotWriter::new(Cursor::new(Vec::new()), erasure.shard_size(), algo.clone());
+            writer.write(&shards[1]).await.expect("encode healthy parity");
+            let parity = ShardReader::InMemory(Cursor::new(Bytes::from(writer.into_inner().into_inner())));
+            let remote = ShardReader::Chunked(nixl_reader(&endpoint, erasure.shard_size() + algo.size()));
+            let readers = [remote, parity]
+                .into_iter()
+                .map(|reader| Some(coding::BitrotReader::new(reader, erasure.shard_size(), algo.clone(), false)))
+                .collect();
+            CAPTURED_READ_REPAIR_CALLS.store(0, Ordering::Relaxed);
+            let mut context = DecodeReadRepairContext::new(&Uuid::new_v4().to_string(), "object", None, 0, 0, 1, false);
+            context.submitter = capture_read_repair_submitter;
+            let mut reader = build_legacy_per_part_fallback_reader(
+                erasure,
+                readers,
+                Vec::new(),
+                Vec::new(),
+                None,
+                0,
+                payload.len(),
+                payload.len(),
+                Some((context, true)),
+            );
+            let mut output = Vec::new();
+            reader
+                .read_to_end(&mut output)
+                .await
+                .expect("read reconstructed part through EOF");
+            assert_eq!(output, payload);
+            assert_eq!(peer.await.expect("NIXL peer").path(), READ_FILE_NIXL_PATH);
+            if missing {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while CAPTURED_READ_REPAIR_CALLS.load(Ordering::Relaxed) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("submit missing shard for repair");
+            }
+            assert_eq!(
+                CAPTURED_READ_REPAIR_CALLS.load(Ordering::Relaxed),
+                usize::from(missing),
+                "{status} {marker:?} {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn legacy_per_part_fallback_preserves_repair_evidence() {
         CAPTURED_READ_REPAIR_CALLS.store(0, Ordering::Relaxed);
         let erasure = coding::Erasure::new(2, 2, 64);
@@ -10784,7 +12206,12 @@ mod dangling_read_tests {
                 object,
                 &mut source,
                 &ObjectOptions::default(),
-                &ObjectOptions::default(),
+                &ObjectOptions {
+                    object_lock_config_snapshot: Some(Arc::new(crate::object_api::ObjectLockConfigSnapshot::new(
+                        crate::bucket::metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
+                    ))),
+                    ..Default::default()
+                },
             )
             .await
             .expect("a CopyObject source without a version id must resolve like a latest GET");

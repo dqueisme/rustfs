@@ -167,6 +167,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         route(Method::POST, "/"),
         admin_route(Method::GET, "/v3/is-admin"),
         admin_route(Method::GET, "/v3/accountinfo"),
+        admin_route(Method::POST, "/v4/account/permissions"),
         admin_route(Method::GET, "/v3/account/info"),
         admin_route(Method::POST, "/v3/account/password"),
         admin_route(Method::GET, "/v3/list-users"),
@@ -211,6 +212,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v3/idp/builtin/policy-entities"),
         admin_route(Method::GET, "/v3/target/list"),
         admin_route_sample(Method::PUT, "/v3/target/{target_type}/{target_name}", "/v3/target/webhook/test-target"),
+        admin_route_sample(Method::DELETE, "/v3/target/{target_type}/{target_name}", "/v3/target/webhook/test-target"),
         admin_route_sample(
             Method::DELETE,
             "/v3/target/{target_type}/{target_name}/reset",
@@ -241,6 +243,12 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v3/pools/decommission"),
         admin_route(Method::POST, "/v3/pools/cancel"),
         admin_route(Method::POST, "/v3/pools/clear"),
+        admin_route(Method::GET, "/v3/pools/maintenance/status"),
+        admin_route(Method::POST, "/v3/pools/maintenance/enter"),
+        admin_route(Method::POST, "/v3/pools/maintenance/exit"),
+        admin_route(Method::POST, "/v3/pools/config/check"),
+        admin_route(Method::POST, "/v3/pools/preflight"),
+        admin_route(Method::POST, "/v3/pools/reload"),
         admin_route(Method::POST, "/v3/rebalance/start"),
         admin_route(Method::GET, "/v3/rebalance/status"),
         admin_route(Method::POST, "/v3/rebalance/stop"),
@@ -250,6 +258,14 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v3/background-heal/status"),
         admin_route(Method::GET, "/v4/heal/mrf/responsibilities"),
         admin_route(Method::POST, "/v4/heal/mrf/responsibilities/actions"),
+        admin_route(Method::GET, "/v4/heal/mrf/cluster"),
+        admin_route(Method::GET, "/v4/heal/mrf/cluster/responsibilities"),
+        admin_route_sample(
+            Method::GET,
+            "/v4/heal/mrf/cluster/responsibilities/{node_id}/{id}",
+            "/v4/heal/mrf/cluster/responsibilities/node/00000000-0000-4000-8000-000000000001",
+        ),
+        admin_route(Method::POST, "/v4/heal/mrf/cluster/responsibilities/actions"),
         admin_route(Method::GET, "/v4/heal/replacement-recovery"),
         admin_route(Method::GET, "/v3/tier"),
         admin_route(Method::GET, "/v3/tier-stats"),
@@ -311,6 +327,9 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::PUT, "/v3/bucket-durability/{bucket}", "/v3/bucket-durability/test-bucket"),
         admin_route_sample(Method::GET, "/v3/bucket-durability/{bucket}", "/v3/bucket-durability/test-bucket"),
         admin_route_sample(Method::DELETE, "/v3/bucket-durability/{bucket}", "/v3/bucket-durability/test-bucket"),
+        admin_route_sample(Method::PUT, "/v3/bucket-etag/{bucket}", "/v3/bucket-etag/test-bucket"),
+        admin_route_sample(Method::GET, "/v3/bucket-etag/{bucket}", "/v3/bucket-etag/test-bucket"),
+        admin_route_sample(Method::DELETE, "/v3/bucket-etag/{bucket}", "/v3/bucket-etag/test-bucket"),
         admin_route_sample(Method::PUT, "/v3/on-demand-migration/{bucket}", "/v3/on-demand-migration/test-bucket"),
         admin_route_sample(Method::GET, "/v3/on-demand-migration/{bucket}", "/v3/on-demand-migration/test-bucket"),
         admin_route_sample(Method::DELETE, "/v3/on-demand-migration/{bucket}", "/v3/on-demand-migration/test-bucket"),
@@ -391,6 +410,14 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::DELETE, "/v3/remove-remote-target"),
         admin_route(Method::POST, "/v3/replication/diff"),
         admin_route(Method::GET, "/v3/replication/mrf"),
+        // S3-shaped extension routes (handlers::s3_extension), keyed `?<sub-resource>/<bucket>`.
+        route_sample(Method::PUT, "?replication-reset/{bucket}", "?replication-reset/demo-bucket"),
+        route_sample(Method::GET, "?replication-reset-status/{bucket}", "?replication-reset-status/demo-bucket"),
+        route_sample(Method::GET, "?replication-metrics=2/{bucket}", "?replication-metrics=2/demo-bucket"),
+        route_sample(Method::GET, "?replication-metrics/{bucket}", "?replication-metrics/demo-bucket"),
+        route_sample(Method::GET, "?replication-check/{bucket}", "?replication-check/demo-bucket"),
+        route(Method::GET, "?events/"),
+        route_sample(Method::GET, "?events/{bucket}", "?events/demo-bucket"),
         admin_route(Method::GET, "/v3/integrity/readiness"),
         admin_route_sample(Method::GET, "/v3/integrity/{bucket}/inventory", "/v3/integrity/example/inventory"),
         admin_route_sample(Method::POST, "/v3/integrity/{bucket}/jobs", "/v3/integrity/example/jobs"),
@@ -411,6 +438,9 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::DELETE, "/v3/cancel-job"),
         admin_route(Method::PUT, "/v3/site-replication/add"),
         admin_route(Method::PUT, "/v3/site-replication/remove"),
+        admin_route(Method::PUT, "/v3/site-replication/remove-v2"),
+        admin_route(Method::GET, "/v3/site-replication/remove-v2/capabilities"),
+        admin_route(Method::PUT, "/v3/site-replication/peer/remove-v2"),
         admin_route(Method::GET, "/v3/site-replication/info"),
         admin_route(Method::GET, "/v3/site-replication/metainfo"),
         admin_route(Method::GET, "/v3/site-replication/status"),
@@ -963,6 +993,65 @@ fn test_admin_route_matrix_matches_registered_routes() {
     }
 }
 
+/// Compare actual registrations with the gateway's public declarations. Multiple query forms
+/// share one registered path; a MinIO admin alias canonicalizes to the same path, while a table
+/// catalog alias is registered separately.
+#[test]
+#[serial]
+fn admin_route_census() {
+    use rustfs_gateway_dialect_rustfs_admin::{EXTENSION_ROUTES, native, ops};
+
+    let router = registered_admin_router();
+    let actual: BTreeSet<_> = router.registered_routes().iter().cloned().collect();
+    let mut declared = BTreeSet::new();
+    let mut register = |method: &str, path: &str| {
+        let path = super::route_table::canonicalize_admin_path(path);
+        declared.insert(format!("{method}|{path}"));
+    };
+    for row in native::ROUTES {
+        register(row.method, row.path);
+        if let Some(alias) = row.alias {
+            register(row.method, alias);
+        }
+    }
+    for row in native::STAYING {
+        register(row.method, row.path);
+    }
+    for row in native::FORM_ROUTES {
+        register(row.method, row.path);
+    }
+    for overlay in native::extensions::control_plane::ROWS {
+        // Object Lambda dispatches directly to its handler, outside the internal admin router.
+        if overlay.name == ops::invoke_object_lambda::NAME {
+            continue;
+        }
+        let row = EXTENSION_ROUTES
+            .iter()
+            .find(|row| row.operation == overlay.name)
+            .expect("the native control-plane extension has a route record");
+        let target = match row.target {
+            "service" => "",
+            "bucket" => "{bucket}",
+            target => panic!("unknown admin registration target {target} for {}", row.operation),
+        };
+        let (key, rule) = row.query;
+        let value = match rule {
+            "present" | "equals:" => String::new(),
+            rule => format!("={}", rule.strip_prefix("equals:").expect("known query discriminator")),
+        };
+        register(row.method, &format!("?{key}{value}/{target}"));
+    }
+    let missing: Vec<_> = actual.difference(&declared).collect();
+    let extra: Vec<_> = declared.difference(&actual).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "gateway admin census: {} registered, {} declared; missing {missing:?}; extra {extra:?}",
+        actual.len(),
+        declared.len()
+    );
+    println!("gateway admin census: {} registered, {} declared", actual.len(), declared.len());
+}
+
 #[test]
 #[serial]
 fn test_admin_route_matrix_preserves_minio_admin_aliases() {
@@ -1035,6 +1124,7 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::PUT, &admin_path("/v3/audit/target/audit_webhook/test-audit"));
     assert_route(&router, Method::DELETE, &admin_path("/v3/audit/target/audit_webhook/test-audit/reset"));
     assert_route(&router, Method::GET, &admin_path("/v3/accountinfo"));
+    assert_route(&router, Method::POST, &admin_path("/v4/account/permissions"));
 
     assert_route(&router, Method::GET, &admin_path("/v3/get-config-kv"));
     assert_route(&router, Method::PUT, &admin_path("/v3/set-config-kv"));
@@ -1437,6 +1527,9 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::PUT, &admin_path("/v3/bucket-durability/test-bucket"));
     assert_route(&router, Method::GET, &admin_path("/v3/bucket-durability/test-bucket"));
     assert_route(&router, Method::DELETE, &admin_path("/v3/bucket-durability/test-bucket"));
+    assert_route(&router, Method::PUT, &admin_path("/v3/bucket-etag/test-bucket"));
+    assert_route(&router, Method::GET, &admin_path("/v3/bucket-etag/test-bucket"));
+    assert_route(&router, Method::DELETE, &admin_path("/v3/bucket-etag/test-bucket"));
     assert_route(&router, Method::PUT, &admin_path("/v3/on-demand-migration/test-bucket"));
     assert_route(&router, Method::GET, &admin_path("/v3/on-demand-migration/test-bucket"));
     assert_route(&router, Method::DELETE, &admin_path("/v3/on-demand-migration/test-bucket"));
@@ -1460,6 +1553,9 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::DELETE, &admin_path("/v3/cancel-job"));
     assert_route(&router, Method::PUT, &admin_path("/v3/site-replication/add"));
     assert_route(&router, Method::PUT, &admin_path("/v3/site-replication/remove"));
+    assert_route(&router, Method::PUT, &admin_path("/v3/site-replication/remove-v2"));
+    assert_route(&router, Method::GET, &admin_path("/v3/site-replication/remove-v2/capabilities"));
+    assert_route(&router, Method::PUT, &admin_path("/v3/site-replication/peer/remove-v2"));
     assert_route(&router, Method::GET, &admin_path("/v3/site-replication/info"));
     assert_route(&router, Method::GET, &admin_path("/v3/site-replication/metainfo"));
     assert_route(&router, Method::GET, &admin_path("/v3/site-replication/status"));

@@ -410,8 +410,13 @@ async fn enqueue_transition_after_write(
             // transition/expiry already ran for the original commit; the scanner
             // still sees the object if that commit never reached this hook.
             if !oi.multipart_completion_replayed && should_enqueue_transition_immediately(&oi) {
-                enqueue_transition_immediate(&oi, src.clone()).await;
-                if let Ok(api) = metadata_sys::object_store_in(&store.ctx).await {
+                enqueue_transition_immediate(&oi, src.clone(), opts.expected_bucket_incarnation_id).await;
+                // Immediate expiry needs the bucket incarnation under the
+                // metadata-transaction lock; a lockless cache PUT leaves expiry
+                // to the scanner.
+                if !opts.is_lockless_cache_write()
+                    && let Ok(api) = metadata_sys::object_store_in(&store.ctx).await
+                {
                     enqueue_immediate_expiry(api, &oi, src, opts).await;
                 }
             }
@@ -435,6 +440,7 @@ pub use heal::{HealObjectAbsenceProof, HealObjectStorageResult};
 pub(crate) use heal::{bucket_heal_scope, bucket_heal_scope_for_object};
 mod heal_walk;
 pub use heal_walk::HealWalkVersion;
+mod format_bootstrap;
 mod init;
 pub(crate) mod init_format;
 pub(crate) mod list_objects;
@@ -452,15 +458,26 @@ pub use object::{
 };
 mod peer;
 mod rebalance;
+pub mod reload;
 #[cfg(test)]
+mod usage_watch_tests;
+#[cfg(all(test, feature = "test-util"))]
 pub(crate) use rebalance::PoolSpaceForTest;
 pub(crate) mod utils;
 
+#[cfg(feature = "internode-transport")]
+pub use peer::external_rpc_disk;
 use peer::init_local_peer;
 pub use peer::{
     BootstrapLocalTarget, all_local_disk, all_local_disk_path, find_local_disk_by_ref, find_local_disk_by_ref_for_rpc,
-    get_disk_infos, init_local_disks, init_local_disks_with_instance_ctx, init_lock_clients, prewarm_local_disk_id_map,
-    prewarm_local_disk_id_map_with_instance_ctx,
+    find_local_disk_by_ref_for_scanner_rpc, get_disk_infos, init_local_disks, init_local_disks_with_instance_ctx,
+    init_lock_clients, prewarm_local_disk_id_map, prewarm_local_disk_id_map_with_instance_ctx,
+    refresh_local_disks_for_topology_reload, refresh_lock_clients,
+};
+pub use reload::{
+    CandidateDiskFormatState, CandidateDiskProbe, CandidateDiskProbeReport, DynamicECStoreHandle, PoolGeometrySummary,
+    TopologyDiff, TopologyReloadMode, TopologyReloadOutcome, TopologyTransitionKind, analyze_topology_transition,
+    summarize_endpoint_pools, summarize_pool_geometry,
 };
 
 pub struct ECStore {
@@ -831,6 +848,13 @@ impl ECStore {
         runtime_sources::bucket_metadata_sys()
     }
 
+    /// Recover this instance's weak metadata owner without accepting a
+    /// process-global store belonging to another scanner or test fixture.
+    pub async fn scanner_usage_watch_store_handle(&self) -> Option<Arc<Self>> {
+        let owner = crate::bucket::metadata_sys::object_store_if_initialized_in(&self.ctx).await?;
+        std::ptr::eq(self, owner.as_ref()).then_some(owner)
+    }
+
     /// Get the global endpoints
     pub fn endpoints(&self) -> EndpointServerPools {
         runtime_sources::endpoint_pools().unwrap_or_else(|| Vec::new().into())
@@ -844,6 +868,12 @@ impl ECStore {
     /// Get this store instance's configured region.
     pub fn region(&self) -> Option<rustfs_s3_types::Region> {
         self.ctx.region()
+    }
+
+    /// Get the further regions this store instance accepts as a bucket
+    /// `LocationConstraint` besides [`Self::region`].
+    pub fn additional_regions(&self) -> Vec<rustfs_s3_types::Region> {
+        self.ctx.additional_regions()
     }
 
     /// Get the tier config manager
@@ -908,6 +938,74 @@ impl ECStore {
         list_objects::scanner_namespace_mutation_generation().saturating_add(self.ctx.namespace_commit_generation())
     }
 
+    /// Query named buckets against their current storage-owned incarnation.
+    /// Unknown identities, expired tokens and resource pressure remain explicit
+    /// Unknown entries; absence from a dirty list never creates a clean proof.
+    pub async fn scanner_usage_watch(
+        &self,
+        requests: &[crate::runtime::usage_watch::ScannerUsageWatchRequest],
+    ) -> Vec<crate::runtime::usage_watch::ScannerUsageWatchObservation> {
+        use crate::runtime::usage_watch::ScannerUsageWatchObservation;
+        let mut observations = Vec::with_capacity(requests.len().min(32));
+        if requests.len() > 32 {
+            return observations;
+        }
+        let local_map = self.ctx.local_disk_map();
+        let local_disks = local_map.read().await;
+        let bindings_complete = !local_disks.is_empty()
+            && local_disks.values().all(|disk| {
+                disk.as_ref().is_some_and(|disk| match disk.as_ref() {
+                    crate::disk::Disk::Local(wrapper) => wrapper.get_disk().usage_watch_binding.matches(&self.ctx.usage_watches),
+                    crate::disk::Disk::Remote(_) => false,
+                    #[cfg(feature = "dst")]
+                    crate::disk::Disk::Sim(_) => false,
+                })
+            });
+        drop(local_disks);
+        for request in requests {
+            if request.release {
+                // Retirement needs the exact saved token, not current bucket
+                // metadata. Deleted buckets must not retain scarce watch slots.
+                self.ctx.usage_watches.observe(self.id, request);
+                observations.push(ScannerUsageWatchObservation {
+                    bucket: request.bucket.clone(),
+                    known: None,
+                });
+                continue;
+            }
+            let current = self.bucket_incarnation_id_from_disk(&request.bucket).await;
+            let known = match current {
+                Ok(incarnation) if bindings_complete && incarnation == request.bucket_incarnation && !incarnation.is_nil() => {
+                    self.ctx.usage_watches.observe(self.id, request)
+                }
+                _ => None,
+            };
+            observations.push(ScannerUsageWatchObservation {
+                bucket: request.bucket.clone(),
+                known,
+            });
+        }
+        observations
+    }
+
+    /// Invalidate session proofs after replay or an unsupported producer mode
+    /// transition; this does not change durable dirty ACK responsibility.
+    pub fn invalidate_scanner_usage_watches(&self) {
+        self.ctx.usage_watches.invalidate();
+    }
+
+    pub fn scanner_usage_watch_session_id(&self) -> Uuid {
+        self.ctx.usage_watches.session_id()
+    }
+
+    /// Revoke an exact local token without awaiting storage or peer I/O. A
+    /// failed keepalive must not let a later successful query revive its proof.
+    pub fn scanner_release_usage_watch(&self, request: &crate::runtime::usage_watch::ScannerUsageWatchRequest) {
+        if request.release {
+            self.ctx.usage_watches.observe(self.id, request);
+        }
+    }
+
     pub async fn scanner_data_movement_active(&self) -> bool {
         let (decommission, rebalance) = tokio::join!(self.is_decommission_running(), self.is_rebalance_started());
         decommission || rebalance
@@ -930,6 +1028,16 @@ impl ECStore {
 
     pub fn scanner_data_movement_generation(&self) -> u64 {
         self.ctx.data_movement_generation()
+    }
+
+    /// Derive the cross-node scope from persisted movement metadata, excluding
+    /// local admission/wakeup counters. Writers capture this under their
+    /// movement permit; diagnostic readers validate it before and after I/O.
+    pub async fn scanner_durable_data_movement_generation(&self) -> Option<u64> {
+        let pool_meta = self.pool_meta.read().await.clone();
+        let rebalance_meta = self.rebalance_meta.read().await.clone();
+        let generation = durable_scanner_data_movement_generation(&pool_meta, rebalance_meta.as_ref());
+        (generation != u64::MAX).then_some(generation)
     }
 
     pub fn scanner_data_movement_generation_exhausted(&self) -> bool {
@@ -1461,7 +1569,7 @@ impl ECStore {
             self.handle_copy_object(src_bucket, src_object, dst_bucket, dst_object, src_info, src_opts, dst_opts)
         })
         .await?;
-        let result = enqueue_transition_after_write(self, Ok(oi), LcEventSrc::S3CopyObject, dst_opts)
+        let result = Box::pin(enqueue_transition_after_write(self, Ok(oi), LcEventSrc::S3CopyObject, dst_opts))
             .await
             .map(|oi| (oi, old_current_size));
         if result.is_ok() {
@@ -1486,20 +1594,20 @@ lazy_static! {
 impl BucketOperations for ECStore {
     type Error = Error;
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
         Box::pin(self.handle_make_bucket(bucket, opts)).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn get_bucket_info(&self, bucket: &str, opts: &BucketOptions) -> Result<BucketInfo> {
         self.handle_get_bucket_info(bucket, opts).await
     }
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
         self.handle_list_bucket(opts).await
     }
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
         Box::pin(self.handle_delete_bucket(bucket, opts)).await
     }
@@ -1535,7 +1643,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         self.handle_verify_object_integrity(bucket, object, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn copy_object(
         &self,
         src_bucket: &str,
@@ -1551,7 +1659,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
             .map(|(oi, _)| oi)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn delete_object_version(&self, bucket: &str, object: &str, fi: &FileInfo, force_del_marker: bool) -> Result<()> {
         let result = self.handle_delete_object_version(bucket, object, fi, force_del_marker).await;
         if result.is_ok() {
@@ -1560,7 +1668,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         result
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn delete_object(&self, bucket: &str, object: &str, opts: ObjectOptions) -> Result<ObjectInfo> {
         let result = self.handle_delete_object(bucket, object, opts).await;
         if result.is_ok() {
@@ -1569,7 +1677,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         result
     }
 
-    #[instrument(skip(self, objects, opts))]
+    #[instrument(level = "trace", skip(self, objects, opts))]
     async fn delete_objects(
         &self,
         bucket: &str,
@@ -1584,11 +1692,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         result
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn put_object_metadata(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.handle_put_object_metadata(bucket, object, opts).await
     }
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn get_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<String> {
         self.handle_get_object_tags(bucket, object, opts).await
     }
@@ -1598,21 +1706,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         self.handle_put_object_tags(bucket, object, tags, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn delete_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.handle_delete_object_tags(bucket, object, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
         self.handle_add_partial(bucket, object, version_id).await
     }
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn transition_object(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         self.handle_transition_object(bucket, object, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn restore_transitioned_object(self: Arc<Self>, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         self.handle_restore_transitioned_object(bucket, object, opts).await
     }
@@ -1657,7 +1765,7 @@ impl crate::storage_api_contracts::list::ListOperations for ECStore {
         .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn list_object_versions(
         self: Arc<Self>,
         bucket: &str,
@@ -1696,7 +1804,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
     type MultipartInfo = MultipartInfo;
     type ListPartsInfo = ListPartsInfo;
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn list_multipart_uploads(
         &self,
         bucket: &str,
@@ -1720,12 +1828,12 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
         .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn new_multipart_upload(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<MultipartUploadResult> {
         self.handle_new_multipart_upload(bucket, object, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn copy_object_part(
         &self,
         src_bucket: &str,
@@ -1755,7 +1863,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
         )
         .await
     }
-    #[instrument(skip(self, data))]
+    #[instrument(level = "trace", skip(self, data))]
     async fn put_object_part(
         &self,
         bucket: &str,
@@ -1769,7 +1877,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
             .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn get_multipart_info(
         &self,
         bucket: &str,
@@ -1780,7 +1888,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
         self.handle_get_multipart_info(bucket, object, upload_id, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn list_object_parts(
         &self,
         bucket: &str,
@@ -1794,12 +1902,12 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
             .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn abort_multipart_upload(&self, bucket: &str, object: &str, upload_id: &str, opts: &ObjectOptions) -> Result<()> {
         self.handle_abort_multipart_upload(bucket, object, upload_id, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn complete_multipart_upload(
         self: Arc<Self>,
         bucket: &str,
@@ -1845,12 +1953,12 @@ impl crate::storage_api_contracts::heal::HealOperations for ECStore {
         self.handle_heal_object(bucket, object, version_id, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn get_pool_and_set(&self, id: &str) -> Result<(Option<usize>, Option<usize>, Option<usize>)> {
         self.handle_get_pool_and_set(id).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn check_abandoned_parts(&self, bucket: &str, object: &str, opts: &HealOpts) -> Result<()> {
         self.handle_check_abandoned_parts(bucket, object, opts).await
     }
@@ -1885,7 +1993,12 @@ impl crate::storage_api_contracts::admin::StorageAdminApi for ECStore {
 
     #[instrument(skip(self))]
     async fn local_storage_info(&self) -> Self::StorageInfo {
-        self.handle_local_storage_info().await
+        self.handle_local_storage_info(true).await
+    }
+
+    #[instrument(skip(self))]
+    async fn local_storage_info_with_metrics(&self, include_metrics: bool) -> Self::StorageInfo {
+        self.handle_local_storage_info(include_metrics).await
     }
 
     #[instrument(skip(self))]

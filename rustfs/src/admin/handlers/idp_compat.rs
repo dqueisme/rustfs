@@ -39,7 +39,7 @@
 //!   - `POST /v3/idp/ldap/policy/{operation}`
 //!   - `GET /v3/idp/openid/list-access-keys-bulk`
 
-use crate::admin::access_key_identity::guess_user_provider;
+use crate::admin::access_key_identity::{guess_sts_user_provider, guess_user_provider};
 use crate::admin::auth::validate_admin_request;
 use crate::admin::handlers::policies::{ListPolicyEntitiesBuiltin, handle_builtin_policy_association};
 use crate::admin::handlers::service_account::AddServiceAccount;
@@ -231,7 +231,7 @@ where
 
         let access_keys = accounts
             .into_iter()
-            .filter(|credential| guess_user_provider(credential) == user_provider)
+            .filter(|credential| guess_sts_user_provider(credential) == user_provider)
             .map(|credential| credential.access_key)
             .collect::<Vec<_>>();
         let results = futures::stream::iter(access_keys)
@@ -918,7 +918,7 @@ async fn collect_access_keys_for_user(
             .map_err(|e| s3_error!(InternalError, "list sts account failed: {}", e))?;
         resp.sts_keys = sts_keys
             .into_iter()
-            .filter(|cred| provider_matches(cred, provider_filter))
+            .filter(|cred| provider_matches(guess_sts_user_provider(cred), provider_filter))
             .map(|cred| access_key_entry(&cred, path))
             .collect();
     }
@@ -930,7 +930,7 @@ async fn collect_access_keys_for_user(
             .map_err(|e| s3_error!(InternalError, "list service account failed: {}", e))?;
         resp.service_accounts = svc
             .into_iter()
-            .filter(|cred| provider_matches(cred, provider_filter))
+            .filter(|cred| provider_matches(guess_user_provider(cred), provider_filter))
             .map(|cred| access_key_entry(&cred, path))
             .collect();
     }
@@ -938,10 +938,10 @@ async fn collect_access_keys_for_user(
     Ok(resp)
 }
 
-fn provider_matches(cred: &StoredCredentials, provider_filter: Option<&str>) -> bool {
+fn provider_matches(provider: &str, provider_filter: Option<&str>) -> bool {
     match provider_filter {
         None => true,
-        Some(provider) => guess_user_provider(cred) == provider,
+        Some(filter) => provider == filter,
     }
 }
 
@@ -976,15 +976,7 @@ async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<(StoredC
 }
 
 async fn authorize_action(req: &AdminRequest, cred: &StoredCredentials, owner: bool, action: AdminAction) -> S3Result<()> {
-    validate_admin_request(
-        req.headers(),
-        cred,
-        owner,
-        false,
-        vec![Action::AdminAction(action)],
-        req.policy_source_addr(),
-    )
-    .await
+    validate_admin_request(req.headers(), cred, owner, false, vec![Action::AdminAction(action)], req.envelope()).await
 }
 
 fn json_response<T: Serialize>(path: &str, secret_key: &str, status: StatusCode, payload: &T) -> S3Result<AdminResponse> {
@@ -1049,6 +1041,49 @@ mod tests {
             *attempted.lock().expect("attempted revocations mutex poisoned"),
             vec!["first-sts".to_string(), "second-sts".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn revoke_tokens_selects_listed_sessions_by_provider_claims() {
+        // Shaped like `list_sts_accounts` output: secrets blanked, decoded claims retained.
+        let listed = |access_key: &str, claims| StoredCredentials {
+            access_key: access_key.to_string(),
+            expiration: Some(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            parent_user: "parent-user".to_string(),
+            claims: Some(claims),
+            ..Default::default()
+        };
+        let credentials = vec![
+            listed("builtin-sts", HashMap::from([("parent".to_string(), serde_json::json!("parent-user"))])),
+            listed("openid-sts", HashMap::from([("sub".to_string(), serde_json::json!("subject-123"))])),
+            listed("ldap-sts", HashMap::from([("ldap:username".to_string(), serde_json::json!("alice"))])),
+        ];
+
+        for provider in ["builtin", "openid", "ldap"] {
+            let revoked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let result = revoke_matching_sts_accounts(credentials.clone(), provider.to_string(), {
+                let revoked = std::sync::Arc::clone(&revoked);
+                move |access_key| {
+                    let revoked = std::sync::Arc::clone(&revoked);
+                    async move {
+                        revoked.lock().expect("revoked mutex poisoned").push(access_key);
+                        Ok::<(), ()>(())
+                    }
+                }
+            })
+            .await
+            .expect("revocation batch task");
+
+            assert_eq!(result, Ok(1));
+            assert_eq!(*revoked.lock().expect("revoked mutex poisoned"), vec![format!("{provider}-sts")]);
+        }
+
+        // Bulk listing provider filter selects only matching listed STS sessions.
+        let listed_openid = &credentials[1];
+        assert!(provider_matches(guess_sts_user_provider(listed_openid), None));
+        assert!(provider_matches(guess_sts_user_provider(listed_openid), Some("openid")));
+        assert!(!provider_matches(guess_sts_user_provider(listed_openid), Some("builtin")));
+        assert!(!provider_matches(guess_sts_user_provider(listed_openid), Some("ldap")));
     }
 
     #[tokio::test]
@@ -1154,5 +1189,130 @@ mod tests {
             Some(OffsetDateTime::UNIX_EPOCH)
         );
         assert_eq!(expiration_for_admin_path("/rustfs/admin/v3/idp/ldap/list-access-keys", None), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn provider_bulk_access_keys_requires_list_users_for_cross_user_queries() {
+        crate::app::gating_test_env::run_large_stack_test("idp-bulk-list-users", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+
+            let previous = crate::runtime_sources::current_app_context();
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let secret = "idp-bulk-secret-1234";
+            for (user, doc) in [
+                (
+                    "idp-sa-only",
+                    Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ListServiceAccounts"]}]}"#),
+                ),
+                (
+                    "idp-sa-and-users",
+                    Some(
+                        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ListServiceAccounts","admin:ListUsers"]}]}"#,
+                    ),
+                ),
+                ("other-user", None),
+            ] {
+                iam.create_user(
+                    user,
+                    &AddOrUpdateUserReq {
+                        secret_key: secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("create user");
+                if let Some(doc) = doc {
+                    iam.set_policy(user, Policy::parse_config(doc.as_bytes()).expect("parse policy"))
+                        .await
+                        .expect("save policy");
+                    iam.policy_db_set(user, UserType::Reg, false, user)
+                        .await
+                        .expect("attach policy");
+                }
+            }
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(StoredCredentials {
+                access_key: "idp-bulk-root".to_owned(),
+                secret_key: "idp-bulk-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            for (handler, prefix) in [
+                (ListAccessKeysProviderBulk::ldap(), "/rustfs/admin/v3/idp/ldap/list-access-keys-bulk"),
+                (ListAccessKeysProviderBulk::openid(), "/rustfs/admin/v3/idp/openid/list-access-keys-bulk"),
+            ] {
+                let self_ok = handler
+                    .call(
+                        TestRequest::new(Method::GET, format!("{prefix}?users=idp-sa-only").as_str())
+                            .credentials("idp-sa-only", secret, None)
+                            .build(),
+                        Params::new(),
+                    )
+                    .await
+                    .expect("self provider bulk list with ListServiceAccounts should succeed");
+                assert_eq!(self_ok.into_parts().0, StatusCode::OK);
+
+                for suffix in ["?users=other-user", "?all=true"] {
+                    let denied = handler
+                        .call(
+                            TestRequest::new(Method::GET, format!("{prefix}{suffix}").as_str())
+                                .credentials("idp-sa-only", secret, None)
+                                .build(),
+                            Params::new(),
+                        )
+                        .await
+                        .expect_err("cross-user or all=true provider bulk list must require ListUsers");
+                    assert_eq!(denied.code(), &S3ErrorCode::AccessDenied, "{prefix}{suffix}");
+
+                    let allowed = handler
+                        .call(
+                            TestRequest::new(Method::GET, format!("{prefix}{suffix}").as_str())
+                                .credentials("idp-sa-and-users", secret, None)
+                                .build(),
+                            Params::new(),
+                        )
+                        .await
+                        .expect("caller with ListServiceAccounts + ListUsers should succeed");
+                    assert_eq!(allowed.into_parts().0, StatusCode::OK, "{prefix}{suffix}");
+                }
+            }
+
+            if let Some(previous) = previous {
+                publish_test_app_context(previous);
+            }
+        });
     }
 }

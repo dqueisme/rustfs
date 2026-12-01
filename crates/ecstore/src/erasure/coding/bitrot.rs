@@ -14,6 +14,7 @@
 
 use crate::disk::error::Error as DiskError;
 use crate::erasure::codec::buffer_pool::{get_ec_buffer, return_ec_buffer};
+use crate::erasure::codec::shard_buf::ShardAppend;
 use pin_project_lite::pin_project;
 use rustfs_utils::{HashAlgorithm, LogThrottle};
 use std::future::poll_fn;
@@ -37,6 +38,8 @@ static BITROT_HASH_MISMATCH_LOGS: LogThrottle = LogThrottle::new(BITROT_FAILURE_
 static BITROT_READ_ERROR_LOGS: LogThrottle = LogThrottle::new(BITROT_FAILURE_LOG_INTERVAL_MS);
 const MAX_RETAINED_CHUNKS_PER_BLOCK: usize = 64;
 const MAX_CHUNK_POLLS_PER_YIELD: usize = MAX_RETAINED_CHUNKS_PER_BLOCK + 1;
+const MAX_STACK_BITROT_FRAMES: usize = 8;
+const MAX_STACK_BITROT_SLICES: usize = MAX_STACK_BITROT_FRAMES * 2;
 
 /// Result of polling an optional owned-chunk handoff.
 pub enum ShardChunkRead {
@@ -101,6 +104,10 @@ pin_project! {
         inner: R,
         hash_algo: HashAlgorithm,
         shard_size: usize,
+        // Logical bytes in one layout shard.  `frame_size` is the physical
+        // authenticated payload size; it may be smaller than `shard_size`
+        // for dynamic read-quantum objects.
+        frame_size: usize,
         // Scratch buffer reused across reads. On the hashed path it holds the
         // contiguous on-disk `[hash][data]` block so both are pulled in a single
         // pass; grown lazily and never shrunk.
@@ -114,6 +121,8 @@ pin_project! {
         skip_verify: bool,
         last_verify_duration: Duration,
         integrity: Option<crate::io_support::shard_integrity::ShardVerifier>,
+        last_frame_count: usize,
+        last_read_dispatch_count: usize,
     }
 }
 
@@ -123,10 +132,18 @@ where
 {
     /// Create a new BitrotReader.
     pub fn new(inner: R, shard_size: usize, algo: HashAlgorithm, skip_verify: bool) -> Self {
+        Self::new_with_frame_size(inner, shard_size, shard_size, algo, skip_verify)
+    }
+
+    /// Create a reader whose logical shard is authenticated as a sequence of
+    /// smaller physical frames.  The decoder still sees one complete logical
+    /// shard, while each frame carries its own hash on disk.
+    pub fn new_with_frame_size(inner: R, shard_size: usize, frame_size: usize, algo: HashAlgorithm, skip_verify: bool) -> Self {
         Self {
             inner,
             hash_algo: algo,
             shard_size,
+            frame_size,
             buf: Vec::new(),
             buf_memory: None,
             memory_budget: crate::disk::current_resource_unit().and_then(|unit| unit.memory_budget()),
@@ -134,11 +151,21 @@ where
             skip_verify,
             last_verify_duration: Duration::ZERO,
             integrity: None,
+            last_frame_count: 0,
+            last_read_dispatch_count: 0,
         }
     }
 
     pub(crate) fn last_verify_duration(&self) -> Duration {
         self.last_verify_duration
+    }
+
+    pub(crate) fn last_frame_count(&self) -> usize {
+        self.last_frame_count
+    }
+
+    pub(crate) fn last_read_dispatch_count(&self) -> usize {
+        self.last_read_dispatch_count
     }
 
     pub(crate) fn integrity_proof(&self) -> Option<std::sync::Arc<crate::io_support::shard_integrity::PartProofReader>> {
@@ -178,13 +205,19 @@ where
         // intermediate copy. There is no leading hash to co-locate, so a combined
         // buffer would only add a memcpy.
         if self.hash_algo.size() == 0 {
-            let data_len = fill(&mut self.inner, out).await?;
+            let data_len = fill(&mut self.inner, out, &mut self.last_read_dispatch_count).await?;
             return self.finish_len(data_len, want);
         }
 
+        if self.frame_size != self.shard_size {
+            return self.read_quantized(out, want).await;
+        }
+
         let need = self.hash_algo.size() + want;
+        self.last_frame_count = 1;
         self.read_scratch_block(need, want).await?;
-        let (data, verify) = split_and_verify(&self.hash_algo, self.skip_verify, &self.buf[..need])?;
+        let verify = self.verify_scratch(need).await?;
+        let data = &self.buf[self.hash_algo.size()..need];
         if let Some(integrity) = &mut self.integrity {
             integrity.verify(data).await?;
         }
@@ -197,12 +230,108 @@ where
     /// verify timer and reject a request larger than one shard.
     fn begin_read(&mut self, want: usize) -> std::io::Result<()> {
         self.last_verify_duration = Duration::ZERO;
+        self.last_frame_count = 0;
+        self.last_read_dispatch_count = 0;
+        if self.frame_size == 0 || self.frame_size > self.shard_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid bitrot frame size {} for shard size {}", self.frame_size, self.shard_size),
+            ));
+        }
         if want > self.shard_size {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("data size {want} exceeds shard size {}", self.shard_size),
             ));
         }
+        Ok(())
+    }
+
+    async fn read_quantized(&mut self, out: &mut [u8], want: usize) -> std::io::Result<usize> {
+        let mut offset = 0;
+        self.read_quantized_frames(
+            want,
+            |_, _| None,
+            |data| {
+                out[offset..offset + data.len()].copy_from_slice(data);
+                offset += data.len();
+            },
+        )
+        .await?;
+        if let Some(integrity) = &mut self.integrity {
+            integrity.verify(&out[..want]).await?;
+        }
+        Ok(want)
+    }
+
+    /// Coalesce only the frames belonging to the requested logical shard.
+    /// This bounds scratch growth and disk dispatches without reading ahead
+    /// outside the range selected by the caller. Frames share at most 2 MiB
+    /// of serialized bytes and 128 hashes, matching the default Tokio file
+    /// buffer cap. A frame exceeding this cap retains its original size.
+    /// Each frame must authenticate before its bytes reach the sink.
+    async fn read_quantized_frames(
+        &mut self,
+        want: usize,
+        mut take_block: impl FnMut(&mut R, usize) -> Option<bytes::Bytes>,
+        mut append: impl FnMut(&[u8]),
+    ) -> std::io::Result<()> {
+        const MAX_BATCH_WIRE_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_BATCH_FRAMES: usize = 128;
+
+        let hash_size = self.hash_algo.size();
+        let frame_wire_size = self
+            .frame_size
+            .checked_add(hash_size)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bitrot frame length overflows"))?;
+        let frames_per_batch = (MAX_BATCH_WIRE_BYTES / frame_wire_size).clamp(1, MAX_BATCH_FRAMES);
+        let batch_data_limit = self
+            .frame_size
+            .checked_mul(frames_per_batch)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bitrot batch length overflows"))?;
+        let mut remaining = want;
+        let mut verify = Duration::ZERO;
+        while remaining != 0 {
+            let batch_want = remaining.min(batch_data_limit);
+            let frames = batch_want.div_ceil(self.frame_size);
+            let need = frames
+                .checked_mul(hash_size)
+                .and_then(|hash_bytes| batch_want.checked_add(hash_bytes))
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bitrot batch length overflows"))?;
+            self.last_frame_count = self.last_frame_count.saturating_add(frames);
+            // Owned batches already have the wire bytes; streaming sources
+            // retain the bounded scratch buffer and short-read checks.
+            let owned_batch = take_block(&mut self.inner, need);
+            let wire = if let Some(block) = owned_batch.as_ref() {
+                block.as_ref()
+            } else {
+                reserve_bitrot_scratch(&mut self.buf, &mut self.buf_memory, self.memory_budget.as_ref(), need)?;
+                if self.buf.len() < need {
+                    self.buf.reserve_exact(need - self.buf.len());
+                    self.buf.resize(need, 0);
+                }
+                let filled = fill(&mut self.inner, &mut self.buf[..need], &mut self.last_read_dispatch_count).await?;
+                if filled != need {
+                    let complete_payload = (filled / frame_wire_size) * self.frame_size;
+                    let partial_payload = (filled % frame_wire_size).saturating_sub(hash_size);
+                    return Err(short_shard_read(complete_payload + partial_payload, batch_want));
+                }
+                &self.buf[..need]
+            };
+            let mut wire_offset = 0;
+            let mut batch_remaining = batch_want;
+            while batch_remaining != 0 {
+                let frame_want = batch_remaining.min(self.frame_size);
+                let wire_end = wire_offset + hash_size + frame_want;
+                let (data, frame_verify) = split_and_verify(&self.hash_algo, self.skip_verify, &wire[wire_offset..wire_end])?;
+                append(data);
+                verify += frame_verify;
+                wire_offset = wire_end;
+                batch_remaining -= frame_want;
+            }
+            remaining -= batch_want;
+        }
+        self.last_verify_duration = verify;
         Ok(())
     }
 
@@ -225,7 +354,7 @@ where
         if self.buf.len() < need {
             self.buf.resize(need, 0);
         }
-        let filled = fill(&mut self.inner, &mut self.buf[..need]).await?;
+        let filled = fill(&mut self.inner, &mut self.buf[..need], &mut self.last_read_dispatch_count).await?;
         if filled < need {
             return Err(short_shard_read(filled.saturating_sub(self.hash_algo.size()), want));
         }
@@ -301,6 +430,24 @@ fn log_read_error(error: &std::io::Error) {
     }
 }
 
+/// Verify one borrowed `[hash][data]` frame before exposing its payload.
+/// A short digest prefix and a digest mismatch both fail without copying data.
+pub(crate) fn verified_bitrot_frame<'a>(
+    hash_algo: &HashAlgorithm,
+    skip_verify: bool,
+    block: &'a [u8],
+) -> std::io::Result<&'a [u8]> {
+    let hash_size = hash_algo.size();
+    if block.len() < hash_size {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bitrot frame digest"));
+    }
+    let (hash, data) = block.split_at(hash_size);
+    if !skip_verify && hash_algo.hash_encode(data).as_ref() != hash {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, DiskError::FileCorrupt));
+    }
+    Ok(data)
+}
+
 /// Split a `[hash][data]` block, verify the hash (unless `skip_verify`), and
 /// return the data slice plus the time spent hashing. The caller writes `data`
 /// into its sink **only after** this returns `Ok`, so a shard that fails the
@@ -308,18 +455,151 @@ fn log_read_error(error: &std::io::Error) {
 /// rather than stored so this stays a free function usable while `self` is
 /// borrowed for the block.
 fn split_and_verify<'a>(hash_algo: &HashAlgorithm, skip_verify: bool, block: &'a [u8]) -> std::io::Result<(&'a [u8], Duration)> {
-    let (hash, data) = block.split_at(hash_algo.size());
-    if skip_verify {
-        return Ok((data, Duration::ZERO));
-    }
-    let verify_start = std::time::Instant::now();
-    let actual_hash = hash_algo.hash_encode(data);
-    let verify = verify_start.elapsed();
-    if actual_hash.as_ref() != hash {
-        log_hash_mismatch(data.len());
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, DiskError::FileCorrupt));
-    }
+    let verify_start = (!skip_verify).then(std::time::Instant::now);
+    let data = verified_bitrot_frame(hash_algo, skip_verify, block).inspect_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            log_hash_mismatch(block.len().saturating_sub(hash_algo.size()));
+        }
+    })?;
+    let verify = verify_start.map_or(Duration::ZERO, |start| start.elapsed());
     Ok((data, verify))
+}
+
+/// Smallest frame verified off the decode task (see
+/// `RUSTFS_BITROT_VERIFY_OFFLOAD_MIN_BYTES`), read once.
+fn verify_offload_min_bytes() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        rustfs_utils::get_env_usize(
+            rustfs_config::ENV_BITROT_VERIFY_OFFLOAD_MIN_BYTES,
+            rustfs_config::DEFAULT_BITROT_VERIFY_OFFLOAD_MIN_BYTES,
+        )
+    })
+}
+
+fn should_offload_verify(skip_verify: bool, frame_len: usize) -> bool {
+    let min = verify_offload_min_bytes();
+    !skip_verify && min != 0 && frame_len >= min
+}
+
+fn join_error(error: tokio::task::JoinError) -> std::io::Error {
+    std::io::Error::other(error)
+}
+
+/// Verifies an owned frame (`hash || data`) on the blocking pool and returns
+/// the verification time; the caller still owns `frame` through the clone.
+/// Verifies an owned frame (`hash || data`) on the blocking pool and appends
+/// its data to `out` there, so the 4 MiB copy runs beside the hash on a
+/// blocking thread instead of serializing with the other shards of the
+/// stripe on the reader's task.
+async fn verify_and_append_off_thread<B: ShardAppend>(
+    hash_algo: &HashAlgorithm,
+    frame: bytes::Bytes,
+    hash_size: usize,
+    out: &mut B,
+) -> std::io::Result<Duration> {
+    let hash_algo = hash_algo.clone();
+    let mut taken = std::mem::take(out);
+    let (taken, result) = tokio::task::spawn_blocking(move || {
+        let result = split_and_verify(&hash_algo, false, &frame).map(|(_, verify)| verify);
+        if result.is_ok() {
+            taken.extend_from_slice(&frame[hash_size..]);
+        }
+        (taken, result)
+    })
+    .await
+    .map_err(join_error)?;
+    *out = taken;
+    result
+}
+
+/// Verifies a frame spread over `chunks` followed by `tail` (the chunk handoff
+/// path) against the hash in its first `hash_size` bytes.
+fn verify_chunked_frame(
+    hash_algo: &HashAlgorithm,
+    chunks: &[bytes::Bytes],
+    tail: &[u8],
+    hash_size: usize,
+    want: usize,
+) -> std::io::Result<Duration> {
+    let block_chunks = || {
+        chunks
+            .iter()
+            .map(|chunk| chunk.as_ref())
+            .chain((!tail.is_empty()).then_some(tail))
+    };
+    let verify_start = std::time::Instant::now();
+    let actual_hash = hash_algo.hash_encode_slices(block_chunks().scan(hash_size, |skip, chunk| {
+        let start = (*skip).min(chunk.len());
+        *skip -= start;
+        Some(&chunk[start..])
+    }));
+    let verify = verify_start.elapsed();
+    let mut hash_offset = 0;
+    let mut remaining = hash_size;
+    for chunk in block_chunks() {
+        let take = remaining.min(chunk.len());
+        if actual_hash.as_ref()[hash_offset..hash_offset + take] != chunk[..take] {
+            log_hash_mismatch(want);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, DiskError::FileCorrupt));
+        }
+        hash_offset += take;
+        remaining -= take;
+        if remaining == 0 {
+            break;
+        }
+    }
+    Ok(verify)
+}
+
+impl<R> BitrotReader<R> {
+    /// Verifies the frame held in `self.buf[..need]`, off-thread when it is large.
+    /// Verifies the scratch block and appends its data to `out`; both run on
+    /// the blocking pool when the block is large enough to offload.
+    async fn verify_scratch_appending<B: ShardAppend>(
+        &mut self,
+        need: usize,
+        hash_size: usize,
+        out: &mut B,
+    ) -> std::io::Result<Duration> {
+        if !should_offload_verify(self.skip_verify, need) {
+            let verify = split_and_verify(&self.hash_algo, self.skip_verify, &self.buf[..need]).map(|(_, verify)| verify)?;
+            out.extend_from_slice(&self.buf[hash_size..need]);
+            return Ok(verify);
+        }
+        let hash_algo = self.hash_algo.clone();
+        let buf = std::mem::take(&mut self.buf);
+        let mut taken = std::mem::take(out);
+        let (buf, taken, result) = tokio::task::spawn_blocking(move || {
+            let result = split_and_verify(&hash_algo, false, &buf[..need]).map(|(_, verify)| verify);
+            if result.is_ok() {
+                taken.extend_from_slice(&buf[hash_size..need]);
+            }
+            (buf, taken, result)
+        })
+        .await
+        .map_err(join_error)?;
+        self.buf = buf;
+        *out = taken;
+        result
+    }
+
+    async fn verify_scratch(&mut self, need: usize) -> std::io::Result<Duration> {
+        if !should_offload_verify(self.skip_verify, need) {
+            return split_and_verify(&self.hash_algo, self.skip_verify, &self.buf[..need]).map(|(_, verify)| verify);
+        }
+        // Hand the scratch buffer to the blocking task and take it back after.
+        let hash_algo = self.hash_algo.clone();
+        let buf = std::mem::take(&mut self.buf);
+        let (buf, result) = tokio::task::spawn_blocking(move || {
+            let result = split_and_verify(&hash_algo, false, &buf[..need]).map(|(_, verify)| verify);
+            (buf, result)
+        })
+        .await
+        .map_err(join_error)?;
+        self.buf = buf;
+        result
+    }
 }
 
 impl<R> BitrotReader<R>
@@ -337,9 +617,27 @@ where
     /// did not write is ever observable — the zeroing bought nothing.
     ///
     /// On return `out.len()` has grown by exactly the returned count.
-    pub async fn read_appending(&mut self, out: &mut Vec<u8>, want: usize) -> std::io::Result<usize> {
+    pub async fn read_appending<B: ShardAppend>(&mut self, out: &mut B, want: usize) -> std::io::Result<usize> {
         let start = out.len();
-        let count = self.read_appending_frame(out, want).await?;
+        let arena_in = out.lives_in_arena();
+        let count = match self.read_appending_frame(out, want).await {
+            Ok(count) => count,
+            Err(error) => {
+                out.truncate(start);
+                return Err(error);
+            }
+        };
+        if rustfs_io_metrics::get_stage_metrics_enabled() {
+            // Where the shard buffer lives before and after the frame read: a
+            // buffer that enters in the arena and leaves on the heap was moved
+            // by a reservation larger than its block.
+            let stage = match (arena_in, out.lives_in_arena()) {
+                (true, true) => "bitrot_arena_kept",
+                (true, false) => "bitrot_arena_lost",
+                (false, _) => "bitrot_heap_in",
+            };
+            rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", stage, 0.0);
+        }
         if let Some(integrity) = &mut self.integrity
             && let Err(error) = integrity.verify(&out[start..]).await
         {
@@ -349,12 +647,15 @@ where
         Ok(count)
     }
 
-    async fn read_appending_frame(&mut self, out: &mut Vec<u8>, want: usize) -> std::io::Result<usize> {
+    async fn read_appending_frame<B: ShardAppend>(&mut self, out: &mut B, want: usize) -> std::io::Result<usize> {
         use bytes::BufMut as _;
         use tokio::io::AsyncReadExt as _;
 
         self.begin_read(want)?;
         out.reserve(want);
+        if rustfs_io_metrics::get_stage_metrics_enabled() && !out.lives_in_arena() {
+            rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", "bitrot_heap_after_reserve", want as f64);
+        }
         let hash_size = self.hash_algo.size();
 
         // No-hash path: read straight into `out`'s spare capacity. `read_buf`
@@ -376,11 +677,24 @@ where
             return self.finish_len(out.len() - start, want);
         }
 
+        if self.frame_size != self.shard_size {
+            return self.read_quantized_appending(out, want).await;
+        }
+
         let need = hash_size + want;
+        self.last_frame_count = 1;
 
         if let Some(block) = self.inner.try_take_block(need) {
-            let (data, verify) = split_and_verify(&self.hash_algo, self.skip_verify, &block)?;
-            out.extend_from_slice(data);
+            if rustfs_io_metrics::get_stage_metrics_enabled() {
+                rustfs_io_metrics::record_get_object_stage_duration("legacy_duplex", "bitrot_branch_block", block.len() as f64);
+            }
+            let verify = if should_offload_verify(self.skip_verify, block.len()) {
+                verify_and_append_off_thread(&self.hash_algo, block, hash_size, out).await?
+            } else {
+                let verify = split_and_verify(&self.hash_algo, self.skip_verify, &block)?.1;
+                out.extend_from_slice(&block[hash_size..]);
+                verify
+            };
             self.last_verify_duration = verify;
             return Ok(want);
         }
@@ -455,50 +769,44 @@ where
         if handed_off {
             if self.chunks.len() == 1 && self.buf.is_empty() {
                 let block = &self.chunks[0];
-                let (data, verify) = split_and_verify(&self.hash_algo, self.skip_verify, block)?;
-                out.extend_from_slice(data);
+                let verify = if should_offload_verify(self.skip_verify, block.len()) {
+                    verify_and_append_off_thread(&self.hash_algo, block.clone(), hash_size, out).await?
+                } else {
+                    let verify = split_and_verify(&self.hash_algo, self.skip_verify, block)?.1;
+                    out.extend_from_slice(&block[hash_size..]);
+                    verify
+                };
                 self.last_verify_duration = verify;
                 return Ok(want);
             }
 
-            let block_chunks = || {
-                self.chunks
-                    .iter()
-                    .map(|chunk| chunk.as_ref())
-                    .chain((!self.buf.is_empty()).then_some(self.buf.as_slice()))
-            };
+            if should_offload_verify(self.skip_verify, need) {
+                // Move the chunks, the tail and the output to the blocking task
+                // and take them back: the copy is as long as the hash, and the
+                // stripe's other shards are doing the same on their own threads.
+                let hash_algo = self.hash_algo.clone();
+                let chunks = std::mem::take(&mut self.chunks);
+                let tail = std::mem::take(&mut self.buf);
+                let mut taken = std::mem::take(out);
+                let (chunks, tail, taken, result) = tokio::task::spawn_blocking(move || {
+                    let result = verify_chunked_frame(&hash_algo, &chunks, &tail, hash_size, want);
+                    if result.is_ok() {
+                        append_chunked_data(&mut taken, &chunks, &tail, hash_size);
+                    }
+                    (chunks, tail, taken, result)
+                })
+                .await
+                .map_err(join_error)?;
+                self.chunks = chunks;
+                self.buf = tail;
+                *out = taken;
+                self.last_verify_duration = result?;
+                return Ok(want);
+            }
             if !self.skip_verify {
-                let verify_start = std::time::Instant::now();
-                let actual_hash = self
-                    .hash_algo
-                    .hash_encode_slices(block_chunks().scan(hash_size, |skip, chunk| {
-                        let start = (*skip).min(chunk.len());
-                        *skip -= start;
-                        Some(&chunk[start..])
-                    }));
-                let verify = verify_start.elapsed();
-                let mut hash_offset = 0;
-                let mut remaining = hash_size;
-                for chunk in block_chunks() {
-                    let take = remaining.min(chunk.len());
-                    if actual_hash.as_ref()[hash_offset..hash_offset + take] != chunk[..take] {
-                        log_hash_mismatch(want);
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, DiskError::FileCorrupt));
-                    }
-                    hash_offset += take;
-                    remaining -= take;
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-                self.last_verify_duration = verify;
+                self.last_verify_duration = verify_chunked_frame(&self.hash_algo, &self.chunks, &self.buf, hash_size, want)?;
             }
-            let mut skip = hash_size;
-            for chunk in block_chunks() {
-                let start = skip.min(chunk.len());
-                skip -= start;
-                out.extend_from_slice(&chunk[start..]);
-            }
+            append_chunked_data(out, &self.chunks, &self.buf, hash_size);
             return Ok(want);
         }
 
@@ -506,10 +814,32 @@ where
         // the sink differs (`extend_from_slice` into `out` instead of
         // `copy_from_slice` into a pre-zeroed buffer).
         self.read_scratch_block(need, want).await?;
-        let (data, verify) = split_and_verify(&self.hash_algo, self.skip_verify, &self.buf[..need])?;
-        out.extend_from_slice(data);
+        let verify = self.verify_scratch_appending(need, hash_size, out).await?;
         self.last_verify_duration = verify;
         Ok(want)
+    }
+
+    async fn read_quantized_appending<B: ShardAppend>(&mut self, out: &mut B, want: usize) -> std::io::Result<usize> {
+        self.read_quantized_frames(want, ShardSource::try_take_block, |data| out.extend_from_slice(data))
+            .await?;
+        // The outer `read_appending` call performs the optional protected
+        // shard verification over the complete logical shard.
+        Ok(want)
+    }
+}
+
+/// Appends the data of a chunked frame (`hash || data` spread over `chunks`
+/// and `tail`) to `out`.
+fn append_chunked_data<B: ShardAppend>(out: &mut B, chunks: &[bytes::Bytes], tail: &[u8], hash_size: usize) {
+    let mut skip = hash_size;
+    for chunk in chunks
+        .iter()
+        .map(|chunk| chunk.as_ref())
+        .chain((!tail.is_empty()).then_some(tail))
+    {
+        let start = skip.min(chunk.len());
+        skip -= start;
+        out.extend_from_slice(&chunk[start..]);
     }
 }
 
@@ -594,6 +924,139 @@ where
         Ok(n)
     }
 
+    /// Write several complete bitrot frames with one vectored write sequence.
+    ///
+    /// The EC encoder gives the wrapper one logical shard at a time.  Dynamic
+    /// read-quantum objects split that shard into several authenticated frames;
+    /// writing each frame separately adds an async writer round trip per frame.
+    /// Keep the frame hashes in a small stack-shaped allocation and submit all
+    /// hash/data pairs together so local files and transports that support
+    /// vectored writes can coalesce the operation without changing the on-disk
+    /// `[hash][data]` layout.
+    async fn write_frames(&mut self, frames: &[&[u8]]) -> std::io::Result<usize> {
+        if frames.is_empty() {
+            return Ok(0);
+        }
+        if self.finished {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "bitrot writer already finished"));
+        }
+
+        if frames.len() <= MAX_STACK_BITROT_FRAMES {
+            return self.write_small_frames(frames).await;
+        }
+
+        let hash_size = self.hash_algo.size();
+        // HashAlgorithm's largest output is BLAKE2b-512 (64 bytes).  A fixed
+        // slot avoids one heap allocation per frame while keeping the helper
+        // generic for the legacy algorithms used by tests and heal.
+        let mut hashes = if hash_size > 0 {
+            vec![[0u8; 64]; frames.len()]
+        } else {
+            Vec::new()
+        };
+        let mut slices = Vec::with_capacity(frames.len().saturating_mul(2));
+        let mut written = 0usize;
+        let mut frame_index = 0;
+        for frame in frames {
+            if frame.is_empty() {
+                continue;
+            }
+            if frame.len() > self.shard_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("data size {} exceeds shard size {}", frame.len(), self.shard_size),
+                ));
+            }
+            if hash_size > 0 {
+                let hash = self.hash_algo.hash_encode(frame);
+                if hash.as_ref().is_empty() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "hash is empty"));
+                }
+                hashes[frame_index][..hash_size].copy_from_slice(hash.as_ref());
+            }
+            written = written.saturating_add(frame.len());
+            frame_index += 1;
+        }
+        if written == 0 {
+            return Ok(0);
+        }
+
+        // Build the IoSlice list only after hashes are owned by `hashes`, so
+        // the borrowed vectors remain stable while the write is in flight.
+        if hash_size > 0 {
+            let mut hash_index = 0;
+            for frame in frames {
+                if frame.is_empty() {
+                    continue;
+                }
+                slices.push(IoSlice::new(&hashes[hash_index][..hash_size]));
+                slices.push(IoSlice::new(frame));
+                hash_index += 1;
+            }
+        } else {
+            slices.extend(
+                frames
+                    .iter()
+                    .filter(|frame| !frame.is_empty())
+                    .map(|frame| IoSlice::new(frame)),
+            );
+        }
+
+        write_all_vectored_slices(&mut self.inner, &slices).await?;
+        if frames.last().is_some_and(|frame| frame.len() < self.shard_size) {
+            self.finished = true;
+        }
+        Ok(written)
+    }
+
+    async fn write_small_frames(&mut self, frames: &[&[u8]]) -> std::io::Result<usize> {
+        let hash_size = self.hash_algo.size();
+        let mut hashes = [[0u8; 64]; MAX_STACK_BITROT_FRAMES];
+        let mut frame_count = 0usize;
+        let mut written = 0usize;
+
+        for frame in frames {
+            if frame.is_empty() {
+                continue;
+            }
+            if frame.len() > self.shard_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("data size {} exceeds shard size {}", frame.len(), self.shard_size),
+                ));
+            }
+            if hash_size > 0 {
+                let hash = self.hash_algo.hash_encode(frame);
+                if hash.as_ref().is_empty() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "hash is empty"));
+                }
+                hashes[frame_count][..hash_size].copy_from_slice(hash.as_ref());
+            }
+            written = written.saturating_add(frame.len());
+            frame_count += 1;
+        }
+        if written == 0 {
+            return Ok(0);
+        }
+
+        let mut slices = [IoSlice::new(&[]); MAX_STACK_BITROT_SLICES];
+        let mut slice_count = 0usize;
+        for (frame_index, frame) in frames.iter().filter(|frame| !frame.is_empty()).enumerate() {
+            if hash_size > 0 {
+                slices[slice_count] = IoSlice::new(&hashes[frame_index][..hash_size]);
+                slice_count += 1;
+            }
+            slices[slice_count] = IoSlice::new(frame);
+            slice_count += 1;
+        }
+
+        write_all_vectored_slices(&mut self.inner, &slices[..slice_count]).await?;
+        if frames.last().is_some_and(|frame| frame.len() < self.shard_size) {
+            self.finished = true;
+        }
+        Ok(written)
+    }
+
     pub async fn shutdown(&mut self) -> std::io::Result<()> {
         self.inner.flush().await?;
         self.inner.shutdown().await
@@ -619,18 +1082,26 @@ impl BitrotWriter<CustomWriter> {
         }
         self.write(&buf).await.map(|n| (n, None))
     }
+
+    pub(crate) fn set_pending_integrity_index(&mut self, idx_file_name: &str, idx_payload: bytes::Bytes) -> bool {
+        if let Some(local) = self.inner.as_lazy_local_file_writer_mut() {
+            return local.set_pending_integrity_index(idx_file_name, idx_payload);
+        }
+        false
+    }
 }
 
 /// Read into `buf` until it is full or the reader hits EOF, returning the number
 /// of bytes actually read. A raw tokio File typically satisfies this in one
 /// `read` (one spawn_blocking round-trip); the loop only re-enters on a genuine
 /// partial read. Callers treat `filled < buf.len()` as a truncated shard.
-async fn fill<R>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize>
+async fn fill<R>(reader: &mut R, buf: &mut [u8], dispatches: &mut usize) -> std::io::Result<usize>
 where
     R: AsyncRead + Unpin,
 {
     let mut filled = 0;
     while filled < buf.len() {
+        *dispatches = (*dispatches).saturating_add(1);
         let n = reader.read(&mut buf[filled..]).await.inspect_err(log_read_error)?;
         if n == 0 {
             break;
@@ -664,6 +1135,87 @@ where
         data_offset += written - hash_remaining;
     }
 
+    Ok(())
+}
+
+/// Complete a vectored write even when the sink accepts only a prefix of the
+/// supplied slices.  This is the multi-frame counterpart of
+/// [`write_all_vectored`].
+async fn write_all_vectored_slices<W>(writer: &mut W, slices: &[IoSlice<'_>]) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if slices.len() <= MAX_STACK_BITROT_SLICES {
+        let mut offsets = [0usize; MAX_STACK_BITROT_SLICES];
+        let mut first = 0usize;
+        while first < slices.len() {
+            let mut pending = [IoSlice::new(&[]); MAX_STACK_BITROT_SLICES];
+            let mut pending_count = 0usize;
+            for (index, slice) in slices[first..].iter().enumerate() {
+                let offset = offsets[first + index];
+                if offset < slice.len() {
+                    pending[pending_count] = IoSlice::new(&slice[offset..]);
+                    pending_count += 1;
+                }
+            }
+            if pending_count == 0 {
+                break;
+            }
+            let written = writer.write_vectored(&pending[..pending_count]).await?;
+            if written == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write bitrot frames"));
+            }
+
+            let mut remaining = written;
+            for index in first..slices.len() {
+                let available = slices[index].len().saturating_sub(offsets[index]);
+                let consumed = available.min(remaining);
+                offsets[index] += consumed;
+                remaining -= consumed;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            while first < slices.len() && offsets[first] == slices[first].len() {
+                first += 1;
+            }
+        }
+        return Ok(());
+    }
+
+    let mut offsets = vec![0usize; slices.len()];
+    let mut pending = Vec::with_capacity(slices.len());
+    let mut first = 0usize;
+    while first < slices.len() {
+        pending.clear();
+        for (index, slice) in slices[first..].iter().enumerate() {
+            let offset = offsets[first + index];
+            if offset < slice.len() {
+                pending.push(IoSlice::new(&slice[offset..]));
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let written = writer.write_vectored(&pending).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write bitrot frames"));
+        }
+
+        let mut remaining = written;
+        for index in first..slices.len() {
+            let available = slices[index].len().saturating_sub(offsets[index]);
+            let consumed = available.min(remaining);
+            offsets[index] += consumed;
+            remaining -= consumed;
+            if remaining == 0 {
+                break;
+            }
+        }
+        while first < slices.len() && offsets[first] == slices[first].len() {
+            first += 1;
+        }
+    }
     Ok(())
 }
 
@@ -788,10 +1340,11 @@ pub struct InlineBuffer {
     foreground: Vec<u8>,
     background: Option<crate::disk::background_memory::BackgroundBuffer>,
     filled: usize,
+    max_len: Option<usize>,
 }
 
 impl InlineBuffer {
-    fn new() -> Self {
+    fn new(max_len: Option<usize>) -> Self {
         let background = crate::disk::current_resource_unit()
             .and_then(|unit| unit.memory_budget())
             .map(|budget| crate::disk::background_memory::BackgroundBuffer::new(Some(budget)));
@@ -799,6 +1352,7 @@ impl InlineBuffer {
             foreground: Vec::new(),
             background,
             filled: 0,
+            max_len,
         }
     }
 
@@ -813,10 +1367,22 @@ impl InlineBuffer {
         let total = bufs
             .iter()
             .try_fold(0usize, |length, buf| length.checked_add(buf.len()).ok_or(std::io::ErrorKind::OutOfMemory))?;
+        let length = self
+            .as_slice()
+            .len()
+            .checked_add(total)
+            .ok_or(std::io::ErrorKind::OutOfMemory)?;
+        if self.max_len.is_some_and(|limit| length > limit) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "inline shard exceeds its admitted buffer limit",
+            ));
+        }
         if let Some(buffer) = &mut self.background {
-            let length = self.filled.checked_add(total).ok_or(std::io::ErrorKind::OutOfMemory)?;
             if length > buffer.as_slice().len() {
-                let capacity = buffer.as_slice().len().checked_mul(2).unwrap_or(length).max(length);
+                let capacity = self
+                    .max_len
+                    .unwrap_or_else(|| buffer.as_slice().len().checked_mul(2).unwrap_or(length).max(length));
                 // Admission includes both allocations until the prefix has been copied.
                 buffer.grow(capacity, self.filled)?;
             }
@@ -827,6 +1393,13 @@ impl InlineBuffer {
             }
             self.filled = length;
         } else {
+            if let Some(limit) = self.max_len
+                && length > self.foreground.capacity()
+            {
+                self.foreground
+                    .try_reserve_exact(limit - self.foreground.len())
+                    .map_err(std::io::Error::other)?;
+            }
             for buf in bufs {
                 self.foreground.extend_from_slice(buf);
             }
@@ -845,7 +1418,11 @@ impl InlineBuffer {
 impl CustomWriter {
     /// Create a new inline buffer writer
     pub fn new_inline_buffer() -> Self {
-        Self::InlineBuffer(InlineBuffer::new())
+        Self::InlineBuffer(InlineBuffer::new(None))
+    }
+
+    pub(crate) fn new_bounded_inline_buffer(max_len: usize) -> Self {
+        Self::InlineBuffer(InlineBuffer::new(Some(max_len)))
     }
 
     /// Create a new disk writer from any AsyncWrite implementation
@@ -988,7 +1565,32 @@ impl BitrotWriterWrapper {
         if let Some(integrity) = &mut self.integrity {
             integrity.verify(buf).await?;
         }
-        self.bitrot_writer.write(buf).await
+        self.write_framed_shard(buf).await
+    }
+
+    async fn write_framed_shard(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // The encoder hands us one complete EC shard for each layout stripe.
+        // A bounded read quantum stores that shard as several independently
+        // authenticated frames, so split only at this boundary.  The selected
+        // quantum divides every complete layout shard; a short final chunk is
+        // therefore seen only at the end of the object shard.
+        let frame_size = self.bitrot_writer.shard_size;
+        if frame_size == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "bitrot frame size is zero"));
+        }
+        if buf.len() <= frame_size {
+            return self.bitrot_writer.write(buf).await;
+        }
+        let frame_count = 1 + (buf.len() - 1) / frame_size;
+        if frame_count <= MAX_STACK_BITROT_FRAMES {
+            let mut frames = [&[][..]; MAX_STACK_BITROT_FRAMES];
+            for (slot, frame) in frames.iter_mut().zip(buf.chunks(frame_size)) {
+                *slot = frame;
+            }
+            return self.bitrot_writer.write_frames(&frames[..frame_count]).await;
+        }
+        let frames: Vec<&[u8]> = buf.chunks(frame_size).collect();
+        self.bitrot_writer.write_frames(&frames).await
     }
 
     pub(crate) async fn write_shard_bytes(
@@ -999,7 +1601,13 @@ impl BitrotWriterWrapper {
         if let Some(integrity) = &mut self.integrity {
             integrity.verify(&buf).await?;
         }
-        self.bitrot_writer.write_shard_bytes(buf, integrity_spec).await
+        if self.bitrot_writer.shard_size == 0 || buf.len() > self.bitrot_writer.shard_size {
+            // The owned single-frame fast path cannot write a quantized shard.
+            // No precomputed digest is available for this fallback.
+            self.write_framed_shard(&buf).await.map(|written| (written, None))
+        } else {
+            self.bitrot_writer.write_shard_bytes(buf, integrity_spec).await
+        }
     }
 
     pub(crate) fn set_integrity(&mut self, verifier: crate::io_support::shard_integrity::ShardVerifier) {
@@ -1008,6 +1616,10 @@ impl BitrotWriterWrapper {
 
     pub async fn shutdown(&mut self) -> std::io::Result<()> {
         self.bitrot_writer.shutdown().await
+    }
+
+    pub(crate) fn set_pending_integrity_index(&mut self, idx_file_name: &str, idx_payload: bytes::Bytes) -> bool {
+        self.bitrot_writer.set_pending_integrity_index(idx_file_name, idx_payload)
     }
 
     /// Extract the inline buffer data, consuming the wrapper
@@ -1278,7 +1890,7 @@ pub async fn bitrot_self_test() -> Result<(), BitrotSelfTestError> {
 mod tests {
     use super::{
         BitrotReader, BitrotWriter, BitrotWriterWrapper, CustomWriter, bitrot_kat_check, bitrot_self_test,
-        bitrot_self_test_payload, bitrot_shard_file_size, bitrot_verify, write_all_vectored,
+        bitrot_self_test_payload, bitrot_shard_file_size, bitrot_verify, write_all_vectored, write_all_vectored_slices,
     };
     use super::{MAX_RETAINED_CHUNKS_PER_BLOCK, ShardChunkRead, ShardSource};
     use bytes::Bytes;
@@ -1293,6 +1905,80 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+    #[test]
+    fn borrowed_bitrot_frame_verification_preserves_slices_and_rejects_short_prefixes() {
+        for algo in [
+            HashAlgorithm::HighwayHash256S,
+            HashAlgorithm::HighwayHash256SLegacy,
+            HashAlgorithm::SHA256,
+            HashAlgorithm::None,
+        ] {
+            let payload = b"borrowed frame";
+            let mut frame = algo.hash_encode(payload).as_ref().to_vec();
+            frame.extend_from_slice(payload);
+            let verified = super::verified_bitrot_frame(&algo, false, &frame).expect("valid borrowed frame");
+            assert_eq!(verified, payload);
+            assert_eq!(verified.as_ptr(), frame[algo.size()..].as_ptr());
+            for prefix_len in 0..algo.size() {
+                for skip_verify in [false, true] {
+                    assert_eq!(
+                        super::split_and_verify(&algo, skip_verify, &frame[..prefix_len])
+                            .expect_err("short prefix must be an error")
+                            .kind(),
+                        io::ErrorKind::UnexpectedEof
+                    );
+                }
+            }
+            if algo.size() != 0 {
+                frame[0] ^= 1;
+                assert_eq!(
+                    super::verified_bitrot_frame(&algo, false, &frame)
+                        .expect_err("damaged digest")
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(
+                    super::verified_bitrot_frame(&algo, true, &frame).expect("explicit diagnostic skip"),
+                    payload
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual ABBA comparison of borrowed and streaming verification kernels"]
+    async fn inline_bitrot_borrowed_verification_benchmark() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        for (part_size, shard_size, iterations) in [(4096, 4096, 20_000), (128 * 1024, 64 * 1024, 2000)] {
+            let data = vec![0x7b; part_size];
+            let mut encoded = Vec::new();
+            for part in data.chunks(shard_size) {
+                encoded.extend_from_slice(algo.hash_encode(part).as_ref());
+                encoded.extend_from_slice(part);
+            }
+            for borrowed in [false, true, true, false] {
+                let start = std::time::Instant::now();
+                for _ in 0..iterations {
+                    let encoded = std::hint::black_box(encoded.as_slice());
+                    if borrowed {
+                        for frame in encoded.chunks(shard_size + algo.size()) {
+                            std::hint::black_box(super::verified_bitrot_frame(&algo, false, frame).expect("borrowed frame"));
+                        }
+                    } else {
+                        bitrot_verify(Cursor::new(encoded), encoded.len(), part_size, algo.clone(), shard_size)
+                            .await
+                            .expect("streamed frame");
+                    }
+                }
+                println!(
+                    "inline_verify debug={} size={part_size} borrowed={borrowed} iterations={iterations} elapsed_ns={}",
+                    cfg!(debug_assertions),
+                    start.elapsed().as_nanos()
+                );
+            }
+        }
+    }
 
     #[test]
     fn bitrot_damage_preserves_typed_repair_evidence() {
@@ -1737,6 +2423,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quantized_stream_scratch_preserves_background_admission_growth_and_reuse() {
+        use crate::disk::{BackgroundMemoryBudget, test_resource_units, with_optional_resource_unit};
+
+        async fn read_payload(reader: &mut BitrotReader<Cursor<Vec<u8>>>, append: bool, length: usize) -> io::Result<Vec<u8>> {
+            if append {
+                let mut output = Vec::new();
+                let read = reader.read_appending(&mut output, length).await?;
+                assert_eq!(read, length);
+                Ok(output)
+            } else {
+                let mut output = vec![0; length];
+                let read = reader.read(&mut output).await?;
+                assert_eq!(read, length);
+                Ok(output)
+            }
+        }
+
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), 4, algo.clone());
+        writer.write(b"abcdefghijklmnopqrst").await.expect("encode five q frames");
+        writer.shutdown().await.expect("finish q frames");
+        let encoded = writer.into_inline_data().expect("q fixture bytes").to_vec();
+        for append in [false, true] {
+            let memory = BackgroundMemoryBudget::new();
+            let (resources, _) = test_resource_units(1);
+            let mut reader = with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+                BitrotReader::new_with_frame_size(Cursor::new(encoded.clone()), 8, 4, algo.clone(), false)
+            })
+            .await;
+            let error = read_payload(&mut reader, append, 4)
+                .await
+                .expect_err("closed q scratch budget");
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(reader.inner.position(), 0, "denial must not consume a checksum frame");
+            assert_eq!(memory.snapshot().used, 0);
+            assert_eq!(reader.buf.capacity(), 0);
+
+            memory.set_sampled_limit(36, Duration::from_secs(30));
+            assert_eq!(read_payload(&mut reader, append, 4).await.expect("first q frame fits"), b"abcd");
+            assert_eq!(memory.snapshot().used, 36);
+
+            memory.set_sampled_limit(107, Duration::from_secs(30));
+            let error = read_payload(&mut reader, append, 8)
+                .await
+                .expect_err("q growth needs both old36 and new72");
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(reader.inner.position(), 36);
+            assert_eq!(memory.snapshot().used, 36);
+
+            memory.set_sampled_limit(108, Duration::from_secs(30));
+            assert_eq!(read_payload(&mut reader, append, 8).await.expect("q growth admitted"), b"efghijkl");
+            assert_eq!(memory.snapshot().used, 72);
+            memory.set_sampled_limit(0, Duration::ZERO);
+            assert_eq!(
+                read_payload(&mut reader, append, 8)
+                    .await
+                    .expect("charged q scratch is reusable"),
+                b"mnopqrst"
+            );
+            assert_eq!(memory.snapshot().used, 72);
+            drop(reader);
+            assert_eq!(memory.snapshot().used, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn quantized_owned_batch_keeps_background_receipt_without_scratch() {
+        use crate::disk::background_memory::BackgroundBuffer;
+        use crate::disk::{BackgroundMemoryBudget, test_resource_units, with_optional_resource_unit};
+
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), 4, algo.clone());
+        writer.write(b"abcdefgh").await.expect("encode two owned q frames");
+        writer.shutdown().await.expect("finish owned q frames");
+        let encoded = writer.into_inline_data().expect("owned q fixture bytes");
+        let memory = BackgroundMemoryBudget::new();
+        memory.set_sampled_limit(72, Duration::from_secs(30));
+        let mut source = BackgroundBuffer::new(Some(memory.clone()));
+        source.ensure_len(encoded.len()).expect("admit owned q source");
+        source.as_mut_slice().copy_from_slice(&encoded);
+        let owned = source.take_bytes(encoded.len());
+        assert_eq!(memory.snapshot().used, 72);
+        memory.set_sampled_limit(0, Duration::ZERO);
+
+        let (resources, _) = test_resource_units(1);
+        let mut reader = with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+            BitrotReader::new_with_frame_size(Cursor::new(owned), 8, 4, algo, false)
+        })
+        .await;
+        let mut output = Vec::with_capacity(8);
+        assert_eq!(
+            reader
+                .read_appending(&mut output, 8)
+                .await
+                .expect("reuse admitted owned q frames"),
+            8
+        );
+        assert_eq!(output, b"abcdefgh");
+        assert_eq!(reader.buf.capacity(), 0, "owned q handoff must not allocate scratch");
+        assert_eq!(memory.snapshot().used, 72, "source receipt remains owned by the reader");
+        drop(reader);
+        assert_eq!(memory.snapshot().used, 0);
+    }
+
+    #[tokio::test]
     async fn bitrot_chunk_tail_allocation_stays_charged_until_reader_drop() {
         use crate::disk::{BackgroundMemoryBudget, test_resource_units, with_optional_resource_unit};
 
@@ -1988,6 +2779,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_all_vectored_slices_retries_partial_writes_for_stack_and_heap_paths() {
+        for count in [8, 20] {
+            let chunks: Vec<Vec<u8>> = (0..count)
+                .map(|index| vec![b'a' + (index % 26) as u8; index % 3 + 1])
+                .collect();
+            let slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
+            let expected: Vec<u8> = chunks.iter().flatten().copied().collect();
+            let mut writer = LimitedVectoredWriter {
+                max_write: 5,
+                writes: Vec::new(),
+            };
+
+            write_all_vectored_slices(&mut writer, &slices)
+                .await
+                .expect("partial vectored writes should be completed");
+            assert_eq!(writer.writes, expected, "slice count {count}");
+        }
+
+        let slices = [IoSlice::new(b"hash"), IoSlice::new(b"payload")];
+        let mut zero_writer = LimitedVectoredWriter {
+            max_write: 0,
+            writes: Vec::new(),
+        };
+        let err = write_all_vectored_slices(&mut zero_writer, &slices)
+            .await
+            .expect_err("zero-byte vectored writes must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    }
+
+    #[tokio::test]
     async fn bitrot_reader_rejects_output_buffers_larger_than_shard_size() {
         let mut reader = BitrotReader::new(std::io::Cursor::new(Vec::<u8>::new()), 4, HashAlgorithm::None, false);
         let mut out = [0u8; 5];
@@ -2198,6 +3019,8 @@ mod tests {
         }
     }
 
+    impl ShardSource for CountingReader {}
+
     async fn encode_one_block(payload: &[u8], shard_size: usize, algo: HashAlgorithm) -> Vec<u8> {
         let mut w = BitrotWriter::new(std::io::Cursor::new(Vec::<u8>::new()), shard_size, algo);
         w.write(payload).await.unwrap();
@@ -2228,6 +3051,8 @@ mod tests {
         assert_eq!(n, shard_size);
         assert_eq!(out, payload);
         assert_eq!(reads.load(Ordering::SeqCst), 1, "one contiguous read for hash+data");
+        assert_eq!(r.last_frame_count(), 1);
+        assert_eq!(r.last_read_dispatch_count(), 1);
     }
 
     #[tokio::test]
@@ -2252,6 +3077,8 @@ mod tests {
         assert_eq!(n, shard_size);
         assert_eq!(out, payload);
         assert!(reads.load(Ordering::SeqCst) > 1, "partial reads should loop");
+        assert_eq!(r.last_frame_count(), 1);
+        assert_eq!(r.last_read_dispatch_count(), reads.load(Ordering::SeqCst));
     }
 
     // --- backlog#959 / ECA-18 invariant guards -------------------------------
@@ -2398,6 +3225,453 @@ mod tests {
             assert_eq!(via_read, via_append, "{algo:?}: bytes must be identical");
             assert_eq!(via_append, data, "{algo:?}: and equal to what was written");
         }
+    }
+
+    #[tokio::test]
+    async fn quantized_reader_reassembles_multiple_authenticated_frames() {
+        const SHARD: usize = 32;
+        const FRAME: usize = 8;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data: Vec<u8> = (0..SHARD)
+            .map(|index| index.wrapping_mul(29).wrapping_add(11) as u8)
+            .collect();
+
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+        assert_eq!(writer.write(&data).await.expect("write quantized shard"), SHARD);
+        writer.shutdown().await.expect("finish quantized shard");
+        let encoded = writer.into_inline_data().expect("inline quantized bytes");
+
+        let mut reader = BitrotReader::new_with_frame_size(Cursor::new(encoded), SHARD, FRAME, algo.clone(), false);
+        let mut first = vec![0u8; 16];
+        assert_eq!(reader.read(&mut first).await.expect("read first frames"), first.len());
+        assert_eq!(&first, &data[..16]);
+        assert_eq!(reader.last_frame_count(), 2);
+        assert_eq!(reader.last_read_dispatch_count(), 1);
+        assert_eq!(
+            reader.inner_ref().position(),
+            u64::try_from(16 + 2 * algo.size()).expect("wire length fits u64")
+        );
+
+        let mut second = vec![0u8; 16];
+        assert_eq!(reader.read(&mut second).await.expect("read remaining frames"), second.len());
+        assert_eq!(&second, &data[16..]);
+        assert_eq!(reader.last_frame_count(), 2);
+        assert_eq!(reader.last_read_dispatch_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn quantized_owned_appending_uses_handoff_without_scratch_or_stream_reads() {
+        struct HandoffOnly(Cursor<Bytes>);
+
+        impl AsyncRead for HandoffOnly {
+            fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::other("owned frames must use the block handoff")))
+            }
+        }
+
+        impl ShardSource for HandoffOnly {
+            fn try_take_block(&mut self, n: usize) -> Option<Bytes> {
+                self.0.try_take_block(n)
+            }
+        }
+
+        const SHARD: usize = 35;
+        const FRAME: usize = 8;
+        let data = vec![0x17; SHARD];
+        for algo in [HashAlgorithm::HighwayHash256S, HashAlgorithm::HighwayHash256SLegacy] {
+            let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+            writer.write(&data).await.expect("encode owned frames");
+            writer.shutdown().await.expect("finish owned tail");
+            let encoded = writer.into_inline_data().expect("owned fixture bytes");
+
+            for skip_verify in [false, true] {
+                let mut reader = BitrotReader::new_with_frame_size(
+                    HandoffOnly(Cursor::new(encoded.clone())),
+                    SHARD,
+                    FRAME,
+                    algo.clone(),
+                    skip_verify,
+                );
+                let mut out = vec![0xa5; 5];
+                assert_eq!(
+                    reader
+                        .read_appending(&mut out, SHARD)
+                        .await
+                        .expect("handoff and append frames"),
+                    SHARD
+                );
+                assert_eq!(&out[..5], &[0xa5; 5]);
+                assert_eq!(&out[5..], &data);
+                assert_eq!(reader.buf.capacity(), 0, "owned frames must not allocate scratch");
+                assert_eq!(reader.last_frame_count(), SHARD.div_ceil(FRAME));
+                assert_eq!(reader.last_read_dispatch_count(), 0);
+                assert_eq!(
+                    reader.inner_ref().0.position(),
+                    u64::try_from(encoded.len()).expect("fixture length fits u64")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quantized_owned_appending_keeps_large_frames_without_scratch() {
+        const FRAME: usize = 1024 * 1024;
+        const SHARD: usize = 3 * FRAME + 17;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data = vec![0x37; SHARD];
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+        writer.write(&data).await.expect("encode large owned frames");
+        writer.shutdown().await.expect("finish short owned tail");
+        let encoded = writer.into_inline_data().expect("owned fixture bytes");
+        let encoded_len = encoded.len();
+        let mut reader = BitrotReader::new_with_frame_size(Cursor::new(encoded.clone()), SHARD, FRAME, algo.clone(), false);
+        let mut out = Vec::new();
+        assert_eq!(
+            reader
+                .read_appending(&mut out, SHARD)
+                .await
+                .expect("append several owned batches"),
+            SHARD
+        );
+        assert_eq!(out, data);
+        assert_eq!(reader.buf.capacity(), 0, "large batches must reuse their owned bytes");
+        assert_eq!(reader.last_frame_count(), 4);
+        assert_eq!(reader.last_read_dispatch_count(), 0);
+        assert_eq!(
+            reader.inner_ref().position(),
+            u64::try_from(encoded_len).expect("fixture length fits u64")
+        );
+
+        let truncated = encoded.slice(..encoded_len - 1);
+        let mut reader = BitrotReader::new_with_frame_size(Cursor::new(truncated), SHARD, FRAME, algo, false);
+        let mut out = vec![0xa5; 5];
+        let error = reader
+            .read_appending(&mut out, SHARD)
+            .await
+            .expect_err("a short tail after owned batches must fail");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(out, vec![0xa5; 5], "the incomplete final batch must preserve existing output");
+        assert_eq!(reader.last_read_dispatch_count(), 2, "only the short tail uses streaming reads");
+        assert_eq!(
+            reader.inner_ref().position(),
+            u64::try_from(encoded_len - 1).expect("fixture length fits u64")
+        );
+    }
+
+    #[tokio::test]
+    async fn quantized_owned_frames_reject_corruption_and_truncation() {
+        const SHARD: usize = 35;
+        const FRAME: usize = 8;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data = vec![0x17; SHARD];
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+        writer.write(&data).await.expect("encode owned frames");
+        writer.shutdown().await.expect("finish owned tail");
+        let encoded = writer.into_inline_data().expect("owned fixture bytes");
+
+        for frame in 0..SHARD.div_ceil(FRAME) {
+            for corrupt_offset in [0, algo.size()] {
+                let mut corrupt = encoded.to_vec();
+                corrupt[frame * (FRAME + algo.size()) + corrupt_offset] ^= 0x80;
+                let corrupt = Bytes::from(corrupt);
+                let mut reader =
+                    BitrotReader::new_with_frame_size(Cursor::new(corrupt.clone()), SHARD, FRAME, algo.clone(), false);
+                let mut out = vec![0xa5; SHARD];
+                let error = reader
+                    .read(&mut out)
+                    .await
+                    .expect_err("owned frame must authenticate before copying");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(crate::disk::error::Error::from(error), crate::disk::error::Error::FileCorrupt);
+                let verified_len = frame * FRAME;
+                assert_eq!(&out[..verified_len], &data[..verified_len]);
+                assert!(out[verified_len..].iter().all(|byte| *byte == 0xa5));
+
+                let mut reader = BitrotReader::new_with_frame_size(Cursor::new(corrupt), SHARD, FRAME, algo.clone(), false);
+                let mut out = vec![0xa5; 5];
+                let error = reader
+                    .read_appending(&mut out, SHARD)
+                    .await
+                    .expect_err("owned frame must authenticate before appending");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(out, vec![0xa5; 5]);
+            }
+        }
+
+        for skip_verify in [false, true] {
+            for end in 0..encoded.len() {
+                let truncated = encoded.slice(..end);
+                let mut reader =
+                    BitrotReader::new_with_frame_size(Cursor::new(truncated.clone()), SHARD, FRAME, algo.clone(), skip_verify);
+                let mut out = vec![0xa5; SHARD];
+                let error = reader.read(&mut out).await.expect_err("short owned batch must fail");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "wire end={end}");
+                assert_eq!(out, vec![0xa5; SHARD]);
+
+                let mut reader =
+                    BitrotReader::new_with_frame_size(Cursor::new(truncated), SHARD, FRAME, algo.clone(), skip_verify);
+                let mut out = vec![0xa5; 5];
+                let error = reader
+                    .read_appending(&mut out, SHARD)
+                    .await
+                    .expect_err("short owned append must fail");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "wire end={end}");
+                assert_eq!(out, vec![0xa5; 5]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quantized_appending_coalesces_full_and_tail_frames_without_read_ahead() {
+        const SHARD: usize = 35;
+        const FRAME: usize = 8;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data = (0..SHARD)
+            .map(|index| u8::try_from(index).expect("fixture byte fits u8"))
+            .collect::<Vec<_>>();
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+        writer.write(&data).await.expect("write full frames and tail");
+        writer.shutdown().await.expect("finish tail");
+        let encoded = writer.into_inline_data().expect("inline bytes available");
+        let encoded_len = encoded.len();
+
+        let mut reader = BitrotReader::new_with_frame_size(Cursor::new(encoded), SHARD, FRAME, algo.clone(), false);
+        let mut out = vec![0xa5; 5];
+        assert_eq!(reader.read_appending(&mut out, 24).await.expect("read first three frames"), 24);
+        assert_eq!(&out[..5], &[0xa5; 5]);
+        assert_eq!(&out[5..], &data[..24]);
+        assert_eq!(reader.last_frame_count(), 3);
+        assert_eq!(reader.last_read_dispatch_count(), 0);
+        assert_eq!(
+            reader.inner_ref().position(),
+            u64::try_from(24 + 3 * algo.size()).expect("wire length fits u64")
+        );
+
+        assert_eq!(
+            reader
+                .read_appending(&mut out, 11)
+                .await
+                .expect("read remaining frame and short tail"),
+            11
+        );
+        assert_eq!(&out[5..], &data);
+        assert_eq!(reader.last_frame_count(), 2);
+        assert_eq!(reader.last_read_dispatch_count(), 0);
+        assert_eq!(reader.inner_ref().position(), u64::try_from(encoded_len).expect("wire length fits u64"));
+
+        assert_eq!(reader.read_appending(&mut out, 0).await.expect("empty read is a no-op"), 0);
+        assert_eq!(reader.last_frame_count(), 0);
+        assert_eq!(reader.last_read_dispatch_count(), 0);
+        let error = reader
+            .read_appending(&mut out, 1)
+            .await
+            .expect_err("EOF is not a clean short success");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(&out[5..], &data);
+    }
+
+    #[tokio::test]
+    async fn quantized_batch_rejects_truncation_in_every_hash_and_payload() {
+        const SHARD: usize = 35;
+        const FRAME: usize = 8;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data = vec![0x17; SHARD];
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+        writer.write(&data).await.expect("write full frames and tail");
+        writer.shutdown().await.expect("finish tail");
+        let encoded = writer.into_inline_data().expect("inline bytes available");
+
+        for skip_verify in [false, true] {
+            for end in 0..encoded.len() {
+                let truncated = &encoded[..end];
+                let mut reader =
+                    BitrotReader::new_with_frame_size(Cursor::new(truncated), SHARD, FRAME, algo.clone(), skip_verify);
+                let mut out = vec![0xa5; SHARD];
+                let error = reader.read(&mut out).await.expect_err("truncated framed read must fail");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "wire end={end}, skip_verify={skip_verify}");
+                assert_eq!(crate::disk::error::Error::from(error), crate::disk::error::Error::FileCorrupt);
+                assert_eq!(out, vec![0xa5; SHARD], "incomplete batch must not emit payload");
+
+                let mut reader =
+                    BitrotReader::new_with_frame_size(Cursor::new(truncated), SHARD, FRAME, algo.clone(), skip_verify);
+                let mut out = vec![0xa5; 5];
+                let error = reader
+                    .read_appending(&mut out, SHARD)
+                    .await
+                    .expect_err("truncated append must fail");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "wire end={end}, skip_verify={skip_verify}");
+                assert_eq!(out, vec![0xa5; 5], "incomplete batch must preserve existing output");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quantized_batch_verifies_each_frame_before_exposing_its_payload() {
+        const SHARD: usize = 35;
+        const FRAME: usize = 8;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data = vec![0x17; SHARD];
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+        writer.write(&data).await.expect("write full frames and tail");
+        writer.shutdown().await.expect("finish tail");
+        let encoded = writer.into_inline_data().expect("inline bytes available");
+
+        for frame in 0..SHARD.div_ceil(FRAME) {
+            for corrupt_offset in [0, algo.size()] {
+                let mut corrupt = encoded.to_vec();
+                corrupt[frame * (FRAME + algo.size()) + corrupt_offset] ^= 0x80;
+                let mut reader =
+                    BitrotReader::new_with_frame_size(Cursor::new(corrupt.clone()), SHARD, FRAME, algo.clone(), false);
+                let mut out = vec![0xa5; SHARD];
+                let error = reader
+                    .read(&mut out)
+                    .await
+                    .expect_err("every hash and data frame must authenticate");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(crate::disk::error::Error::from(error), crate::disk::error::Error::FileCorrupt);
+                let verified_len = frame * FRAME;
+                assert_eq!(&out[..verified_len], &data[..verified_len]);
+                assert!(
+                    out[verified_len..].iter().all(|byte| *byte == 0xa5),
+                    "failed frame must not reach the sink"
+                );
+
+                let mut reader = BitrotReader::new_with_frame_size(Cursor::new(corrupt), SHARD, FRAME, algo.clone(), false);
+                let mut out = vec![0xa5; 5];
+                let error = reader
+                    .read_appending(&mut out, SHARD)
+                    .await
+                    .expect_err("append must authenticate each frame");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(out, vec![0xa5; 5], "failed append must preserve existing output");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quantized_batches_bound_scratch_by_wire_bytes_and_frame_count() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        for (frame, shard, expected_dispatches) in [
+            (2, 2 * 513, 5),
+            (16 * 1024, 2 * 1024 * 1024 + 16 * 1024, 2),
+            (1024 * 1024, 2 * 1024 * 1024, 2),
+            (3 * 1024 * 1024, 3 * 1024 * 1024 + 1024, 2),
+        ] {
+            let data = vec![0x17; shard];
+            let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), frame, algo.clone());
+            writer.write(&data).await.expect("write many frames");
+            writer.shutdown().await.expect("finish many frames");
+            let encoded = writer.into_inline_data().expect("inline bytes available");
+            let reads = Arc::new(AtomicUsize::new(0));
+            let source = CountingReader {
+                data: Cursor::new(encoded.to_vec()),
+                reads: reads.clone(),
+                chunk: usize::MAX,
+            };
+            let mut reader = BitrotReader::new_with_frame_size(source, shard, frame, algo.clone(), false);
+            let mut out = Vec::new();
+            assert_eq!(
+                reader
+                    .read_appending(&mut out, shard)
+                    .await
+                    .expect("read multiple bounded batches"),
+                shard
+            );
+            assert_eq!(out, data);
+            assert_eq!(reader.last_frame_count(), shard.div_ceil(frame));
+            assert_eq!(reader.last_read_dispatch_count(), expected_dispatches);
+            assert_eq!(reads.load(Ordering::SeqCst), expected_dispatches);
+            assert!(
+                reader.buf.len() <= (2usize * 1024 * 1024).max(frame + algo.size()),
+                "batch wire bytes must have a fixed bound"
+            );
+            assert!(
+                reader.buf.capacity() <= (2usize * 1024 * 1024).max(frame + algo.size()),
+                "scratch capacity must avoid geometric growth past the batch bound"
+            );
+            if frame == 1024 * 1024 {
+                assert_eq!(reader.buf.len(), frame + algo.size(), "two 1 MiB frames do not fit one Tokio file buffer");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quantized_tokio_file_keeps_large_frames_within_its_buffer_cap() {
+        const FRAME: usize = 1024 * 1024;
+        const SHARD: usize = 2 * FRAME;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data = vec![0x17; SHARD];
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+        writer.write(&data).await.expect("write two 1 MiB authenticated frames");
+        writer.shutdown().await.expect("finish encoded fixture");
+        let encoded = writer.into_inline_data().expect("inline bytes available");
+        let directory = tempfile::tempdir().expect("create file fixture directory");
+        let path = directory.path().join("quantized-shard");
+        tokio::fs::write(&path, &encoded).await.expect("write real file fixture");
+        let file = tokio::fs::File::open(&path).await.expect("open real file fixture");
+        assert_eq!(file.max_buf_size(), 2 * FRAME, "exercise Tokio's default file buffer cap");
+        let mut reader = BitrotReader::new_with_frame_size(file, SHARD, FRAME, algo.clone(), false);
+        let mut decoded = vec![0; SHARD];
+        assert_eq!(
+            reader
+                .read(&mut decoded)
+                .await
+                .expect("read real file with bounded frame batches"),
+            SHARD
+        );
+        assert_eq!(decoded, data);
+        assert_eq!(reader.last_frame_count(), 2);
+        // This counts completed AsyncRead calls, not physical disk requests.
+        assert_eq!(reader.last_read_dispatch_count(), 2);
+        assert_eq!(reader.buf.len(), FRAME + algo.size(), "avoid a 2 MiB plus hashes scratch allocation");
+    }
+
+    #[tokio::test]
+    async fn quantized_writer_heap_fallback_reassembles_many_authenticated_frames() {
+        const SHARD: usize = 128;
+        const FRAME: usize = 8;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data: Vec<u8> = (0..SHARD).map(|index| index.wrapping_mul(13).wrapping_add(7) as u8).collect();
+
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+        assert_eq!(writer.write(&data).await.expect("write quantized shard"), SHARD);
+        writer.shutdown().await.expect("finish quantized shard");
+        let encoded = writer.into_inline_data().expect("inline quantized bytes");
+
+        let mut reader = BitrotReader::new_with_frame_size(Cursor::new(encoded), SHARD, FRAME, algo, false);
+        let mut decoded = vec![0u8; SHARD];
+        assert_eq!(reader.read(&mut decoded).await.expect("read all frames"), SHARD);
+        assert_eq!(decoded, data);
+    }
+
+    #[tokio::test]
+    async fn quantized_read_shape_separates_frames_from_partial_dispatches() {
+        const SHARD: usize = 32;
+        const FRAME: usize = 8;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data: Vec<u8> = (0..SHARD).map(|index| index.wrapping_mul(17).wrapping_add(3) as u8).collect();
+
+        let mut writer = BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), FRAME, algo.clone());
+        writer.write(&data).await.expect("write quantized shard");
+        writer.shutdown().await.expect("finish quantized shard");
+        let encoded = writer.into_inline_data().expect("inline quantized bytes");
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let source = CountingReader {
+            data: Cursor::new(encoded.to_vec()),
+            reads: reads.clone(),
+            chunk: 3,
+        };
+        let mut reader = BitrotReader::new_with_frame_size(source, SHARD, FRAME, algo, false);
+        let mut decoded = vec![0u8; SHARD];
+        assert_eq!(reader.read(&mut decoded).await.expect("read quantized shard"), SHARD);
+        assert_eq!(decoded, data);
+        assert_eq!(reader.last_frame_count(), SHARD / FRAME);
+        assert_eq!(reader.last_read_dispatch_count(), reads.load(Ordering::SeqCst));
+        assert!(
+            reader.last_read_dispatch_count() > reader.last_frame_count(),
+            "partial underlying reads must be distinguishable from authenticated frame count"
+        );
     }
 
     /// A truncated shard must be an error, never a partially filled buffer — that
@@ -2762,6 +4036,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bounded_inline_buffer_rejects_vectored_overflow_atomically() {
+        use tokio::io::AsyncWriteExt;
+        let mut writer = CustomWriter::new_bounded_inline_buffer(64);
+        writer.write_all(&[7; 32]).await.expect("initial inline prefix");
+        let error = writer
+            .write_vectored(&[IoSlice::new(&[8; 16]), IoSlice::new(&[9; 17])])
+            .await
+            .expect_err("combined vectored data exceeds the bound");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(writer.get_inline_data(), Some(&[7; 32][..]));
+        writer.write_all(&[8; 32]).await.expect("fill exactly to the bound");
+        assert!(writer.write_all(&[1]).await.is_err());
+        if let CustomWriter::InlineBuffer(buffer) = &writer {
+            assert!(buffer.foreground.capacity() <= 64);
+        }
+        assert_eq!(writer.into_inline_data().expect("export bounded bytes").len(), 64);
+    }
+
     mod inline_memory_regressions {
         use super::*;
         use crate::disk::background_memory::is_memory_pressure;
@@ -2774,6 +4067,25 @@ mod tests {
             let (resources, _) = test_resource_units(1);
             with_optional_resource_unit(Some(resources.with_memory_budget(memory)), async { CustomWriter::new_inline_buffer() })
                 .await
+        }
+
+        #[tokio::test]
+        async fn bounded_inline_writer_retains_its_memory_receipt() {
+            let memory = BackgroundMemoryBudget::new();
+            memory.set_sampled_limit(256, Duration::from_secs(30));
+            let (resources, _) = test_resource_units(1);
+            let mut writer = with_optional_resource_unit(Some(resources.with_memory_budget(Arc::clone(&memory))), async {
+                CustomWriter::new_bounded_inline_buffer(64)
+            })
+            .await;
+            writer.write_all(&[3; 32]).await.expect("bounded background write");
+            let bytes = writer.into_inline_data().expect("bounded bytes");
+            let clone = bytes.clone();
+            assert_eq!(memory.snapshot().used, 64);
+            drop(bytes);
+            assert_eq!(memory.snapshot().used, 64);
+            drop(clone);
+            assert_eq!(memory.snapshot().used, 0);
         }
 
         #[tokio::test]

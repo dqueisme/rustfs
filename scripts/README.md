@@ -28,6 +28,8 @@ their issue closes.
 | `check_architecture_migration_rules.sh` | ci-gate | Architecture-boundary anti-regression guard | ci.yml Quick Checks; `make pre-commit` |
 | `check_body_cache_whitelist.sh` | ci-gate | Keeps the app-layer body-cache eligibility gate fail-closed | ci.yml Quick Checks |
 | `check_doc_paths.sh` | ci-gate | Fails when instruction/architecture docs reference repo paths that no longer exist | `make pre-commit` / `pre-pr` |
+| `check_kms_format_versions.py` | ci-gate | Verifies KMS/SSE/encryption format version constants and active deprecation guard tests against `docs/architecture/kms-format-version-policy.md` | `check_architecture_migration_rules.sh`; `test_check_kms_format_versions.py` (`make script-tests`) |
+| `test_check_kms_format_versions.py` | ci-gate | Contract tests (valid repo, tampered decimal/hex constants, undocumented constants, missing deprecation guards) for `check_kms_format_versions.py` | `make script-tests` |
 | `check_embedded_secrets.sh` | ci-gate | Repo-wide scan blocking committed private key material and provider credential literals | ci.yml Quick Checks; `make pre-commit` / `pre-pr` |
 | `check_extension_schema_boundaries.sh` | ci-gate | Extension-schema crate boundary guard | ci.yml Quick Checks; `make pre-commit` |
 | `check_layer_dependencies.sh` | ci-gate | Crate-layering DAG guard (reads `layer-dependency-baseline.txt`) | ci.yml Quick Checks |
@@ -36,7 +38,8 @@ their issue closes.
 | `check_migration_gate_count.sh` | ci-gate | Migration-critical test gate with committed count floor (`.config/migration-gate-floor.txt`) | ci.yml Test and Lint; `docs/testing/README.md` |
 | `check_no_planning_docs.sh` | ci-gate | Blocks committed planning-type documents | ci.yml Quick Checks; `make pre-commit` |
 | `check_no_tokio_io_uring.sh` | ci-gate | Keeps tokio's io-uring backend disabled | ci.yml Quick Checks |
-| `check_s3s_footprint.sh` | ci-gate | Exact, lower-only baseline on the direct s3s surface ahead of the gateway migration (reads `.config/s3s-footprint-baseline.txt`; `s3_error_lines` leaves out lines whose file imports the macro from `rustfs-s3-types`, rule in the script header); `--mode allowlist` fails on any Rust file referencing s3s outside `.config/s3s-edge-allowlist.txt`, `--dry-run` lists them | ci.yml Quick Checks; `make pre-commit`; `make script-tests` (`--self-test`) |
+| `check_s3s_footprint.sh` | ci-gate | Lower-only s3s surface ratchet: a pull request (`--base <sha>`, from Quick Checks) may not rise above its base revision; the baseline is a ceiling everywhere (a drop passes and prints the line to lower) ahead of the gateway migration (reads `.config/s3s-footprint-baseline.txt`; `s3_error_lines` leaves out lines whose file imports the macro from `rustfs-s3-types`, rule in the script header); `--mode allowlist` fails on any Rust file referencing s3s outside `.config/s3s-edge-allowlist.txt`, `--dry-run` lists them | ci.yml Quick Checks; `make pre-commit`; `make script-tests` (`--self-test`) |
+| `check_test_retirements.py` | ci-gate | Every test a migration slice retires (`.config/test-retirements/<slice>.txt`, rustfs/backlog#2765) has five fields, is listed once, and names a replacement that exists (a test function, a differential step or an e2e function) | ci.yml Quick Checks; `make pre-commit`; `make script-tests` (`--self-test`) |
 | `check_test_count_ratchet.sh` | ci-gate | Per-crate test-count floor and `#[ignore]` ceiling against `.config/test-count-baseline.txt`; no crate may fall below its tests row or rise above its ignored row (extra tests and new crates pass with a note) | ci.yml Quick Checks; `make pre-commit` |
 | `guard_source_set.sh` | ci-gate (library) | Sourced helpers for text guards that must survive a mechanical file split (rustfs/backlog#2765): `guard_source_set` resolves a required file plus the split directory (a missing required file fails), `module_relative_rg` rewrites a `super::` rule for each file's module depth | Sourced by `check_architecture_migration_rules.sh` and `check_logging_guardrails.sh`; contract tests `test_guard_source_set.sh`; end-to-end split probe `test_split_guard_rules.sh` (both `make script-tests`) |
 | `check_unsafe_code_allowances.sh` | ci-gate | Unsafe-code allowance ledger guard | ci.yml Quick Checks |
@@ -58,6 +61,13 @@ their issue closes.
 | `test_object_generation_protocol_model.py` | dev-tool | Bounded single-slot, four-voter promise/accept design model and recovery/retirement examples; no production runtime evidence | `python3 scripts/test_object_generation_protocol_model.py`; [Generation contract](../docs/architecture/unified-object-generation.md#executable-design-model-and-acceptance-mapping) |
 | `junit_diff.py` | dev-tool | Case-by-case pass/fail/skip diff of two JUnit XML reports (reference vs candidate stack); exit 1 on any difference or stale `--allow` entry, 2 on unreadable input | `python3 scripts/junit_diff.py a.xml b.xml`; backlog T3.1 |
 | `test_junit_diff.py` | ci-gate | Contract tests and fixtures (`scripts/tests/junit_diff/`) for `junit_diff.py` | `make script-tests` |
+| `mint_stack_diff.py` | ci-gate | Fail-closed dual-stack Mint `log.json` comparator (pinned reference vs candidate) outputting Markdown `(sdk, test, legacy, gateway)` diff table and JSON report; exit 1 on any difference or provenance violation, 2 on missing/empty/malformed input | `.github/workflows/mint.yml`; backlog T3.3 |
+| `test_mint_stack_diff.py` | ci-gate | Contract tests for `mint_stack_diff.py` (normalization, diff-table gate, provenance checks, fail-closed input errors) | `make script-tests` |
+| `acceptance_lane.py` | ci-gate | Shared reader for the two gateway-acceptance checkers: the startup record and recorded exit codes | imported by the two scripts below; tested by their `--self-test` |
+| `check_conformance_rulings.py` | ci-gate | Judges the gateway conformance report against `.config/conformance-rulings.toml` (an unruled failure, a ruled case failing differently, a stale ruling, or a skip on the server's own answer fails) | `.github/workflows/gateway-acceptance.yml`; `make script-tests` (`--self-test`); backlog T3.4 |
+| `compat_matrix_report.py` | ci-gate | Judges the gateway client matrix manifest (no `fail` or `sut-unregistered` cell, every client ran) | `.github/workflows/gateway-acceptance.yml`; `make script-tests` (`--self-test`); backlog T3.5 |
+| `gateway_corpus_capture.py` | ci-gate | Records the ordinary e2e-full and pinned Ceph tests listed in `.config/gateway-corpus-tests.toml` (nightly by default, `record --suite smoke` locally), checks the raw and deduplicated entries for secrets, and reports the sample-count gate. Full suite coverage and release replay are separate. | `gateway-acceptance.yml` and `make script-tests` |
+| `gateway_wire_replay.py` | ci-gate | Runs the explicitly selected Ceph tests on the pinned release, sends their identical signed requests to the candidate and compares status, error code, selected headers and response bodies. | `gateway-acceptance.yml` and `make script-tests` |
 | `s3-tests/reference_parity.py` | ci-gate | Plans the reference parity targets, lists a run's failures for the single rerun, and compares every candidate's s3-tests JUnit against the pinned reference per node id with a tolerated-difference file | `.github/workflows/reference-parity.yml`; backlog T3.2 |
 | `s3-tests/test_reference_parity.py` | ci-gate | Contract tests for `reference_parity.py` | `make script-tests` |
 | `test_reference_binary.py` | ci-gate | Contract tests for `.github/actions/reference-binary/reference_binary.py` (pin resolution and verified unpacking) | `make script-tests` |
@@ -122,8 +132,11 @@ their issue closes.
 | `hotpath_warp_ab_gate.sh` | dev-tool | Relative-budget gate evaluated over the warp A/B results | used by `run_hotpath_warp_ab.sh`; hotpath runbook |
 | `run_internode_grpc_ab_bench.sh` | dev-tool | One-click A/B driver for the internode gRPC optimization stages | `docs/operations/internode-grpc-benchmark-runbook.md` |
 | `run_internode_transport_baseline.sh` | dev-tool | Internode transport baseline runner | internode runbook; `crates/io-metrics/README.md` |
-| `run_four_node_cluster_failover_bench.sh` | dev-tool | Four-node cluster failover benchmark | `docker/compose/README.md`; internode runbook |
-| `run_object_batch_bench.sh` | dev-tool | Batch object benchmark runner (warp/s3bench) | internode + scanner runbooks |
+| `check_internode_rpc_timeout_boundary.py` | dev-tool | Verifies under-budget success, over-budget deadlines and post-stall recovery from recorded internode RPC probe reports | internode gRPC benchmark runbook; `test_internode_rpc_timeout_boundary.py` |
+| `run_four_node_cluster_failover_bench.sh` | dev-tool | Four-node cluster failover benchmark with configurable host ports and optional server-only image build | `docker/compose/README.md`; internode runbook |
+| `run_object_batch_bench.sh` | dev-tool | Batch object benchmark runner with PUT-specific Warp summary extraction | internode + scanner runbooks |
+| `test_object_batch_bench.sh` | dev-tool | Regression test for Warp PUT summary extraction | `scripts/test_object_batch_bench.sh` |
+| `wait_storage_quiescence.py` | dev-tool | Fail-closed dirty/writeback and PSI stability gate before storage benchmarks | `python3 -m unittest scripts/test_wait_storage_quiescence.py` |
 | `run_object_batch_bench_enhanced.sh` | dev-tool | Enhanced batch benchmark runner; hub used by the smoke rigs | hotpath runbook |
 | `run_pinned_paired_abba_bench.sh` | dev-tool | Pinned RustFS/MinIO paired ABBA benchmark orchestrator for backlog#1432 | `test_pinned_paired_abba_bench.sh` |
 | `prepare_conditional_read_baseline.py` | dev-tool | Installs only the matching conditional-read benchmark harness in a clean detached baseline | `docs/testing/conditional-read-benchmark.md` |
@@ -213,3 +226,5 @@ referenced only by other scripts in this same archived set. Reasons:
 | `setup-test-binaries.sh` | One-shot Docker-build test binary fixture |
 | `test.sh` | Ancient manual `mc` bucket smoke scratchpad |
 | `test_policy.json` | Orphaned IAM policy fixture (hardcoded test bucket) |
+| `dual_stack.py`, `test_dual_stack.py` | Both-stack lanes (stack proof, gateway preflight, per-profile diff); retired when the gateway stack became the only S3 stack. Not runnable from here: it imports `junit_diff.py` |
+| `mint_stack_diff.py`, `test_mint_stack_diff.py` | Mint legacy-versus-gateway gate; retired with the legacy stack. Imports `dual_stack.py` |

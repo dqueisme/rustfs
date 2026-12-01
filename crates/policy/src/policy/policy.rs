@@ -14,7 +14,7 @@
 
 use super::{
     ClaimLookup, Effect, Error as IamError, Functions, ID, Statement, action::Action, get_claim_case_insensitive,
-    statement::BPStatement, statement::variable_resolver_for_policy_args,
+    statement::BPStatement, statement::s3vectors_request_is_valid, statement::variable_resolver_for_policy_args,
 };
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,9 @@ pub struct Policy {
 
 impl Policy {
     pub async fn is_allowed(&self, args: &Args<'_>) -> bool {
+        if !s3vectors_request_is_valid(&args.action, args.bucket, args.object, args.conditions) {
+            return false;
+        }
         // First, check all Deny statements - if any Deny matches, deny the request
         for statement in self.statements.iter().filter(|s| matches!(s.effect, Effect::Deny)) {
             if !statement.is_allowed(args).await {
@@ -141,7 +144,7 @@ impl Policy {
                 merged.version = p.version.clone();
             }
             for st in p.statements {
-                merged.statements.push(st.clone());
+                merged.statements.push(st);
             }
         }
         merged.drop_duplicate_statements();
@@ -160,6 +163,34 @@ impl Policy {
         let policy: Policy = serde_json::from_slice(data)?;
         policy.validate()?;
         Ok(policy)
+    }
+
+    /// Encode an IAM policy for public export with AWS lifecycle action names.
+    /// The ordinary serializer retains the RustFS spellings for storage and older peers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the policy cannot be serialized.
+    pub fn to_export_value(&self) -> serde_json::Result<Value> {
+        let mut document = serde_json::to_value(self)?;
+        if let Some(statements) = document["Statement"].as_array_mut() {
+            for statement in statements {
+                for field in ["Action", "NotAction"] {
+                    let Some(actions) = statement.get_mut(field).and_then(Value::as_array_mut) else {
+                        continue;
+                    };
+                    for action in actions {
+                        let name = match action.as_str() {
+                            Some("s3:GetBucketLifecycle") => "s3:GetLifecycleConfiguration",
+                            Some("s3:PutBucketLifecycle") => "s3:PutLifecycleConfiguration",
+                            _ => continue,
+                        };
+                        *action = Value::from(name);
+                    }
+                }
+            }
+        }
+        Ok(document)
     }
 }
 
@@ -206,6 +237,9 @@ pub struct BucketPolicy {
 
 impl BucketPolicy {
     pub async fn is_allowed(&self, args: &BucketPolicyArgs<'_>) -> bool {
+        if !s3vectors_request_is_valid(&args.action, args.bucket, args.object, args.conditions) {
+            return false;
+        }
         for statement in self.statements.iter().filter(|s| matches!(s.effect, Effect::Deny)) {
             if !statement.is_allowed(args).await {
                 return false;
@@ -643,6 +677,58 @@ mod test {
     use super::*;
     use crate::error::Result;
     use crate::policy::action::{AdminAction, KmsAction, S3Action};
+
+    #[tokio::test]
+    async fn delegated_service_account_obeys_admin_wildcards_and_target_conditions() -> Result<()> {
+        let conditions = HashMap::from([("TargetUser".into(), vec!["backup".into()])]);
+        let args = Args {
+            account: "operator",
+            groups: &None,
+            action: Action::AdminAction(AdminAction::CreateServiceAccountForUserAdminAction),
+            bucket: "",
+            object: "",
+            conditions: &conditions,
+            claims: &HashMap::new(),
+            is_owner: false,
+            deny_only: false,
+        };
+        for (statement, allowed) in [
+            (serde_json::json!({"Effect":"Allow","Action":"admin:*"}), true),
+            (serde_json::json!({"Effect":"Allow","Action":"admin:CreateServiceAccount"}), false),
+            (serde_json::json!({"Effect":"Allow","NotAction":"admin:DeleteUser","Resource":"*"}), true),
+            (
+                serde_json::json!({"Effect":"Allow","NotAction":"admin:CreateServiceAccountForUser","Resource":"*"}),
+                false,
+            ),
+            (
+                serde_json::json!({"Effect":"Allow","Action":"admin:CreateServiceAccountForUser","Condition":{"StringEquals":{"svc:TargetUser":"backup"}}}),
+                true,
+            ),
+            (
+                serde_json::json!({"Effect":"Allow","Action":"admin:CreateServiceAccountForUser","Condition":{"StringEquals":{"svc:TargetUser":"archive"}}}),
+                false,
+            ),
+        ] {
+            let policy = Policy::parse_config(
+                &serde_json::to_vec(&serde_json::json!({"Version":DEFAULT_VERSION,"Statement":[statement]}))
+                    .expect("encode policy"),
+            )?;
+            assert_eq!(policy.is_allowed(&args).await, allowed, "{statement}");
+        }
+        let admin = default::DEFAULT_POLICIES
+            .iter()
+            .find(|(name, _)| *name == "consoleAdmin")
+            .expect("built-in admin policy");
+        assert!(admin.1.is_allowed(&args).await);
+        for denied_action in ["admin:*", "admin:CreateServiceAccountForUser"] {
+            let deny = Policy::parse_config(&serde_json::to_vec(&serde_json::json!({
+                "Version": DEFAULT_VERSION,
+                "Statement": [{"Effect": "Deny", "Action": denied_action}]
+            }))?)?;
+            assert!(!Policy::merge_policies(vec![admin.1.clone(), deny]).is_allowed(&args).await);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_parse_policy() -> Result<()> {
@@ -1382,6 +1468,100 @@ mod test {
 
         assert!(pollster::block_on(policy.is_allowed(&args1)));
         assert!(!pollster::block_on(policy.is_allowed(&args2)));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_aws_userid_policy_variable_is_issuer_scoped_for_federated_sessions() -> Result<()> {
+        let resource_policy = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::homes/${aws:userid}/*"]
+    }
+  ]
+}"#,
+        )?;
+        let condition_policy = Policy::parse_config(
+            br#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::homes"],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["${aws:userid}/*"]
+        }
+      }
+    }
+  ]
+}"#,
+        )?;
+        let empty_conditions = HashMap::new();
+
+        // Two federated issuers can emit the same (or wildcard) `sub`; `parent` separates them.
+        for sub in ["1001", "*"] {
+            let mut claims = HashMap::new();
+            claims.insert("sub".to_string(), Value::String(sub.to_string()));
+            claims.insert("parent".to_string(), Value::String("partner-parent".to_string()));
+
+            let get_args = |object| Args {
+                account: "sts-access-key",
+                groups: &None,
+                action: Action::S3Action(crate::policy::action::S3Action::GetObjectAction),
+                bucket: "homes",
+                conditions: &empty_conditions,
+                is_owner: false,
+                object,
+                claims: &claims,
+                deny_only: false,
+            };
+
+            assert!(resource_policy.is_allowed(&get_args("partner-parent/file")).await);
+            assert!(!resource_policy.is_allowed(&get_args("corporate-parent/file")).await);
+            assert!(!resource_policy.is_allowed(&get_args("1001/file")).await);
+
+            for (prefix, expected) in [
+                ("partner-parent/file", true),
+                ("corporate-parent/file", false),
+                ("1001/file", false),
+            ] {
+                let conditions = HashMap::from([("prefix".to_string(), vec![prefix.to_string()])]);
+                let list_args = Args {
+                    account: "sts-access-key",
+                    groups: &None,
+                    action: Action::S3Action(crate::policy::action::S3Action::ListBucketAction),
+                    bucket: "homes",
+                    conditions: &conditions,
+                    is_owner: false,
+                    object: "",
+                    claims: &claims,
+                    deny_only: false,
+                };
+                assert_eq!(condition_policy.is_allowed(&list_args).await, expected, "sub={sub} prefix={prefix}");
+            }
+        }
+
+        // When `parent` is absent, `${aws:userid}` still falls back to `sub`.
+        let sub_only_claims = HashMap::from([("sub".to_string(), Value::String("legacy-sub".to_string()))]);
+        let fallback_args = Args {
+            account: "sts-access-key",
+            groups: &None,
+            action: Action::S3Action(crate::policy::action::S3Action::GetObjectAction),
+            bucket: "homes",
+            conditions: &empty_conditions,
+            is_owner: false,
+            object: "legacy-sub/file",
+            claims: &sub_only_claims,
+            deny_only: false,
+        };
+        assert!(resource_policy.is_allowed(&fallback_args).await);
 
         Ok(())
     }
@@ -2159,6 +2339,107 @@ mod test {
             policy.is_allowed(&args).await,
             "existing non-table admin actions should preserve resource-independent evaluation"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_bucket_and_object_scoped_admin_actions_enforce_resource_bounds() -> Result<()> {
+        use crate::policy::action::{Action, AdminAction};
+
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let groups = None;
+
+        for (action_name, action) in [
+            ("admin:SetBucketQuota", AdminAction::SetBucketQuotaAdminAction),
+            ("admin:GetBucketTarget", AdminAction::GetBucketTargetAction),
+            ("admin:SetBucketTarget", AdminAction::SetBucketTargetAction),
+        ] {
+            let scoped_doc = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"],"Resource":["arn:aws:s3:::allowed-bucket"]}}]}}"#
+            );
+            let scoped = Policy::parse_config(scoped_doc.as_bytes())?;
+            let allowed_args = Args {
+                account: "testuser",
+                groups: &groups,
+                action: Action::AdminAction(action),
+                bucket: "allowed-bucket",
+                conditions: &conditions,
+                is_owner: false,
+                object: "",
+                claims: &claims,
+                deny_only: false,
+            };
+            assert!(
+                scoped.is_allowed(&allowed_args).await,
+                "{action_name} must allow the bucket named in Resource"
+            );
+
+            for denied_bucket in ["other-bucket", ""] {
+                let denied_args = Args {
+                    bucket: denied_bucket,
+                    ..allowed_args
+                };
+                assert!(
+                    !scoped.is_allowed(&denied_args).await,
+                    "{action_name} scoped to allowed-bucket must deny bucket `{denied_bucket}`"
+                );
+            }
+
+            let unscoped_doc =
+                format!(r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action_name}"]}}]}}"#);
+            let unscoped = Policy::parse_config(unscoped_doc.as_bytes())?;
+            for bucket in ["allowed-bucket", "other-bucket", ""] {
+                let args = Args { bucket, ..allowed_args };
+                assert!(
+                    unscoped.is_allowed(&args).await,
+                    "resource-less {action_name} statement must keep authorizing `{bucket}`"
+                );
+            }
+        }
+
+        let inspect_doc = r#"{
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": ["admin:InspectData"],
+                    "Resource": ["arn:aws:s3:::allowed-bucket/public/*"]
+                }
+            ]
+        }"#;
+        let inspect_policy = Policy::parse_config(inspect_doc.as_bytes())?;
+        let base_inspect = Args {
+            account: "testuser",
+            groups: &groups,
+            action: Action::AdminAction(AdminAction::InspectDataAction),
+            bucket: "allowed-bucket",
+            conditions: &conditions,
+            is_owner: false,
+            object: "public/report.txt",
+            claims: &claims,
+            deny_only: false,
+        };
+        assert!(
+            inspect_policy.is_allowed(&base_inspect).await,
+            "InspectData must allow objects under the granted prefix"
+        );
+        for (bucket, object) in [
+            ("allowed-bucket", "private/secret.txt"),
+            ("other-bucket", "public/report.txt"),
+            ("", ""),
+        ] {
+            let denied = Args {
+                bucket,
+                object,
+                ..base_inspect
+            };
+            assert!(
+                !inspect_policy.is_allowed(&denied).await,
+                "InspectData must deny `{bucket}/{object}` outside the granted resource"
+            );
+        }
 
         Ok(())
     }
@@ -3536,6 +3817,123 @@ mod test {
     }
 
     #[tokio::test]
+    async fn bucket_policy_many_variable_values_do_not_suppress_explicit_deny() {
+        use crate::policy::action::{Action, S3Action};
+        use crate::policy::function::key_name::KeyName;
+
+        let policy: BucketPolicy = serde_json::from_str(r#"{
+          "Version":"2012-10-17",
+          "Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"},
+            {"Effect":"Deny","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/${aws:username}/${aws:username}/*"}
+          ]
+        }"#).expect("parse bucket policy");
+        let key = KeyName::COMMON_KEYS
+            .iter()
+            .find(|key| key.var_name() == "${aws:username}")
+            .expect("username key")
+            .name()
+            .to_owned();
+        let conditions = HashMap::from([(key, (0..33).map(|index| format!("user-{index}")).collect())]);
+        let groups = None;
+        let mut args = BucketPolicyArgs {
+            account: "requester",
+            groups: &groups,
+            action: Action::S3Action(S3Action::GetObjectAction),
+            bucket: "bucket",
+            conditions: &conditions,
+            is_owner: false,
+            object: "user-32/user-31/object",
+        };
+        assert!(!policy.is_allowed(&args).await, "matching explicit Deny must survive a large expansion");
+        args.object = "user-32/not-listed/object";
+        assert!(policy.is_allowed(&args).await, "unmatched resources still follow the Allow statement");
+    }
+
+    #[tokio::test]
+    async fn unresolved_bucket_resource_never_broadens_allow_or_suppresses_deny() {
+        use crate::policy::action::{Action, S3Action};
+        let not_resource_allow: BucketPolicy = serde_json::from_str(r#"{
+          "Version":"2012-10-17", "Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","NotResource":"arn:aws:s3:::bucket/${aws:username}/*"}
+          ]
+        }"#).expect("parse NotResource policy");
+        let resource_deny: BucketPolicy = serde_json::from_str(
+            r#"{
+          "Version":"2012-10-17", "Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"},
+            {"Effect":"Deny","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/${aws:username}/*"}
+          ]
+        }"#,
+        )
+        .expect("parse Deny policy");
+        let groups = None;
+        let conditions = HashMap::new();
+        let args = BucketPolicyArgs {
+            account: "anonymous",
+            groups: &groups,
+            action: Action::S3Action(S3Action::GetObjectAction),
+            bucket: "bucket",
+            conditions: &conditions,
+            is_owner: false,
+            object: "private/file",
+        };
+        assert!(
+            !not_resource_allow.is_allowed(&args).await,
+            "unresolved NotResource must not grant access"
+        );
+        assert!(!resource_deny.is_allowed(&args).await, "unresolved Resource must not suppress a Deny");
+    }
+
+    #[tokio::test]
+    async fn unresolved_identity_and_kms_resources_fail_closed() -> Result<()> {
+        use crate::policy::action::{Action, KmsAction, S3Action};
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        for (action, not_resource, broad, resource) in [
+            (
+                "s3:GetObject",
+                "arn:aws:s3:::bucket/${aws:userid}/*",
+                "arn:aws:s3:::bucket/*",
+                "arn:aws:s3:::bucket/${aws:userid}/*",
+            ),
+            (
+                "kms:DescribeKey",
+                "arn:aws:kms:::key/${aws:userid}",
+                "arn:aws:kms:::key/*",
+                "arn:aws:kms:::key/${aws:userid}",
+            ),
+        ] {
+            let allow = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{action}","NotResource":"{not_resource}"}}]}}"#
+            );
+            let deny = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{action}","Resource":"{broad}"}},{{"Effect":"Deny","Action":"{action}","Resource":"{resource}"}}]}}"#
+            );
+            let allow = Policy::parse_config(allow.as_bytes())?;
+            let deny = Policy::parse_config(deny.as_bytes())?;
+            let args = if action.starts_with("kms:") {
+                kms_args(Action::KmsAction(KmsAction::DescribeKeyAction), "private", &conditions, &claims)
+            } else {
+                Args {
+                    account: "alice",
+                    groups: &None,
+                    action: Action::S3Action(S3Action::GetObjectAction),
+                    bucket: "bucket",
+                    conditions: &conditions,
+                    is_owner: false,
+                    object: "private/file",
+                    claims: &claims,
+                    deny_only: false,
+                }
+            };
+            assert!(!allow.is_allowed(&args).await, "unresolved {action} NotResource must not grant access");
+            assert!(!deny.is_allowed(&args).await, "unresolved {action} Resource must not suppress a Deny");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_bucket_policy_needs_existing_object_tag_narrows_by_principal() {
         use crate::policy::BucketPolicyArgs;
         use crate::policy::action::{Action, S3Action};
@@ -3961,6 +4359,101 @@ mod test {
     }
 
     #[tokio::test]
+    async fn lifecycle_action_aliases_preserve_policy_semantics() {
+        let policy_aws = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetLifecycleConfiguration","s3:PutLifecycleConfiguration"],"Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy with AWS lifecycle action names parses");
+        let serialized_aws = policy_aws.to_export_value().expect("export lifecycle policy (AWS input)");
+        assert_eq!(
+            serialized_aws["Statement"][0]["Action"],
+            serde_json::json!(["s3:GetLifecycleConfiguration", "s3:PutLifecycleConfiguration"])
+        );
+
+        let policy_legacy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketLifecycle","s3:PutBucketLifecycle"],"Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy with legacy lifecycle action names parses");
+        let serialized_legacy = policy_legacy
+            .to_export_value()
+            .expect("export lifecycle policy (legacy input)");
+        assert_eq!(
+            serialized_legacy["Statement"][0]["Action"],
+            serde_json::json!(["s3:GetLifecycleConfiguration", "s3:PutLifecycleConfiguration"])
+        );
+
+        let stored =
+            serde_json::to_value(crate::policy::PolicyDoc::new(policy_aws.clone())).expect("serialize stored IAM policy");
+        assert_eq!(
+            stored["Policy"]["Statement"][0]["Action"],
+            serde_json::json!(["s3:GetBucketLifecycle", "s3:PutBucketLifecycle"])
+        );
+
+        let get = Args {
+            account: "user",
+            groups: &None,
+            action: Action::S3Action(S3Action::GetBucketLifecycleAction),
+            bucket: "bucket",
+            conditions: &HashMap::new(),
+            is_owner: false,
+            object: "",
+            claims: &HashMap::new(),
+            deny_only: false,
+        };
+        let put = Args {
+            action: Action::S3Action(S3Action::PutBucketLifecycleAction),
+            ..get.clone()
+        };
+        assert!(policy_aws.is_allowed(&get).await);
+        assert!(policy_aws.is_allowed(&put).await);
+        assert!(policy_legacy.is_allowed(&get).await);
+        assert!(policy_legacy.is_allowed(&put).await);
+
+        let denied_legacy_allow_aws_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketLifecycle","s3:PutBucketLifecycle"],"Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"s3:PutLifecycleConfiguration","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy mixing legacy allow and AWS deny parses");
+        assert!(denied_legacy_allow_aws_deny.is_allowed(&get).await);
+        assert!(!denied_legacy_allow_aws_deny.is_allowed(&put).await);
+
+        let denied_aws_allow_legacy_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetLifecycleConfiguration","s3:PutLifecycleConfiguration"],"Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"s3:PutBucketLifecycle","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy mixing AWS allow and legacy deny parses");
+        assert!(denied_aws_allow_legacy_deny.is_allowed(&get).await);
+        assert!(!denied_aws_allow_legacy_deny.is_allowed(&put).await);
+    }
+
+    #[test]
+    fn lifecycle_policy_export_rewrites_not_action_only() {
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Sid":"s3:GetBucketLifecycle","Effect":"Deny","NotAction":["s3:GetBucketLifecycle","s3:ListBucket"],"Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("NotAction policy parses");
+
+        let exported = policy.to_export_value().expect("export NotAction policy");
+        let statement = &exported["Statement"][0];
+        assert_eq!(
+            statement["NotAction"],
+            serde_json::json!(["s3:GetLifecycleConfiguration", "s3:ListBucket"])
+        );
+        assert_eq!(statement["Sid"], "s3:GetBucketLifecycle");
+        assert!(statement.get("Action").is_none());
+    }
+
+    #[tokio::test]
     async fn force_delete_actions_require_an_explicit_grant() {
         let wildcard = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}"#,
@@ -4043,6 +4536,224 @@ mod test {
         };
         assert!(allows(&deny_all_but("s3:*"), "s3:ForceDeleteObject").await);
         assert!(!allows(&deny_all_but("s3:GetObject"), "s3:ForceDeleteObject").await);
+    }
+
+    #[tokio::test]
+    async fn not_action_allow_does_not_grant_cross_family_actions() {
+        async fn eval(policy: &Policy, action: &str, bucket: &str, object: &str) -> bool {
+            let conditions = HashMap::new();
+            let claims = HashMap::new();
+            let groups = None;
+            let args = Args {
+                account: "user",
+                groups: &groups,
+                action: Action::try_from(action).expect("action parses"),
+                bucket,
+                conditions: &conditions,
+                is_owner: false,
+                object,
+                claims: &claims,
+                deny_only: false,
+            };
+            policy.is_allowed(&args).await
+        }
+
+        // Admin/STS/KMS requests often pass an empty bucket/object (which resolves to
+        // "/") or a warehouse bucket; an S3 NotAction Allow must never cross into them.
+        for (resource_clause, bucket, object) in [
+            (r#""Resource":["arn:aws:s3:::*"]"#, "", ""),
+            (r#""Resource":["arn:aws:s3:::*/*"]"#, "", ""),
+            (r#""Resource":["*"]"#, "", ""),
+            (r#""NotResource":["arn:aws:s3:::secret/*"]"#, "", ""),
+            (r#""Resource":["arn:aws:s3:::warehouse","arn:aws:s3:::warehouse/*"]"#, "warehouse", ""),
+        ] {
+            for not_action in ["s3:DeleteObject", "s3:*"] {
+                let iam = Policy::parse_config(
+                    format!(
+                        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","NotAction":["{not_action}"],{resource_clause}}}]}}"#
+                    )
+                    .as_bytes(),
+                )
+                .expect("NotAction policy parses");
+
+                for action in [
+                    "admin:CreateUser",
+                    "admin:AttachUserOrGroupPolicy",
+                    "admin:ListUsers",
+                    "admin:GetTableBucket",
+                    "sts:AssumeRole",
+                    "kms:ListKeys",
+                    "kms:Decrypt",
+                ] {
+                    assert!(
+                        !eval(&iam, action, bucket, object).await,
+                        "IAM NotAction {not_action} with {resource_clause} must not grant {action}"
+                    );
+                }
+            }
+        }
+
+        // The same statement still grants non-excluded S3 actions (except force-delete).
+        let s3_not_delete = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotAction":["s3:DeleteObject"],"Resource":["arn:aws:s3:::*"]}]}"#,
+        )
+        .expect("S3 NotAction policy parses");
+        assert!(allows(&s3_not_delete, "s3:GetObject").await);
+        assert!(!allows(&s3_not_delete, "s3:DeleteObject").await);
+        assert!(!allows(&s3_not_delete, "s3:ForceDeleteObject").await);
+
+        // An explicit admin NotAction stays confined to admin actions.
+        let admin_not_delete = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotAction":["admin:DeleteUser"],"Resource":["*"]}]}"#,
+        )
+        .expect("admin NotAction policy parses");
+        assert!(eval(&admin_not_delete, "admin:CreateUser", "", "").await);
+        assert!(!eval(&admin_not_delete, "admin:DeleteUser", "", "").await);
+        assert!(!allows(&admin_not_delete, "s3:GetObject").await);
+        assert!(!eval(&admin_not_delete, "kms:ListKeys", "", "").await);
+        assert!(!eval(&admin_not_delete, "sts:AssumeRole", "", "").await);
+
+        // Deny + NotAction keeps covering every non-excluded action family.
+        let deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["admin:*"]},
+                {"Effect":"Allow","Action":["kms:*"]},
+                {"Effect":"Allow","Action":["sts:*"]},
+                {"Effect":"Deny","NotAction":["s3:GetObject"],"Resource":["arn:aws:s3:::*"]}
+            ]}"#,
+        )
+        .expect("deny NotAction policy parses");
+        assert!(!eval(&deny, "admin:CreateUser", "", "").await);
+        assert!(!eval(&deny, "kms:ListKeys", "", "").await);
+        assert!(!eval(&deny, "sts:AssumeRole", "", "").await);
+
+        // An empty ActionSet paired with an empty NotAction fails closed.
+        let empty = crate::policy::ActionSet::default();
+        assert!(!empty.statement_covers(&empty, &Action::S3Action(S3Action::GetObjectAction), false));
+        assert!(!empty.statement_covers(&empty, &Action::S3Action(S3Action::GetObjectAction), true));
+    }
+
+    #[tokio::test]
+    async fn s3vectors_not_action_allow_grants_only_unexcluded_vector_actions() {
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotAction":["s3vectors:DeleteVectors"],"Resource":["arn:aws:s3vectors:us-east-1::bucket/media/index/embeddings.v1"]}]}"#,
+        )
+        .expect("Vector NotAction policy parses");
+        assert!(allows_with_vector_context(&policy, "s3vectors:GetVectors").await);
+        assert!(!allows_with_vector_context(&policy, "s3vectors:DeleteVectors").await);
+    }
+
+    #[tokio::test]
+    async fn s3vectors_not_action_allow_rejects_cross_family_grants() {
+        let vector_allow = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3vectors:GetVectors"],"Resource":["*"]}]}"#,
+        )
+        .expect("explicit Vector Allow parses");
+        assert!(allows_with_vector_context(&vector_allow, "s3vectors:GetVectors").await);
+        for excluded in ["s3:DeleteObject", "admin:DeleteUser", "sts:AssumeRole", "kms:Decrypt"] {
+            let policy = Policy::parse_config(
+                format!(
+                    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","NotAction":["{excluded}"],"Resource":["*"]}}]}}"#
+                )
+                .as_bytes(),
+            )
+            .expect("foreign-family NotAction policy parses");
+            assert!(
+                !allows_with_vector_context(&policy, "s3vectors:GetVectors").await,
+                "NotAction {excluded} must not grant Vector access"
+            );
+        }
+
+        let vector_not_delete = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotAction":["s3vectors:DeleteVectors"],"Resource":["*"]}]}"#,
+        )
+        .expect("Vector NotAction policy parses");
+        for action in ["s3:GetObject", "admin:CreateUser", "sts:AssumeRole", "kms:Decrypt"] {
+            let explicit_allow = Policy::parse_config(
+                format!(
+                    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action}"],"Resource":["*"]}}]}}"#
+                )
+                .as_bytes(),
+            )
+            .expect("explicit foreign-family Allow parses");
+            assert!(
+                allows_with_vector_context(&explicit_allow, action).await,
+                "the same request for {action} must be valid under its explicit Allow"
+            );
+            assert!(
+                !allows_with_vector_context(&vector_not_delete, action).await,
+                "Vector NotAction must not grant {action}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s3vectors_not_action_deny_preserves_exclusion_and_cross_family_scope() {
+        let mut policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3vectors:*"],"Resource":["*"]},
+                {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["*"]},
+                {"Effect":"Allow","Action":["admin:CreateUser"],"Resource":["*"]},
+                {"Effect":"Allow","Action":["sts:AssumeRole"],"Resource":["*"]},
+                {"Effect":"Allow","Action":["kms:Decrypt"],"Resource":["*"]}
+            ]}"#,
+        )
+        .expect("explicit Allow statements parse");
+        let denied_actions = [
+            "s3vectors:GetVectors",
+            "s3:GetObject",
+            "admin:CreateUser",
+            "sts:AssumeRole",
+            "kms:Decrypt",
+        ];
+        for action in denied_actions {
+            assert!(allows_with_vector_context(&policy, action).await, "explicit Allow covers {action}");
+        }
+        assert!(allows_with_vector_context(&policy, "s3vectors:DeleteVectors").await);
+        let deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","NotAction":["s3vectors:DeleteVectors"],"Resource":["*"]}]}"#,
+        )
+        .expect("Vector Deny NotAction parses");
+        policy.statements.extend(deny.statements);
+        policy.is_valid().expect("combined policy validates");
+        assert!(allows_with_vector_context(&policy, "s3vectors:DeleteVectors").await);
+        for action in denied_actions {
+            assert!(
+                !allows_with_vector_context(&policy, action).await,
+                "Vector Deny NotAction must retain its cross-family denial of {action}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s3vectors_not_action_allow_respects_explicit_deny() {
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","NotAction":["s3vectors:DeleteVectors"],"Resource":["arn:aws:s3vectors:us-east-1::bucket/media/index/embeddings.v1"]},
+                {"Effect":"Deny","Action":["s3vectors:GetVectors"],"Resource":["arn:aws:s3vectors:us-east-1::bucket/media/index/embeddings.v1"]}
+            ]}"#,
+        )
+        .expect("Vector NotAction Allow with explicit Deny parses");
+        assert!(!allows_with_vector_context(&policy, "s3vectors:GetVectors").await);
+        assert!(!allows_with_vector_context(&policy, "s3vectors:DeleteVectors").await);
+        assert!(allows_with_vector_context(&policy, "s3vectors:QueryVectors").await);
+    }
+
+    async fn allows_with_vector_context(policy: &Policy, action: &str) -> bool {
+        let conditions = HashMap::from([("RequestedRegion".to_owned(), vec!["us-east-1".to_owned()])]);
+        policy
+            .is_allowed(&Args {
+                account: "user",
+                groups: &None,
+                action: Action::try_from(action).expect("action parses"),
+                bucket: "media",
+                conditions: &conditions,
+                is_owner: false,
+                object: "embeddings.v1",
+                claims: &HashMap::new(),
+                deny_only: false,
+            })
+            .await
     }
 
     async fn bucket_allows(policy: &BucketPolicy, action: &str) -> bool {

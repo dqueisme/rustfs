@@ -14,6 +14,7 @@
 
 pub(crate) mod access_key_identity;
 mod auth;
+pub(crate) use auth::{authenticate_envelope_credentials, validate_admin_request, validate_admin_request_with_bucket};
 pub mod console;
 pub mod handlers;
 pub(crate) mod operation;
@@ -38,26 +39,19 @@ mod route_registration_test;
 
 use handlers::{
     account, audit, batch_job, bucket_meta, bucket_recovery, cluster_snapshot, config_admin, diagnostics,
-    durability as durability_handler, extensions, gateway_key_inventory, heal, health, idp_compat, ilm_transition,
-    inspect_archive, integrity, kms, mfa, module_switch, object_data_cache, object_zip_download, oidc, on_demand_migration,
-    plugins_catalog, plugins_instances, pools, profile_admin, quota as quota_handler, rebalance,
+    durability as durability_handler, etag as etag_handler, extensions, gateway_key_inventory, heal, health, idp_compat,
+    ilm_transition, inspect_archive, integrity, kms, mfa, module_switch, object_data_cache, object_zip_download, oidc,
+    on_demand_migration, plugins_catalog, plugins_instances, pools, profile_admin, quota as quota_handler, rebalance,
     replication as replication_handler, scanner, site_replication, sts, system, table_catalog, tier, tls_debug, usage_prefix,
     user,
 };
 use router::{AdminOperation, S3Router};
-use s3s::route::S3Route;
 
-/// Create admin router
-///
-/// # Arguments
-/// * `console_enabled` - Whether the console is enabled
-///
-/// # Returns
-/// An instance of S3Route for admin operations
-pub fn make_admin_route(
+/// Builds the control-plane router and binds it to this server.
+pub(crate) fn make_admin_router(
     console_enabled: bool,
     server_ctx: std::sync::Arc<crate::admin::runtime_sources::ServerContextSlot>,
-) -> std::io::Result<impl S3Route> {
+) -> std::io::Result<S3Router<AdminOperation>> {
     let mut r: S3Router<AdminOperation> = S3Router::new(console_enabled);
     r.set_server_ctx(server_ctx);
     register_admin_routes(&mut r)?;
@@ -71,6 +65,7 @@ fn register_admin_routes(r: &mut S3Router<AdminOperation>) -> std::io::Result<()
     handlers::plugin_attempt::register_plugin_attempt_route(r)?;
 
     account::register_account_route(r)?;
+    handlers::account_permissions::register_account_permissions_route(r)?;
     mfa::register_mfa_route(r)?;
     user::register_user_route(r)?;
     system::register_system_route(r)?;
@@ -83,6 +78,7 @@ fn register_admin_routes(r: &mut S3Router<AdminOperation>) -> std::io::Result<()
 
     quota_handler::register_quota_route(r)?;
     durability_handler::register_durability_route(r)?;
+    etag_handler::register_etag_route(r)?;
     bucket_recovery::register_bucket_recovery_route(r)?;
     on_demand_migration::register_on_demand_migration_route(r)?;
     bucket_meta::register_bucket_meta_route(r)?;
@@ -100,6 +96,7 @@ fn register_admin_routes(r: &mut S3Router<AdminOperation>) -> std::io::Result<()
     plugins_instances::register_plugin_instance_route(r)?;
 
     replication_handler::register_replication_route(r)?;
+    handlers::s3_extension::register_s3_extension_routes(r)?;
     batch_job::register_batch_job_route(r)?;
     integrity::register_integrity_routes(r)?;
     site_replication::register_site_replication_route(r)?;

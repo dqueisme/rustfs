@@ -30,8 +30,6 @@ use rustfs_utils::http::{
     AMZ_META_UNENCRYPTED_CONTENT_LENGTH, AMZ_META_UNENCRYPTED_CONTENT_MD5, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER,
     AMZ_OBJECT_LOCK_MODE_LOWER, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
 };
-use s3s::header::X_AMZ_OBJECT_LOCK_MODE;
-use s3s::header::X_AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE;
 
 use crate::auth::UNSIGNED_PAYLOAD;
 use crate::auth::UNSIGNED_PAYLOAD_TRAILER;
@@ -41,12 +39,10 @@ use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 use rustfs_utils::http::AMZ_CONTENT_SHA256;
 use rustfs_utils::path::is_dir_object;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use tracing::error;
 use uuid::Uuid;
 
 use crate::auth::AuthType;
-use crate::auth::get_query_param;
 use crate::auth::get_request_auth_type_with_query;
 use crate::auth::is_request_presigned_signature_v4_with_query;
 use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi as _;
@@ -167,6 +163,34 @@ pub async fn del_opts(
     del_opts_with_versioning(bucket, object, vid, headers, metadata, &versioning_cfg, false)
 }
 
+const NIL_UUID_STR: &str = "00000000-0000-0000-0000-000000000000";
+
+fn normalize_trimmed_version_id(
+    bucket: &str,
+    object: &str,
+    vid: Option<String>,
+    log_invalid_del: bool,
+) -> Result<Option<String>> {
+    let Some(raw) = vid else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Ok(Some(NIL_UUID_STR.to_owned()));
+    }
+    if trimmed != NIL_UUID_STR && Uuid::parse_str(trimmed).is_err() {
+        if log_invalid_del {
+            error!("del_opts: invalid version id: {} error: invalid UUID format", trimmed);
+        }
+        return Err(StorageError::InvalidVersionID(bucket.to_owned(), object.to_owned(), trimmed.to_owned()));
+    }
+    if trimmed.len() == raw.len() {
+        Ok(Some(raw))
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
 /// Like [`del_opts`], but derives versioning state from an already-fetched
 /// configuration so batch callers (DeleteObjects) resolve the bucket's
 /// versioning once per request instead of once per key.
@@ -188,25 +212,9 @@ pub fn del_opts_with_versioning(
     };
     let synthetic_version_id = is_dir_object(object) && vid.is_none();
 
-    let vid = vid.map(|v| v.as_str().trim().to_owned());
-
     // Handle AWS S3 special case: "null" string represents null version ID
     // When VersionId='null' is specified, it means delete the object with null version ID
-    let vid = if let Some(ref id) = vid {
-        if id.eq_ignore_ascii_case("null") {
-            // Convert "null" to Uuid::nil() string representation
-            Some(Uuid::nil().to_string())
-        } else {
-            // Validate UUID format for other version IDs
-            if *id != Uuid::nil().to_string() && Uuid::parse_str(id.as_str()).is_err() {
-                error!("del_opts: invalid version id: {} error: invalid UUID format", id);
-                return Err(StorageError::InvalidVersionID(bucket.to_owned(), object.to_owned(), id.clone()));
-            }
-            Some(id.clone())
-        }
-    } else {
-        None
-    };
+    let vid = normalize_trimmed_version_id(bucket, object, vid, true)?;
 
     let mut opts = if replication_request_authorized {
         put_opts_from_headers_with_replication_authorization(headers, metadata, replication_request_authorized)
@@ -230,7 +238,7 @@ pub fn del_opts_with_versioning(
         }
     };
 
-    opts.version_id = synthetic_version_id.then(|| Uuid::nil().to_string()).or(vid);
+    opts.version_id = synthetic_version_id.then(|| NIL_UUID_STR.to_owned()).or(vid);
     opts.synthetic_version_id = synthetic_version_id;
     opts.version_suspended = version_suspended;
     opts.versioned = versioned;
@@ -257,30 +265,14 @@ pub async fn get_opts(
     let versioned = versioning_cfg.prefix_enabled(object);
     let version_suspended = versioning_cfg.prefix_suspended(object);
 
-    let vid = vid.map(|v| v.as_str().trim().to_owned());
-
-    let nil_uuid_str = Uuid::nil().to_string();
-
-    let vid = match vid {
-        Some(ref id) => {
-            if id.eq_ignore_ascii_case("null") {
-                Some(nil_uuid_str.clone())
-            } else {
-                if id.as_str() != nil_uuid_str.as_str() && Uuid::parse_str(id).is_err() {
-                    return Err(StorageError::InvalidVersionID(bucket.to_owned(), object.to_owned(), id.clone()));
-                }
-                Some(id.clone())
-            }
-        }
-        None => None,
-    };
+    let vid = normalize_trimmed_version_id(bucket, object, vid, false)?;
 
     let mut opts = get_default_opts(headers, HashMap::new(), false)
         .map_err(|err| StorageError::InvalidArgument(bucket.to_owned(), object.to_owned(), err.to_string()))?;
 
     opts.version_id = {
-        if is_dir_object(object) && vid.is_none() {
-            Some(nil_uuid_str)
+        if vid.is_none() && is_dir_object(object) {
+            Some(NIL_UUID_STR.to_owned())
         } else {
             vid
         }
@@ -404,28 +396,14 @@ pub async fn put_opts_with_replication_authorization(
     // (MinIO-compatible replication senders, including RustFS itself, put it
     // in the versionId query); normalize it to the internal nil-UUID
     // representation exactly like get_opts / del_opts do.
-    let vid = vid.map(|v| {
-        let id = v.as_str().trim();
-        if id.eq_ignore_ascii_case("null") {
-            Uuid::nil().to_string()
-        } else {
-            id.to_owned()
-        }
-    });
-
-    if let Some(ref id) = vid
-        && *id != Uuid::nil().to_string()
-        && let Err(_err) = Uuid::parse_str(id.as_str())
-    {
-        return Err(StorageError::InvalidVersionID(bucket.to_owned(), object.to_owned(), id.clone()));
-    }
+    let vid = normalize_trimmed_version_id(bucket, object, vid, false)?;
 
     let mut opts = put_opts_from_headers_with_replication_authorization(headers, metadata, replication_request_authorized)
         .map_err(|err| StorageError::InvalidArgument(bucket.to_owned(), object.to_owned(), err.to_string()))?;
 
     opts.version_id = {
-        if is_dir_object(object) && vid.is_none() {
-            Some(Uuid::nil().to_string())
+        if vid.is_none() && is_dir_object(object) {
+            Some(NIL_UUID_STR.to_owned())
         } else {
             vid
         }
@@ -523,6 +501,15 @@ pub(crate) fn has_replication_retention_update(headers: &HeaderMap<HeaderValue>,
         && replication_timestamp_header(headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP).is_some()
 }
 
+fn has_valid_replicated_ssec_metadata(restored: &HashMap<String, String>) -> bool {
+    restored
+        .get(rustfs_utils::http::SSEC_ALGORITHM_HEADER)
+        .is_some_and(|value| value == rustfs_utils::http::AMZ_ENCRYPTION_AES)
+        && restored
+            .get(rustfs_utils::http::SSEC_KEY_MD5_HEADER)
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
 pub fn put_opts_from_headers_with_replication_authorization(
     headers: &HeaderMap<HeaderValue>,
     metadata: HashMap<String, String>,
@@ -536,8 +523,17 @@ pub fn put_opts_from_headers_with_replication_authorization(
         opts.preserve_etag = replication_source_etag(headers)?;
         // SSE-C ciphertext passthrough: restore the stored encryption metadata
         // from the transport headers and mark the body as already encrypted so
-        // the write path stores it verbatim.
+        // the write path stores it verbatim. Require valid SSE-C metadata
+        // (algorithm + key MD5) so partial transport headers cannot mark an
+        // unencrypted object as ciphertext passthrough or compressed.
         if let Some(restored) = rustfs_utils::http::ssec_transport_to_stored_metadata(headers) {
+            if !has_valid_replicated_ssec_metadata(&restored) {
+                return Err(StorageError::InvalidArgument(
+                    String::new(),
+                    String::new(),
+                    "Incomplete replicated SSE-C metadata".to_string(),
+                ));
+            }
             if restored
                 .get(rustfs_utils::http::object_encryption_keys::SSEC_ORIGINAL_SIZE_HEADER)
                 .is_some_and(|value| !value.parse::<i64>().is_ok_and(|size| size >= 0))
@@ -724,16 +720,23 @@ pub fn extract_metadata_from_mime(headers: &HeaderMap<HeaderValue>, metadata: &m
 /// the value with "aws-chunked" stripped, or None if nothing remains.
 pub(crate) fn normalize_content_encoding_for_storage(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("aws-chunked") {
         return None;
     }
-    let normalized: String = trimmed
+    if !trimmed.contains(',') {
+        return Some(trimmed.to_owned());
+    }
+    let mut normalized = String::with_capacity(trimmed.len());
+    for part in trimmed
         .split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.eq_ignore_ascii_case("aws-chunked"))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("aws-chunked"))
+    {
+        if !normalized.is_empty() {
+            normalized.push_str(", ");
+        }
+        normalized.push_str(part);
+    }
     if normalized.is_empty() { None } else { Some(normalized) }
 }
 
@@ -757,24 +760,23 @@ const ARCHIVE_CONTENT_ENCODING_BLOCKED_SUFFIXES: &[&str] = &[
 const ARCHIVE_CONTENT_ENCODING_BLOCKED_CONTENT_TYPES: &[&str] =
     &["application/zip", "application/x-zip-compressed", "application/x-tar"];
 
+#[inline]
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    haystack.len() >= suffix.len() && haystack.as_bytes()[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 fn is_archive_object_name_for_content_encoding(object_name: &str) -> bool {
-    let object_name = object_name.to_ascii_lowercase();
     ARCHIVE_CONTENT_ENCODING_BLOCKED_SUFFIXES
         .iter()
-        .any(|suffix| object_name.ends_with(suffix))
+        .any(|suffix| ends_with_ignore_ascii_case(object_name, suffix))
 }
 
 fn is_archive_content_type_for_content_encoding(content_type: &str) -> bool {
-    let main_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or(content_type)
-        .trim()
-        .to_ascii_lowercase();
+    let main_type = content_type.split(';').next().unwrap_or(content_type).trim();
 
     ARCHIVE_CONTENT_ENCODING_BLOCKED_CONTENT_TYPES
         .iter()
-        .any(|candidate| main_type == *candidate)
+        .any(|candidate| main_type.eq_ignore_ascii_case(candidate))
 }
 
 pub(crate) fn validate_archive_content_encoding(
@@ -821,25 +823,41 @@ const CANONICAL_USER_METADATA_PREFIX: &str = "x-amz-meta-";
 fn is_reserved_user_metadata_key(key: &str) -> bool {
     SUPPORTED_HEADERS.iter().any(|header| key.eq_ignore_ascii_case(header))
         || starts_with_ignore_ascii_case(key, "x-amz-")
-        || starts_with_ignore_ascii_case(key, RUSTFS_INTERNAL_PREFIX)
-        || starts_with_ignore_ascii_case(key, MINIO_INTERNAL_PREFIX)
-        || starts_with_ignore_ascii_case(key, RUSTFS_ENCRYPTION_PREFIX)
-        || starts_with_ignore_ascii_case(key, MINIO_ENCRYPTION_PREFIX)
-        // Replication transport names (source-replication timestamps,
-        // source-mtime/-etag/-version-id, ...). A bare stored key with one of
-        // these names is forwarded verbatim by the outbound replication
-        // header builder on a server-authorized request, so the receiver
-        // would persist attacker-chosen values as trusted internal LWW state.
-        || starts_with_ignore_ascii_case(key, "x-rustfs-source-")
-        || starts_with_ignore_ascii_case(key, "x-minio-source-")
+        // Reserve the entire vendor namespaces rather than individual
+        // sub-prefixes (internal, encryption, source, replication, ...): the
+        // outbound replication header builder forwards bare stored `x-rustfs-*`
+        // and `x-minio-*` keys verbatim on a server-authorized request, and
+        // storage-layer helpers also inspect bare vendor keys in `user_defined`.
+        || starts_with_ignore_ascii_case(key, "x-rustfs-")
+        || starts_with_ignore_ascii_case(key, "x-minio-")
 }
 
+/// Stored keys under this prefix are internal metadata of early releases. The
+/// read side never returns them as user metadata.
+const LEGACY_INTERNAL_METADATA_PREFIX: &str = "x-amz-meta-internal-";
+
+/// The key user metadata `key` (the header name behind `x-amz-meta-`) is stored under.
+///
+/// A default build stores the bare key and namespaces only the keys a client
+/// must not be able to materialize bare. An `m-compatible` build keeps the
+/// `x-amz-meta-` prefix, the shape MinIO stores: MinIO answers a stored key
+/// without it as an ordinary response header named after the key, so user
+/// metadata RustFS wrote disappears from `x-amz-meta-*` once MinIO serves the
+/// drives. Readers strip the prefix in either build.
+///
+/// The one key family an `m-compatible` build still stores bare is `internal-*`:
+/// namespaced, it would land under [`LEGACY_INTERNAL_METADATA_PREFIX`] and the
+/// server could no longer read back what it just stored. Such a key stays
+/// readable by RustFS and is not user metadata to MinIO.
 fn stored_user_metadata_key(key: &str) -> String {
+    let namespaced = format!("{CANONICAL_USER_METADATA_PREFIX}{key}");
     if is_reserved_user_metadata_key(key) {
-        format!("{CANONICAL_USER_METADATA_PREFIX}{key}")
-    } else {
-        key.to_owned()
+        return namespaced;
     }
+    if cfg!(feature = "m-compatible") && !starts_with_ignore_ascii_case(&namespaced, LEGACY_INTERNAL_METADATA_PREFIX) {
+        return namespaced;
+    }
+    key.to_owned()
 }
 
 pub(crate) fn namespace_reserved_user_metadata(metadata: &mut HashMap<String, String>) {
@@ -880,21 +898,31 @@ pub fn extract_metadata_from_mime_with_object_name(
                 continue;
             }
 
-            metadata.insert(stored_user_metadata_key(key), String::from_utf8_lossy(v.as_bytes()).to_string());
+            let raw = String::from_utf8_lossy(v.as_bytes());
+            // The gateway response codec encodes stored text. Store the decoded value for S3
+            // metadata even when a raw header overlays the typed request or an archive entry.
+            let value = if k.as_str().starts_with(CANONICAL_USER_METADATA_PREFIX) && raw.contains("=?") {
+                rustfs_gateway_http::decode_metadata_value(&raw)
+                    .map(|text| text.into_owned())
+                    .unwrap_or_else(|_| raw.into_owned())
+            } else {
+                raw.into_owned()
+            };
+            metadata.insert(stored_user_metadata_key(key), value);
             continue;
         }
 
         for hd in SUPPORTED_HEADERS.iter() {
             if k.as_str() == *hd {
-                let raw = String::from_utf8_lossy(v.as_bytes()).to_string();
+                let raw = String::from_utf8_lossy(v.as_bytes());
                 if *hd == "content-encoding" {
                     if let Some(normalized) = normalize_content_encoding_for_storage(&raw) {
                         metadata.insert(k.to_string(), normalized);
                     }
                 } else {
-                    metadata.insert(k.to_string(), raw);
+                    metadata.insert(k.to_string(), raw.into_owned());
                 }
-                continue;
+                break;
             }
         }
     }
@@ -925,8 +953,8 @@ fn should_skip_object_metadata_key(key: &str, value: &str, excluded_headers: &[&
 
     // Skip empty object lock values
     if value.is_empty()
-        && (key.eq_ignore_ascii_case(X_AMZ_OBJECT_LOCK_MODE.as_str())
-            || key.eq_ignore_ascii_case(X_AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE.as_str()))
+        && (key.eq_ignore_ascii_case(AMZ_OBJECT_LOCK_MODE_LOWER)
+            || key.eq_ignore_ascii_case(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER))
     {
         return true;
     }
@@ -966,7 +994,7 @@ pub(crate) fn filter_object_metadata(metadata: &HashMap<String, String>) -> Opti
 
     let mut filtered_metadata = None;
     for (k, v) in metadata {
-        if starts_with_ignore_ascii_case(k, "x-amz-meta-internal-")
+        if starts_with_ignore_ascii_case(k, LEGACY_INTERNAL_METADATA_PREFIX)
             || k.eq_ignore_ascii_case(AMZ_META_UNENCRYPTED_CONTENT_MD5)
             || k.eq_ignore_ascii_case(AMZ_META_UNENCRYPTED_CONTENT_LENGTH)
         {
@@ -1001,24 +1029,22 @@ pub(crate) fn filter_object_metadata(metadata: &HashMap<String, String>) -> Opti
 
 /// Detects content type from object name based on file extension.
 pub(crate) fn detect_content_type_from_object_name(object_name: &str) -> String {
-    let lower_name = object_name.to_lowercase();
-
-    // Check for Parquet files specifically
-    if lower_name.ends_with(".parquet") {
+    // Check for Parquet files specifically without allocating a lowercase String copy.
+    if ends_with_ignore_ascii_case(object_name, ".parquet") {
         return "application/vnd.apache.parquet".to_owned();
     }
 
     // Special handling for other data formats that mime_guess doesn't know
-    if lower_name.ends_with(".avro") {
+    if ends_with_ignore_ascii_case(object_name, ".avro") {
         return "application/avro".to_owned();
     }
-    if lower_name.ends_with(".orc") {
+    if ends_with_ignore_ascii_case(object_name, ".orc") {
         return "application/orc".to_owned();
     }
-    if lower_name.ends_with(".feather") {
+    if ends_with_ignore_ascii_case(object_name, ".feather") {
         return "application/feather".to_owned();
     }
-    if lower_name.ends_with(".arrow") {
+    if ends_with_ignore_ascii_case(object_name, ".arrow") {
         return "application/arrow".to_owned();
     }
 
@@ -1027,23 +1053,21 @@ pub(crate) fn detect_content_type_from_object_name(object_name: &str) -> String 
 }
 
 /// List of supported headers.
-static SUPPORTED_HEADERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    vec![
-        "content-type",
-        "cache-control",
-        "content-language",
-        "content-encoding",
-        "content-disposition",
-        "x-amz-storage-class",
-        "x-amz-tagging",
-        "expires",
-        "x-amz-replication-status",
-        // Object Lock headers - required for S3 Object Lock functionality
-        AMZ_OBJECT_LOCK_MODE_LOWER,
-        AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
-        AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER,
-    ]
-});
+const SUPPORTED_HEADERS: &[&str] = &[
+    "content-type",
+    "cache-control",
+    "content-language",
+    "content-encoding",
+    "content-disposition",
+    "x-amz-storage-class",
+    "x-amz-tagging",
+    "expires",
+    "x-amz-replication-status",
+    // Object Lock headers - required for S3 Object Lock functionality
+    AMZ_OBJECT_LOCK_MODE_LOWER,
+    AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
+    AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER,
+];
 
 /// Parse copy source range string in format "bytes=start-end"
 pub fn parse_copy_source_range(range_str: &str) -> S3Result<HTTPRangeSpec> {
@@ -1127,7 +1151,7 @@ pub fn parse_copy_source_range(range_str: &str) -> S3Result<HTTPRangeSpec> {
 /// manufactures the header this checks for.
 pub(crate) fn get_content_sha256_with_query(headers: &HeaderMap<HeaderValue>, query: Option<&str>) -> Option<String> {
     match get_request_auth_type_with_query(headers, query) {
-        AuthType::Presigned if !headers.contains_key(AMZ_CONTENT_SHA256) => {
+        AuthType::Presigned | AuthType::PresignedV4a if !headers.contains_key(AMZ_CONTENT_SHA256) => {
             if skip_content_sha256_cksum_with_query(headers, query) {
                 None
             } else {
@@ -1138,7 +1162,10 @@ pub(crate) fn get_content_sha256_with_query(headers: &HeaderMap<HeaderValue>, qu
     }
 }
 fn skip_content_sha256_cksum_with_query(headers: &HeaderMap<HeaderValue>, query: Option<&str>) -> bool {
-    let include_query_values = matches!(get_request_auth_type_with_query(headers, query), AuthType::Presigned);
+    let include_query_values = matches!(
+        get_request_auth_type_with_query(headers, query),
+        AuthType::Presigned | AuthType::PresignedV4a
+    );
     let content_sha256 = get_content_sha256_value(headers, query, include_query_values);
 
     // Skip if no checksum value was set in header/query for query-presigned requests.
@@ -1146,7 +1173,7 @@ fn skip_content_sha256_cksum_with_query(headers: &HeaderMap<HeaderValue>, query:
         return true;
     };
 
-    let value = header_value;
+    let value = header_value.as_ref();
 
     // If x-amz-content-sha256 is set and the value is not
     // 'UNSIGNED-PAYLOAD' we should validate the content sha256.
@@ -1189,47 +1216,55 @@ fn get_content_sha256_cksum_with_query(
         return "sts-body-sha256-placeholder".to_string();
     }
 
-    let (default_sha256_cksum, content_sha256) = if is_request_presigned_signature_v4_with_query(headers, query) {
+    let (default_sha256_cksum, content_sha256) = if is_request_presigned_signature_v4_with_query(query) {
         // For a presigned request we look at the query param for sha256.
         // X-Amz-Content-Sha256, if not set in presigned requests, checksum
         // will default to 'UNSIGNED-PAYLOAD'.
-        (UNSIGNED_PAYLOAD.to_string(), get_content_sha256_value(headers, query, true))
+        (UNSIGNED_PAYLOAD, get_content_sha256_value(headers, query, true))
     } else {
         // X-Amz-Content-Sha256, if not set in signed requests, checksum
         // will default to sha256([]byte("")).
         (
-            EMPTY_STRING_SHA256_HASH.to_string(),
+            EMPTY_STRING_SHA256_HASH,
             headers
                 .get(AMZ_CONTENT_SHA256)
-                .and_then(|v| v.to_str().ok().map(str::to_owned)),
+                .and_then(|v| v.to_str().ok().map(std::borrow::Cow::Borrowed)),
         )
     };
 
     // We found 'X-Amz-Content-Sha256' return the captured value.
     if let Some(header_value) = content_sha256 {
-        return header_value;
+        return header_value.into_owned();
     }
 
     // We couldn't find 'X-Amz-Content-Sha256'.
-    default_sha256_cksum
+    default_sha256_cksum.to_owned()
 }
 
-fn get_content_sha256_value(
-    headers: &HeaderMap<HeaderValue>,
-    query: Option<&str>,
+fn get_content_sha256_value<'a>(
+    headers: &'a HeaderMap<HeaderValue>,
+    query: Option<&'a str>,
     include_query_for_presigned: bool,
-) -> Option<String> {
-    if include_query_for_presigned && is_request_presigned_signature_v4_with_query(headers, query) {
+) -> Option<std::borrow::Cow<'a, str>> {
+    if include_query_for_presigned && is_request_presigned_signature_v4_with_query(query) {
         return query
-            .and_then(|q| get_query_param(q, "x-amz-content-sha256"))
-            .or_else(|| headers.get(AMZ_CONTENT_SHA256).and_then(|v| v.to_str().ok()))
-            .map(str::to_owned);
+            .and_then(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .find(|(name, _)| name.eq_ignore_ascii_case("x-amz-content-sha256"))
+                    .map(|(_, value)| value)
+            })
+            .or_else(|| {
+                headers
+                    .get(AMZ_CONTENT_SHA256)
+                    .and_then(|v| v.to_str().ok())
+                    .map(std::borrow::Cow::Borrowed)
+            });
     }
 
     headers
         .get(AMZ_CONTENT_SHA256)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
+        .map(std::borrow::Cow::Borrowed)
 }
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -1245,8 +1280,9 @@ mod tests {
         extract_metadata_from_mime_with_object_name, filter_object_metadata, get_complete_multipart_upload_opts,
         get_complete_multipart_upload_opts_with_replication_authorization, get_default_opts, get_opts,
         has_replication_retention_update, is_reserved_user_metadata_key, namespace_reserved_user_metadata,
-        parse_copy_source_range, put_opts, put_opts_from_headers, put_opts_from_headers_with_replication_authorization,
-        put_opts_with_replication_authorization, should_skip_object_metadata_key, validate_archive_content_encoding,
+        parse_copy_source_range, preserve_unclassified_user_metadata, put_opts, put_opts_from_headers,
+        put_opts_from_headers_with_replication_authorization, put_opts_with_replication_authorization,
+        should_skip_object_metadata_key, validate_archive_content_encoding,
     };
     use http::{HeaderMap, HeaderValue};
     use rustfs_s3_types::S3ErrorCode;
@@ -1258,6 +1294,15 @@ mod tests {
     };
     use std::collections::HashMap;
     use uuid::Uuid;
+
+    /// User metadata `key` as a client reads it back from stored `metadata`.
+    ///
+    /// The key user metadata is stored under differs between build variants
+    /// (pinned by `user_metadata_is_stored_under_the_key_the_build_interoperates_with`);
+    /// the value a client reads back does not.
+    fn user_metadata(metadata: &HashMap<String, String>, key: &str) -> Option<String> {
+        filter_object_metadata(metadata).and_then(|visible| visible.get(key).cloned())
+    }
 
     #[test]
     fn replication_etags_reject_xml_and_header_delimiters_before_persistence() {
@@ -1786,7 +1831,9 @@ mod tests {
 
     #[test]
     fn put_opts_from_headers_restores_the_compression_layout_only_for_ssec_passthrough() {
-        use rustfs_utils::http::object_encryption_keys::REPLICATION_SSEC_ALGORITHM_HEADER;
+        use rustfs_utils::http::object_encryption_keys::{
+            REPLICATION_SSEC_ALGORITHM_HEADER, REPLICATION_SSEC_KEY_MD5_HEADER, REPLICATION_SSEC_ORIGINAL_SIZE_HEADER,
+        };
         use rustfs_utils::http::{
             SUFFIX_ACTUAL_SIZE, SUFFIX_COMPRESSION, SUFFIX_REPLICATION_COMPRESSION, SUFFIX_REPLICATION_COMPRESSION_ACTUAL_SIZE,
             get_str,
@@ -1807,9 +1854,43 @@ mod tests {
         assert!(get_str(&plain.user_defined, SUFFIX_COMPRESSION).is_none());
         assert!(get_str(&plain.user_defined, SUFFIX_ACTUAL_SIZE).is_none());
 
+        // Partial SSE-C transport headers (for example original size alone or
+        // algorithm without key MD5) must not activate ciphertext passthrough
+        // or compression metadata on an unencrypted object.
+        let mut partial_size_only = headers.clone();
+        partial_size_only.insert(
+            REPLICATION_SSEC_ORIGINAL_SIZE_HEADER
+                .parse::<http::HeaderName>()
+                .expect("header name"),
+            HeaderValue::from_static("6295552"),
+        );
+        assert!(
+            matches!(
+                put_opts_from_headers_with_replication_authorization(&partial_size_only, HashMap::new(), true),
+                Err(StorageError::InvalidArgument(_, _, _))
+            ),
+            "original-size header alone must not activate SSE-C passthrough compression"
+        );
+
         headers.insert(
-            REPLICATION_SSEC_ALGORITHM_HEADER.parse::<http::HeaderName>().unwrap(),
+            REPLICATION_SSEC_ALGORITHM_HEADER
+                .parse::<http::HeaderName>()
+                .expect("header name"),
             HeaderValue::from_static("AES256"),
+        );
+        assert!(
+            matches!(
+                put_opts_from_headers_with_replication_authorization(&headers, HashMap::new(), true),
+                Err(StorageError::InvalidArgument(_, _, _))
+            ),
+            "SSE-C algorithm without key MD5 must not activate passthrough"
+        );
+
+        headers.insert(
+            REPLICATION_SSEC_KEY_MD5_HEADER
+                .parse::<http::HeaderName>()
+                .expect("header name"),
+            HeaderValue::from_static("AAAAAAAAAAAAAAAAAAAAAA=="),
         );
 
         // Unauthorized: inert, like the SSE-C transport itself.
@@ -1835,15 +1916,35 @@ mod tests {
 
     #[test]
     fn replicated_encryption_metadata_rejects_invalid_sizes_and_compression() {
-        use rustfs_utils::http::object_encryption_keys::REPLICATION_SSEC_ORIGINAL_SIZE_HEADER;
+        use rustfs_utils::http::object_encryption_keys::{
+            REPLICATION_SSEC_ALGORITHM_HEADER, REPLICATION_SSEC_KEY_MD5_HEADER, REPLICATION_SSEC_ORIGINAL_SIZE_HEADER,
+        };
         use rustfs_utils::http::{SUFFIX_REPLICATION_COMPRESSION, SUFFIX_REPLICATION_COMPRESSION_ACTUAL_SIZE};
+
+        let with_valid_ssec = || {
+            let mut headers = HeaderMap::new();
+            insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+            headers.insert(
+                REPLICATION_SSEC_ALGORITHM_HEADER
+                    .parse::<http::HeaderName>()
+                    .expect("algorithm header"),
+                HeaderValue::from_static("AES256"),
+            );
+            headers.insert(
+                REPLICATION_SSEC_KEY_MD5_HEADER
+                    .parse::<http::HeaderName>()
+                    .expect("key md5 header"),
+                HeaderValue::from_static("AAAAAAAAAAAAAAAAAAAAAA=="),
+            );
+            headers
+        };
+
         for (header, value) in [
             (REPLICATION_SSEC_ORIGINAL_SIZE_HEADER, "abc"),
             (REPLICATION_SSEC_ORIGINAL_SIZE_HEADER, "-1"),
             (REPLICATION_SSEC_ORIGINAL_SIZE_HEADER, "9223372036854775808"),
         ] {
-            let mut headers = HeaderMap::new();
-            insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+            let mut headers = with_valid_ssec();
             headers.insert(
                 http::HeaderName::from_bytes(header.as_bytes()).expect("header name"),
                 HeaderValue::from_static(value),
@@ -1855,8 +1956,7 @@ mod tests {
             );
         }
         for size in ["0", "5", "9223372036854775807"] {
-            let mut headers = HeaderMap::new();
-            insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+            let mut headers = with_valid_ssec();
             headers.insert(
                 http::HeaderName::from_bytes(REPLICATION_SSEC_ORIGINAL_SIZE_HEADER.as_bytes()).expect("size header"),
                 HeaderValue::from_static(size),
@@ -1866,22 +1966,72 @@ mod tests {
             insert_header(&mut headers, SUFFIX_REPLICATION_COMPRESSION_ACTUAL_SIZE, "5");
             assert!(put_opts_from_headers_with_replication_authorization(&headers, HashMap::new(), true).is_err());
         }
+
+        // Incomplete or malformed SSE-C identity headers must be rejected when authorized.
+        for (algorithm, key_md5) in [
+            (None, Some("AAAAAAAAAAAAAAAAAAAAAA==")),
+            (Some("AES256"), None),
+            (Some("AES256"), Some("   ")),
+            (Some("AES128"), Some("AAAAAAAAAAAAAAAAAAAAAA==")),
+            (Some("aes256"), Some("AAAAAAAAAAAAAAAAAAAAAA==")),
+        ] {
+            let mut headers = HeaderMap::new();
+            insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+            if let Some(algorithm) = algorithm {
+                headers.insert(
+                    REPLICATION_SSEC_ALGORITHM_HEADER
+                        .parse::<http::HeaderName>()
+                        .expect("algorithm header"),
+                    HeaderValue::from_str(algorithm).expect("algorithm value"),
+                );
+            }
+            if let Some(key_md5) = key_md5 {
+                headers.insert(
+                    REPLICATION_SSEC_KEY_MD5_HEADER
+                        .parse::<http::HeaderName>()
+                        .expect("key md5 header"),
+                    HeaderValue::from_str(key_md5).expect("key md5 value"),
+                );
+            }
+            assert!(
+                matches!(
+                    put_opts_from_headers_with_replication_authorization(&headers, HashMap::new(), true),
+                    Err(StorageError::InvalidArgument(_, _, _))
+                ),
+                "invalid SSE-C metadata ({algorithm:?}, {key_md5:?}) must fail closed"
+            );
+            assert!(
+                put_opts_from_headers_with_replication_authorization(&headers, HashMap::new(), false).is_ok(),
+                "untrusted transport headers stay inert"
+            );
+        }
     }
 
     #[test]
     fn test_put_opts_from_headers_gates_ssec_passthrough_on_authorization() {
         use rustfs_utils::http::object_encryption_keys::{
             INTERNAL_ENCRYPTION_IV_HEADER, REPLICATION_ENCRYPTION_IV_HEADER, REPLICATION_SSEC_ALGORITHM_HEADER,
+            REPLICATION_SSEC_KEY_MD5_HEADER,
         };
 
         let mut headers = HeaderMap::new();
         insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
         headers.insert(
-            REPLICATION_SSEC_ALGORITHM_HEADER.parse::<http::HeaderName>().unwrap(),
+            REPLICATION_SSEC_ALGORITHM_HEADER
+                .parse::<http::HeaderName>()
+                .expect("header name"),
             HeaderValue::from_static("AES256"),
         );
         headers.insert(
-            REPLICATION_ENCRYPTION_IV_HEADER.parse::<http::HeaderName>().unwrap(),
+            REPLICATION_SSEC_KEY_MD5_HEADER
+                .parse::<http::HeaderName>()
+                .expect("header name"),
+            HeaderValue::from_static("AAAAAAAAAAAAAAAAAAAAAA=="),
+        );
+        headers.insert(
+            REPLICATION_ENCRYPTION_IV_HEADER
+                .parse::<http::HeaderName>()
+                .expect("header name"),
             HeaderValue::from_static("iv-value"),
         );
 
@@ -1967,12 +2117,10 @@ mod tests {
         }
     }
 
-    /// A client PUT must not materialize the replication transport names as
-    /// bare stored user-metadata keys: the outbound replication header
-    /// builder forwards user metadata verbatim on a server-authorized
-    /// request, so a bare `x-rustfs-source-replication-*-timestamp` key would
-    /// deliver an attacker-chosen value into the replica's trusted internal
-    /// LWW state (for a tagless object nothing later overwrites it).
+    /// A client PUT must not materialize replication transport or storage
+    /// vendor names as bare stored user-metadata keys: outbound replication
+    /// forwards bare vendor keys verbatim on a server-authorized request, and
+    /// storage-layer helpers inspect bare replication keys in `user_defined`.
     #[test]
     fn test_replication_transport_names_cannot_be_forged_via_user_metadata() {
         let mut headers = HeaderMap::new();
@@ -1981,6 +2129,12 @@ mod tests {
             "x-amz-meta-x-minio-source-replication-legalhold-timestamp",
             "x-rustfs-meta-x-rustfs-source-replication-retention-timestamp",
             "x-amz-meta-x-rustfs-source-mtime",
+            "x-amz-meta-x-rustfs-replication-ssec-crc",
+            "x-minio-meta-x-minio-replication-ssec-crc",
+            "x-amz-meta-x-rustfs-replication-ssec-original-size",
+            "x-amz-meta-x-rustfs-replication-compression",
+            "x-amz-meta-x-minio-replication-compression-actual-size",
+            "x-rustfs-meta-x-rustfs-multipart-checksum",
         ] {
             headers.insert(
                 http::header::HeaderName::from_static(name),
@@ -1995,19 +2149,60 @@ mod tests {
             "x-minio-source-replication-legalhold-timestamp",
             "x-rustfs-source-replication-retention-timestamp",
             "x-rustfs-source-mtime",
+            "x-rustfs-replication-ssec-crc",
+            "x-minio-replication-ssec-crc",
+            "x-rustfs-replication-ssec-original-size",
+            "x-rustfs-replication-compression",
+            "x-minio-replication-compression-actual-size",
+            "x-rustfs-multipart-checksum",
         ] {
             assert!(
                 !metadata.contains_key(forged),
                 "{forged} must not be storable as a bare user-metadata key"
             );
+            assert_eq!(
+                metadata.get(&format!("x-amz-meta-{forged}")).map(String::as_str),
+                Some("2026-01-02T03:04:05Z"),
+                "{forged} must remain namespaced under x-amz-meta-"
+            );
         }
-        // The values survive, namespaced back under the user-metadata prefix.
-        assert_eq!(
-            metadata
-                .get("x-amz-meta-x-rustfs-source-replication-tagging-timestamp")
-                .map(String::as_str),
-            Some("2026-01-02T03:04:05Z")
-        );
+
+        // Namespaced keys still round-trip back to the client under their original names.
+        let filtered = filter_object_metadata(&metadata).expect("user metadata should round-trip");
+        for original in [
+            "x-rustfs-replication-ssec-crc",
+            "x-rustfs-replication-ssec-original-size",
+            "x-rustfs-replication-compression",
+        ] {
+            assert_eq!(
+                filtered.get(original).map(String::as_str),
+                Some("2026-01-02T03:04:05Z"),
+                "{original} must round-trip in client-visible metadata"
+            );
+        }
+
+        // CopyObject REPLACE / DTO metadata path applies the same case-insensitive namespacing.
+        let mut copied = HashMap::from([
+            ("X-Rustfs-Replication-Ssec-Crc".to_string(), "forged-crc".to_string()),
+            ("X-Rustfs-Replication-Ssec-Original-Size".to_string(), "777".to_string()),
+            ("X-Rustfs-Replication-Compression".to_string(), "zstd".to_string()),
+            ("x-minio-replication-ssec-crc".to_string(), "forged-minio-crc".to_string()),
+            ("department".to_string(), "finance".to_string()),
+        ]);
+        namespace_reserved_user_metadata(&mut copied);
+        for bare in [
+            "X-Rustfs-Replication-Ssec-Crc",
+            "X-Rustfs-Replication-Ssec-Original-Size",
+            "X-Rustfs-Replication-Compression",
+            "x-minio-replication-ssec-crc",
+        ] {
+            assert!(!copied.contains_key(bare), "{bare} must not remain bare");
+            assert!(
+                copied.contains_key(&format!("x-amz-meta-{bare}")),
+                "{bare} must be namespaced under x-amz-meta-"
+            );
+        }
+        assert_eq!(user_metadata(&copied, "department").as_deref(), Some("finance"));
     }
 
     #[test]
@@ -2258,10 +2453,8 @@ mod tests {
         assert_eq!(metadata.get("content-type"), Some(&"application/json".to_string()));
         assert!(metadata.contains_key("cache-control"));
         assert_eq!(metadata.get("cache-control"), Some(&"no-cache".to_string()));
-        assert!(metadata.contains_key("custom"));
-        assert_eq!(metadata.get("custom"), Some(&"custom-value".to_string()));
-        assert!(metadata.contains_key("internal"));
-        assert_eq!(metadata.get("internal"), Some(&"internal-value".to_string()));
+        assert_eq!(user_metadata(&metadata, "custom").as_deref(), Some("custom-value"));
+        assert_eq!(user_metadata(&metadata, "internal").as_deref(), Some("internal-value"));
     }
 
     #[test]
@@ -2274,9 +2467,35 @@ mod tests {
         let mut metadata = HashMap::new();
         extract_metadata_from_mime(&headers, &mut metadata);
 
-        assert_eq!(metadata.get("user-id"), Some(&"12345".to_string()));
-        assert_eq!(metadata.get("project"), Some(&"test-project".to_string()));
-        assert!(!metadata.contains_key(""));
+        assert_eq!(user_metadata(&metadata, "user-id").as_deref(), Some("12345"));
+        assert_eq!(user_metadata(&metadata, "project").as_deref(), Some("test-project"));
+        assert_eq!(metadata.len(), 3, "the empty key is not stored beside the two keys and the content type");
+    }
+
+    #[test]
+    fn user_metadata_encoded_words_are_stored_as_text() {
+        let mut headers = HeaderMap::new();
+        let words = HeaderValue::from_static("=?UTF-8?B?5Lit?=   =?UTF-8?B?5paH?=");
+        headers.insert("x-amz-meta-caption", words.clone());
+        headers.insert("x-minio-meta-alias", words);
+        headers.insert("x-amz-meta-literal", HeaderValue::from_static("=?UTF-8?Q?=3D=3FUTF-8=3FB=3F5Lit=3F=3D?="));
+        headers.insert("x-amz-meta-plain", HeaderValue::from_static("ordinary text"));
+        headers.insert("x-amz-meta-old", HeaderValue::from_static("=?malformed"));
+        // The typed request metadata reaches storage through the same namespacing step.
+        let mut metadata = HashMap::from([("caption".to_owned(), "中文".to_owned())]);
+        namespace_reserved_user_metadata(&mut metadata);
+        extract_metadata_from_mime(&headers, &mut metadata);
+
+        assert_eq!(user_metadata(&metadata, "caption").as_deref(), Some("中文"));
+        assert_eq!(user_metadata(&metadata, "literal").as_deref(), Some("=?UTF-8?B?5Lit?="));
+        assert_eq!(user_metadata(&metadata, "alias").as_deref(), Some("=?UTF-8?B?5Lit?=   =?UTF-8?B?5paH?="));
+        assert_eq!(user_metadata(&metadata, "plain").as_deref(), Some("ordinary text"));
+        assert_eq!(user_metadata(&metadata, "old").as_deref(), Some("=?malformed"));
+        assert_eq!(
+            metadata.len(),
+            6,
+            "the raw header overlays the typed caption instead of adding a second key"
+        );
     }
 
     #[test]
@@ -2288,8 +2507,8 @@ mod tests {
         let mut metadata = HashMap::new();
         extract_metadata_from_mime(&headers, &mut metadata);
 
-        assert_eq!(metadata.get("internal-id"), Some(&"67890".to_string()));
-        assert_eq!(metadata.get("category"), Some(&"documents".to_string()));
+        assert_eq!(user_metadata(&metadata, "internal-id").as_deref(), Some("67890"));
+        assert_eq!(user_metadata(&metadata, "category").as_deref(), Some("documents"));
     }
 
     #[test]
@@ -2302,9 +2521,9 @@ mod tests {
         let mut metadata = HashMap::new();
         extract_metadata_from_mime(&headers, &mut metadata);
 
-        assert_eq!(metadata.get("origin"), Some(&"gateway".to_string()));
-        assert_eq!(metadata.get("source-id"), Some(&"abc123".to_string()));
-        assert!(!metadata.contains_key(""));
+        assert_eq!(user_metadata(&metadata, "origin").as_deref(), Some("gateway"));
+        assert_eq!(user_metadata(&metadata, "source-id").as_deref(), Some("abc123"));
+        assert_eq!(metadata.len(), 3, "the empty key is not stored beside the two keys and the content type");
     }
 
     #[test]
@@ -2406,8 +2625,8 @@ mod tests {
         let mut metadata = HashMap::new();
         extract_metadata_from_mime(&headers, &mut metadata);
 
-        assert_eq!(metadata.get("chinese"), Some(&"test-value".to_string()));
-        assert_eq!(metadata.get("emoji"), Some(&"🚀".to_string()));
+        assert_eq!(user_metadata(&metadata, "chinese").as_deref(), Some("test-value"));
+        assert_eq!(user_metadata(&metadata, "emoji").as_deref(), Some("🚀"));
     }
 
     #[test]
@@ -2473,9 +2692,9 @@ mod tests {
         let metadata = extract_metadata(&headers);
 
         assert_eq!(metadata.get("content-type"), Some(&"application/xml".to_string()));
-        assert_eq!(metadata.get("version"), Some(&"1.0".to_string()));
-        assert_eq!(metadata.get("source"), Some(&"upload".to_string()));
-        assert_eq!(metadata.get("origin"), Some(&"replication".to_string()));
+        assert_eq!(user_metadata(&metadata, "version").as_deref(), Some("1.0"));
+        assert_eq!(user_metadata(&metadata, "source").as_deref(), Some("upload"));
+        assert_eq!(user_metadata(&metadata, "origin").as_deref(), Some("replication"));
         assert_eq!(metadata.get("cache-control"), Some(&"public".to_string()));
         assert!(!metadata.contains_key("authorization"));
     }
@@ -2574,6 +2793,21 @@ mod tests {
         assert_eq!(filtered.get("custom-key"), Some(&"custom-value".to_string()));
     }
 
+    /// An empty Object Lock mode or retain-until date is never handed back as
+    /// user metadata, whatever its casing; an empty user value is.
+    #[test]
+    fn empty_object_lock_values_are_not_user_metadata() {
+        for key in [
+            "x-amz-object-lock-mode",
+            "X-Amz-Object-Lock-Mode",
+            "x-amz-object-lock-retain-until-date",
+            "X-AMZ-OBJECT-LOCK-RETAIN-UNTIL-DATE",
+        ] {
+            assert!(should_skip_object_metadata_key(key, "", &[]), "{key:?} must be skipped");
+        }
+        assert!(!should_skip_object_metadata_key("object-lock-mode", "", &[]));
+    }
+
     /// Guards the switch to `rustfs_utils::http::starts_with_ignore_ascii_case`:
     /// a mixed-case internal key must still be classified as internal (never passed
     /// through as user metadata), and a key shorter than the prefix must still fall
@@ -2614,6 +2848,17 @@ mod tests {
                 !should_skip_object_metadata_key(key, "value", NO_EXCLUSIONS),
                 "{key:?} is shorter than any internal prefix and must not be skipped"
             );
+        }
+        // The write side reserves the full `x-rustfs-` / `x-minio-` vendor
+        // namespaces, so truncated internal prefixes remain namespaced under
+        // `x-amz-meta-`; only keys outside those namespaces stay bare.
+        for key in ["x-rustfs-interna", "x-minio-interna", short_encryption_prefix] {
+            assert!(
+                is_reserved_user_metadata_key(key),
+                "{key:?} is in a vendor namespace and must stay reserved"
+            );
+        }
+        for key in ["", "x", "x-am", "x-rustfs", "x-minio"] {
             assert!(!is_reserved_user_metadata_key(key), "{key:?} must not be treated as reserved");
         }
 
@@ -2623,6 +2868,53 @@ mod tests {
         ]);
         let filtered = filter_object_metadata(&metadata).expect("user metadata should remain");
         assert_eq!(filtered, HashMap::from([("x-rustfs-interna".to_string(), "user-value".to_string())]));
+    }
+
+    /// The stored key is the build's on-disk contract; the key a client reads
+    /// back is the same in every build.
+    #[test]
+    fn user_metadata_is_stored_under_the_key_the_build_interoperates_with() {
+        let stored_key = if cfg!(feature = "m-compatible") {
+            // MinIO answers a stored key without the prefix as a plain header
+            // named after it, never as `x-amz-meta-*`.
+            "x-amz-meta-purpose"
+        } else {
+            "purpose"
+        };
+
+        let mut typed = HashMap::from([("purpose".to_owned(), "compat".to_owned())]);
+        namespace_reserved_user_metadata(&mut typed);
+        assert_eq!(typed, HashMap::from([(stored_key.to_owned(), "compat".to_owned())]));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-meta-purpose", HeaderValue::from_static("compat"));
+        let mut from_headers = typed.clone();
+        extract_metadata_from_mime(&headers, &mut from_headers);
+        assert_eq!(from_headers.get(stored_key).map(String::as_str), Some("compat"));
+        assert_eq!(
+            from_headers.keys().filter(|key| key.ends_with("purpose")).count(),
+            1,
+            "the typed input and the raw header land on one stored key"
+        );
+
+        let mut unclassified = HashMap::new();
+        preserve_unclassified_user_metadata(&mut unclassified, "purpose", "compat");
+        assert_eq!(unclassified, HashMap::from([(stored_key.to_owned(), "compat".to_owned())]));
+
+        assert_eq!(
+            filter_object_metadata(&from_headers),
+            Some(HashMap::from([("purpose".to_owned(), "compat".to_owned())]))
+        );
+
+        // Namespaced, an `internal-*` key would sit in the legacy internal
+        // namespace the read side hides, so every build stores it bare: reading
+        // back what was just written comes before being visible to MinIO.
+        for key in ["internal-id", "Internal-Id"] {
+            let mut internal = HashMap::from([(key.to_owned(), "67890".to_owned())]);
+            namespace_reserved_user_metadata(&mut internal);
+            assert_eq!(internal, HashMap::from([(key.to_owned(), "67890".to_owned())]));
+            assert_eq!(user_metadata(&internal, key).as_deref(), Some("67890"));
+        }
     }
 
     #[test]
@@ -2934,8 +3226,8 @@ mod tests {
 
     /// Pin that the source-proxy-request transport family cannot be
     /// materialized as bare stored metadata via an `x-*-meta-` disguise: the
-    /// reserved-key namespacing (`x-rustfs-source-` / `x-minio-source-`
-    /// prefixes in `is_reserved_user_metadata_key`) must keep covering it.
+    /// reserved-key namespacing (`x-rustfs-` / `x-minio-` prefixes in
+    /// `is_reserved_user_metadata_key`) must keep covering it.
     #[test]
     fn test_source_proxy_request_family_is_reserved_user_metadata() {
         let mut headers = HeaderMap::new();
@@ -3025,6 +3317,47 @@ mod tests {
 
         let query = format!("{PRESIGNED_QUERY}&x-amz-content-sha256=UNSIGNED-PAYLOAD");
         assert_eq!(super::get_content_sha256_with_query(&headers, Some(&query)), None);
+
+        let presigned_v4a = "X-Amz-Algorithm=AWS4-ECDSA-P256-SHA256&X-Amz-Region-Set=*&X-Amz-Credential=ak%2F20260916%2Fs3%2Faws4_request&X-Amz-Signature=deadbeef";
+        let v4a_query = format!("{presigned_v4a}&x-amz-content-sha256={PAYLOAD_SHA256}");
+        assert_eq!(
+            super::get_content_sha256_with_query(&headers, Some(&v4a_query)),
+            Some(PAYLOAD_SHA256.to_string())
+        );
+        let v4a_unsigned = format!("{presigned_v4a}&x-amz-content-sha256=UNSIGNED-PAYLOAD");
+        assert_eq!(super::get_content_sha256_with_query(&headers, Some(&v4a_unsigned)), None);
+    }
+
+    #[test]
+    fn presigned_request_query_digest_survives_unsigned_headers_and_percent_encoded_param_name() {
+        let sigv4 = "AWS4-HMAC-SHA256 Credential=x/20260916/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00";
+        let queries = [
+            format!("{PRESIGNED_QUERY}&X-Amz-Content-Sha256={PAYLOAD_SHA256}"),
+            format!("{PRESIGNED_QUERY}&X-Amz-Content-Sh%61256={PAYLOAD_SHA256}"),
+            format!("{PRESIGNED_QUERY}&%58-Amz-Content-Sha256={PAYLOAD_SHA256}"),
+        ];
+        let unsigned: [&[(&str, &str)]; 7] = [
+            &[],
+            &[("awsaccesskeyid", "x")],
+            &[("x-amz-credential", "")],
+            &[("authorization", "AWS x")],
+            &[("authorization", "AWS ak:signature"), ("authorization", "AWS ak:signature")],
+            &[("authorization", sigv4), ("authorization", sigv4)],
+            &[("content-type", "multipart/form-data; boundary=boundary")],
+        ];
+        for query in &queries {
+            for pairs in unsigned {
+                let mut headers = HeaderMap::new();
+                for (name, value) in pairs {
+                    headers.append(*name, HeaderValue::from_static(value));
+                }
+                assert_eq!(
+                    super::get_content_sha256_with_query(&headers, Some(query)),
+                    Some(PAYLOAD_SHA256.to_string()),
+                    "query={query} headers={pairs:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3032,5 +3365,42 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-amz-content-sha256", HeaderValue::from_static(PAYLOAD_SHA256));
         assert_eq!(super::get_content_sha256_with_query(&headers, None), None);
+    }
+
+    #[test]
+    fn test_normalize_trimmed_version_id_and_ascii_suffix_matching() {
+        assert_eq!(super::normalize_trimmed_version_id("b", "k", None, false).unwrap(), None);
+        assert_eq!(
+            super::normalize_trimmed_version_id("b", "k", Some("  NuLl  ".to_owned()), false)
+                .unwrap()
+                .as_deref(),
+            Some(super::NIL_UUID_STR)
+        );
+        let valid_uuid = Uuid::new_v4().to_string();
+        assert_eq!(
+            super::normalize_trimmed_version_id("b", "k", Some(valid_uuid.clone()), false)
+                .unwrap()
+                .as_deref(),
+            Some(valid_uuid.as_str())
+        );
+        assert_eq!(
+            super::normalize_trimmed_version_id("b", "k", Some(format!("  {valid_uuid} \t")), false)
+                .unwrap()
+                .as_deref(),
+            Some(valid_uuid.as_str())
+        );
+        match super::normalize_trimmed_version_id("b", "k", Some("  bad-version  ".to_owned()), false) {
+            Err(StorageError::InvalidVersionID(bucket, object, version)) => {
+                assert_eq!(bucket, "b");
+                assert_eq!(object, "k");
+                assert_eq!(version, "bad-version");
+            }
+            other => panic!("expected InvalidVersionID, got {other:?}"),
+        }
+        assert!(super::normalize_trimmed_version_id("b", "k", Some(String::new()), false).is_err());
+
+        assert!(!super::ends_with_ignore_ascii_case("a.par", ".parquet"));
+        assert!(super::ends_with_ignore_ascii_case("données/table.PARQUET", ".parquet"));
+        assert!(!super::ends_with_ignore_ascii_case("données/table.txt", ".parquet"));
     }
 }

@@ -15,6 +15,7 @@
 pub mod account;
 pub(crate) mod account_audit;
 pub mod account_info;
+pub mod account_permissions;
 pub mod audit;
 mod audit_runtime_config;
 pub mod batch_job;
@@ -24,6 +25,7 @@ pub mod cluster_snapshot;
 pub mod config_admin;
 pub mod diagnostics;
 pub mod durability;
+pub mod etag;
 pub mod event;
 pub mod extensions;
 pub mod gateway_key_inventory;
@@ -64,6 +66,7 @@ pub mod quota;
 pub mod realtime;
 pub mod rebalance;
 pub mod replication;
+pub(crate) mod s3_extension;
 pub mod scanner;
 pub mod service_account;
 pub mod site_replication;
@@ -256,7 +259,7 @@ mod tests {
     }
 
     // Note: Testing the actual async handler implementations requires:
-    // 1. S3Request setup with proper headers, URI, and credentials
+    // 1. Owned admin request setup with proper headers, URI, and credentials
     // 2. Global object store initialization
     // 3. IAM system initialization
     // 4. Mock or real backend services

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(in crate::disk) use self::commit::LocalRenamePreflightRejection;
 #[cfg(test)]
 #[path = "local/read_path_tests.rs"]
 mod read_path_tests;
@@ -22,6 +21,7 @@ use self::commit::lock_rename_commit_directories;
 
 mod commit;
 pub(super) mod delete_recovery;
+mod delete_reserve;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
 mod fd_cache_tests;
@@ -77,10 +77,10 @@ use crate::disk::{
     format::FormatV3,
     fs::{
         O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY, access, cached_access, invalidate_bucket_cache, lstat, lstat_std,
-        remove, remove_all_std, remove_std, rename,
+        remove_all_std, remove_std, rename,
     },
     is_quota_mutation_fence_path, os,
-    os::{check_path_length, is_dir_not_empty_error, is_empty_dir, is_root_disk, rename_all, rename_all_ignore_missing_source},
+    os::{check_path_length, is_dir_not_empty_error, is_empty_dir, is_root_disk, rename_all_ignore_missing_source},
     quota_mutation_fence_path,
 };
 use crate::erasure::coding::{self, bitrot_verify};
@@ -319,25 +319,72 @@ fn read_all_data_std(
     Ok((bytes, modtime))
 }
 
-fn read_metadata_only_std(opened: std::io::Result<std::fs::File>) -> Result<(Vec<u8>, Option<OffsetDateTime>)> {
-    let mut f = opened.map_err(to_file_error)?;
+fn read_metadata_only_from_reader<R: std::io::Read>(
+    reader: &mut R,
+    size_fn: impl FnOnce(&mut R) -> Result<usize>,
+) -> Result<Vec<u8>> {
+    let mut initial_buf = [0u8; LISTING_META_INITIAL_READ_BYTES];
+    let mut n = 0;
+    let mut reached_eof = false;
 
-    let meta = f.metadata().map_err(to_file_error)?;
-
-    if meta.is_dir() {
-        return Err(Error::FileNotFound);
+    while n < LISTING_META_INITIAL_READ_BYTES {
+        match std::io::Read::read(reader, &mut initial_buf[n..]) {
+            Ok(0) => {
+                reached_eof = true;
+                break;
+            }
+            Ok(read_bytes) => {
+                n += read_bytes;
+                if let Ok((tmp_buf, 1, minor @ 1..=3)) = FileMeta::check_xl2_v1(&initial_buf[..n])
+                    && let Ok((sz, rest)) = FileMeta::read_bytes_header(tmp_buf)
+                {
+                    let header_len = n - rest.len();
+                    let crc_len = if minor >= 2 { 5 } else { 0 };
+                    if let Some(want) = (sz as usize).checked_add(header_len).and_then(|v| v.checked_add(crc_len))
+                        && want <= n
+                    {
+                        return Ok(initial_buf[..want].to_vec());
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            #[cfg(unix)]
+            Err(err) if err.raw_os_error() == Some(libc::EISDIR) => {
+                return Err(Error::FileNotFound);
+            }
+            Err(err) => {
+                if err.kind() == ErrorKind::IsADirectory {
+                    return Err(Error::FileNotFound);
+                }
+                return Err(Error::from(rustfs_filemeta::Error::from(err)));
+            }
+        }
     }
 
-    let size = usize::try_from(meta.len()).map_err(Error::other)?;
+    if reached_eof {
+        let mut cursor = std::io::Cursor::new(&initial_buf[..n]);
+        return Ok(read_xl_meta_no_data_sync(&mut cursor, n)?);
+    }
 
-    let data = read_xl_meta_no_data_sync(&mut f, size)?;
+    let size = size_fn(reader)?;
+    let mut chained = std::io::Read::chain(std::io::Cursor::new(&initial_buf[..n]), reader);
+    Ok(read_xl_meta_no_data_sync(&mut chained, size)?)
+}
 
-    let modtime = match meta.modified() {
-        Ok(md) => Some(OffsetDateTime::from(md)),
-        Err(_) => None,
-    };
-
-    Ok((data, modtime))
+fn read_metadata_only_std(opened: std::io::Result<std::fs::File>) -> Result<(Vec<u8>, Option<OffsetDateTime>)> {
+    let mut f = opened.map_err(to_file_error)?;
+    let res = read_metadata_only_from_reader(&mut f, |file| {
+        let meta = file.metadata().map_err(to_file_error)?;
+        if meta.is_dir() {
+            return Err(Error::FileNotFound);
+        }
+        usize::try_from(meta.len()).map_err(Error::other)
+    });
+    #[cfg(not(unix))]
+    if res.is_err() && f.metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(Error::FileNotFound);
+    }
+    Ok((res?, None))
 }
 
 /// Reads the `xl.meta` header/metadata envelope and 5-byte CRC for directory
@@ -559,16 +606,318 @@ fn remove_dir_all_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn snapshot_part_transaction_file(src: &Path, backup: &Path, absent: &Path) -> std::io::Result<bool> {
+#[expect(clippy::too_many_arguments)]
+fn snapshot_part_transaction_file(
+    src: &Path,
+    src_parent_fd: Option<&std::fs::File>,
+    backup: &Path,
+    txn_dir_fd: Option<&std::fs::File>,
+    backup_name: &str,
+    absent: &Path,
+    absent_name: &str,
+    link_absent_from: Option<(&str, &Path)>,
+) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    if let (Some(p_fd), Some(d_fd), Some(src_name)) = (src_parent_fd, txn_dir_fd, src.file_name().and_then(|n| n.to_str())) {
+        use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, statat};
+        return match statat(p_fd, src_name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from) {
+            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => linkat(p_fd, src_name, d_fd, backup_name, AtFlags::empty())
+                .map(|()| true)
+                .map_err(std::io::Error::from),
+            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK => {
+                Err(std::io::Error::new(ErrorKind::InvalidInput, "multipart transaction source is a symlink"))
+            }
+            Ok(_) => Err(std::io::Error::new(ErrorKind::InvalidData, "multipart transaction source is not a file")),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if let Some((from_name, _)) = link_absent_from
+                    && linkat(d_fd, from_name, d_fd, absent_name, AtFlags::empty()).is_ok()
+                {
+                    return Ok(false);
+                }
+                openat(
+                    d_fd,
+                    absent_name,
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o666),
+                )
+                .map(|_| false)
+                .map_err(std::io::Error::from)
+            }
+            Err(err) => Err(err),
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = (src_parent_fd, txn_dir_fd, backup_name, absent_name);
     match std::fs::symlink_metadata(src) {
         Ok(metadata) if metadata.is_file() => std::fs::hard_link(src, backup).map(|()| true),
         Ok(metadata) if metadata.file_type().is_symlink() => {
             Err(std::io::Error::new(ErrorKind::InvalidInput, "multipart transaction source is a symlink"))
         }
         Ok(_) => Err(std::io::Error::new(ErrorKind::InvalidData, "multipart transaction source is not a file")),
-        Err(err) if err.kind() == ErrorKind::NotFound => std::fs::write(absent, []).map(|()| false),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some((_, from_path)) = link_absent_from
+                && std::fs::hard_link(from_path, absent).is_ok()
+            {
+                return Ok(false);
+            }
+            std::fs::write(absent, []).map(|()| false)
+        }
         Err(err) => Err(err),
     }
+}
+
+#[cfg(unix)]
+fn open_dir_fd(path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(std::io::Error::from)
+}
+
+#[cfg(target_os = "linux")]
+fn open_part_dir_fd(publication_root: &os::PublicationRoot, path: &Path) -> std::io::Result<std::fs::File> {
+    publication_root.open_directory(path)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_part_dir_fd(_publication_root: &os::PublicationRoot, _path: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::from(ErrorKind::Unsupported))
+}
+
+#[cfg(unix)]
+fn create_and_open_part_dir_fd(publication_root: &os::PublicationRoot, path: &Path) -> std::io::Result<std::fs::File> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::from(ErrorKind::NotFound));
+    };
+    let parent_fd = open_part_dir_fd(publication_root, parent)?;
+    os::record_native_publication(path);
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    match mkdirat(&parent_fd, name, Mode::RWXU | Mode::RWXG | Mode::RWXO) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(mkdir_err) => return Err(std::io::Error::from(mkdir_err)),
+    }
+    openat(
+        &parent_fd,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(std::io::Error::from)
+}
+
+#[cfg(unix)]
+fn mkdir_and_open_part_txn_dir(
+    parent_fd: Option<&std::fs::File>,
+    dir_name: &str,
+    dir_path: &Path,
+) -> std::io::Result<Option<Arc<std::fs::File>>> {
+    if let Some(p_fd) = parent_fd {
+        use rustix::fs::{Mode, OFlags, mkdirat, openat};
+        mkdirat(p_fd, dir_name, Mode::from_raw_mode(0o777)).map_err(std::io::Error::from)?;
+        let fd = openat(
+            p_fd,
+            dir_name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()
+        .map(std::fs::File::from)
+        .map(Arc::new);
+        return Ok(fd);
+    }
+    std::fs::create_dir(dir_path)?;
+    Ok(open_dir_fd(dir_path).ok().map(Arc::new))
+}
+
+#[cfg(not(unix))]
+fn mkdir_and_open_part_txn_dir(
+    _parent_fd: Option<&std::fs::File>,
+    _dir_name: &str,
+    dir_path: &Path,
+) -> std::io::Result<Option<Arc<std::fs::File>>> {
+    std::fs::create_dir(dir_path)?;
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn link_in_same_dir_fd(
+    dir_fd: Option<&std::fs::File>,
+    src_name: &str,
+    src_fallback: &Path,
+    dst_name: &str,
+    dst_fallback: &Path,
+) -> std::io::Result<()> {
+    if let Some(d_fd) = dir_fd {
+        return rustix::fs::linkat(d_fd, src_name, d_fd, dst_name, rustix::fs::AtFlags::empty()).map_err(std::io::Error::from);
+    }
+    std::fs::hard_link(src_fallback, dst_fallback)
+}
+
+#[cfg(not(unix))]
+fn link_in_same_dir_fd(
+    _dir_fd: Option<&std::fs::File>,
+    _src_name: &str,
+    src_fallback: &Path,
+    _dst_name: &str,
+    dst_fallback: &Path,
+) -> std::io::Result<()> {
+    std::fs::hard_link(src_fallback, dst_fallback)
+}
+
+#[cfg(unix)]
+fn create_new_in_dir_fd(dir_fd: Option<&std::fs::File>, name: &str, fallback_path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(d_fd) = dir_fd {
+        use rustix::fs::{Mode, OFlags, openat};
+        let fd = openat(
+            d_fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map_err(std::io::Error::from)?;
+        return Ok(std::fs::File::from(fd));
+    }
+    std::fs::OpenOptions::new().create_new(true).write(true).open(fallback_path)
+}
+
+#[cfg(not(unix))]
+fn create_new_in_dir_fd(_dir_fd: Option<&std::fs::File>, _name: &str, fallback_path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().create_new(true).write(true).open(fallback_path)
+}
+
+#[cfg(unix)]
+fn rename_in_same_dir_fd(
+    parent_fd: Option<&std::fs::File>,
+    src_name: Option<&str>,
+    src_fallback: &Path,
+    dst_name: Option<&str>,
+    dst_fallback: &Path,
+) -> std::io::Result<()> {
+    if let (Some(p_fd), Some(s_name), Some(d_name)) = (parent_fd, src_name, dst_name) {
+        return rustix::fs::renameat(p_fd, s_name, p_fd, d_name).map_err(std::io::Error::from);
+    }
+    std::fs::rename(src_fallback, dst_fallback)
+}
+
+#[cfg(not(unix))]
+fn rename_in_same_dir_fd(
+    _parent_fd: Option<&std::fs::File>,
+    _src_name: Option<&str>,
+    src_fallback: &Path,
+    _dst_name: Option<&str>,
+    dst_fallback: &Path,
+) -> std::io::Result<()> {
+    std::fs::rename(src_fallback, dst_fallback)
+}
+
+#[cfg(unix)]
+fn part_txn_files_ready_with_stamp(
+    txn_dir_fd: Option<&std::fs::File>,
+    publish_meta_path: &Path,
+    transaction_meta_path: &Path,
+    expected_len: u64,
+) -> Option<Option<multipart_source_state::FileStamp>> {
+    if let Some(d_fd) = txn_dir_fd {
+        use rustix::fs::{AtFlags, statat};
+        let pub_st = statat(d_fd, PART_TRANSACTION_PUBLISH_META, AtFlags::SYMLINK_NOFOLLOW)
+            .ok()
+            .filter(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG)?;
+        let new_ok = statat(d_fd, PART_TRANSACTION_NEW_META, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size as u64 == expected_len);
+        return new_ok.then(|| multipart_source_state::FileStamp::from_stat(&pub_st));
+    }
+    (publish_meta_path.is_file()
+        && std::fs::metadata(transaction_meta_path).is_ok_and(|m| m.is_file() && m.len() == expected_len))
+    .then_some(None)
+}
+
+#[cfg(not(unix))]
+fn part_txn_files_ready_with_stamp(
+    _txn_dir_fd: Option<&std::fs::File>,
+    publish_meta_path: &Path,
+    transaction_meta_path: &Path,
+    expected_len: u64,
+) -> Option<Option<multipart_source_state::FileStamp>> {
+    (publish_meta_path.is_file()
+        && std::fs::metadata(transaction_meta_path).is_ok_and(|m| m.is_file() && m.len() == expected_len))
+    .then_some(None)
+}
+
+#[cfg(test)]
+fn part_txn_files_ready(
+    txn_dir_fd: Option<&std::fs::File>,
+    publish_meta_path: &Path,
+    transaction_meta_path: &Path,
+    expected_len: u64,
+) -> bool {
+    part_txn_files_ready_with_stamp(txn_dir_fd, publish_meta_path, transaction_meta_path, expected_len).is_some()
+}
+
+#[cfg(unix)]
+fn check_part_txn_dir_in_parent_fd(
+    parent_fd: Option<&std::fs::File>,
+    dir_name: Option<&str>,
+    fallback_path: &Path,
+) -> std::io::Result<Result<bool>> {
+    if let (Some(p_fd), Some(name)) = (parent_fd, dir_name) {
+        return match rustix::fs::statat(p_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from) {
+            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR => Ok(Ok(true)),
+            Ok(_) => Ok(Err(DiskError::FileCorrupt)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Ok(false)),
+            Err(err) => Ok(Err(to_file_error(err).into())),
+        };
+    }
+    match std::fs::symlink_metadata(fallback_path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Ok(true)),
+        Ok(_) => Ok(Err(DiskError::FileCorrupt)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Ok(false)),
+        Err(err) => Ok(Err(to_file_error(err).into())),
+    }
+}
+
+#[cfg(not(unix))]
+fn check_part_txn_dir_in_parent_fd(
+    _parent_fd: Option<&std::fs::File>,
+    _dir_name: Option<&str>,
+    fallback_path: &Path,
+) -> std::io::Result<Result<bool>> {
+    match std::fs::symlink_metadata(fallback_path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Ok(true)),
+        Ok(_) => Ok(Err(DiskError::FileCorrupt)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Ok(false)),
+        Err(err) => Ok(Err(to_file_error(err).into())),
+    }
+}
+
+#[cfg(unix)]
+fn unlink_in_dir_fd(dir_fd: Option<&std::fs::File>, name: &str, fallback_path: &Path) -> std::io::Result<()> {
+    if let Some(d_fd) = dir_fd {
+        return rustix::fs::unlinkat(d_fd, name, rustix::fs::AtFlags::empty()).map_err(std::io::Error::from);
+    }
+    std::fs::remove_file(fallback_path)
+}
+
+#[cfg(not(unix))]
+fn unlink_in_dir_fd(_dir_fd: Option<&std::fs::File>, _name: &str, fallback_path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(fallback_path)
+}
+
+#[cfg(unix)]
+fn rmdir_in_dir_fd(dir_fd: Option<&std::fs::File>, name: &str, fallback_path: &Path) -> std::io::Result<()> {
+    if let Some(d_fd) = dir_fd {
+        return rustix::fs::unlinkat(d_fd, name, rustix::fs::AtFlags::REMOVEDIR).map_err(std::io::Error::from);
+    }
+    std::fs::remove_dir(fallback_path)
+}
+
+#[cfg(not(unix))]
+fn rmdir_in_dir_fd(_dir_fd: Option<&std::fs::File>, _name: &str, fallback_path: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir(fallback_path)
 }
 
 struct PreparedPartTxnReceipt {
@@ -579,8 +928,15 @@ struct PreparedPartTxnReceipt {
     dst_meta_path: PathBuf,
     transaction_path: PathBuf,
     meta: Bytes,
+    part_info: ObjectPartInfo,
     had_old_data: bool,
     had_old_meta: bool,
+    admission: Option<multipart_staging::MultipartSourceAdmission>,
+    upload_lock: Option<multipart_staging::UploadLockHandle>,
+    txn_namespace_lock: os::NamespaceMutationLockHandle,
+    src_parent_fd: Option<Arc<std::fs::File>>,
+    txn_dir_fd: Option<Arc<std::fs::File>>,
+    txn_parent_fd: Option<Arc<std::fs::File>>,
 }
 
 struct PublishedPartTxnReceipt {
@@ -589,6 +945,11 @@ struct PublishedPartTxnReceipt {
     transaction_path: PathBuf,
     had_old_data: bool,
     had_old_meta: bool,
+    admission: Option<multipart_staging::MultipartSourceAdmission>,
+    upload_lock: Option<multipart_staging::UploadLockHandle>,
+    txn_namespace_lock: os::NamespaceMutationLockHandle,
+    txn_dir_fd: Option<Arc<std::fs::File>>,
+    txn_parent_fd: Option<Arc<std::fs::File>>,
 }
 
 const PART_TXN_RECEIPTS_PER_SHARD: usize = 64;
@@ -615,6 +976,13 @@ fn take_published_part_txn_receipt(transaction_path: &Path) -> Option<PublishedP
     PUBLISHED_PART_TXN_RECEIPTS.remove(transaction_path)
 }
 
+fn clear_part_txn_receipts_under(io_root: &Path, root: &Path) {
+    for prefix in [io_root, root] {
+        PREPARED_PART_TXN_RECEIPTS.retain_outside_prefix(prefix);
+        PUBLISHED_PART_TXN_RECEIPTS.retain_outside_prefix(prefix);
+    }
+}
+
 fn restore_part_transaction_file(current: &Path, backup: &Path, absent: &Path, restore: &Path) -> std::io::Result<()> {
     os::record_native_publication(current);
     match std::fs::symlink_metadata(backup) {
@@ -629,7 +997,7 @@ fn restore_part_transaction_file(current: &Path, backup: &Path, absent: &Path, r
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 async fn write_metadata_rollback_backup(object_dir: &Path, rollback_dir: Uuid, data: &[u8]) -> Result<()> {
     write_delete_rollback_file(
         object_dir.parent().unwrap_or(object_dir),
@@ -695,7 +1063,7 @@ async fn write_delete_rollback_files(
     else {
         return Ok(None);
     };
-    let sync = effective_durability(volume).syncs_commit_metadata();
+    let sync = effective_durability(volume).syncs_recovery_protocol_state();
     let staging_root = io_root.join(RUSTFS_META_TMP_BUCKET);
     let io_root = io_root.to_path_buf();
     let object_dir_buf = object_dir.to_path_buf();
@@ -950,7 +1318,7 @@ async fn restore_delete_rollback_with_namespace_owner(
                     Err(err) => return Err(to_file_error(err).into()),
                 }
             }
-            if effective_durability(volume).syncs_commit_metadata() {
+            if effective_durability(volume).syncs_recovery_protocol_state() {
                 os::fsync_dir_with_owner(&dst, namespace_owner.clone())
                     .await
                     .map_err(to_file_error)?;
@@ -1007,7 +1375,7 @@ async fn restore_delete_rollback_with_namespace_owner(
     }
     delete_recovery::restore_barrier(volume, object_dir, rollback_dir).await?;
     // Persist both sides of the restore rename before discarding its evidence.
-    if effective_durability(volume).syncs_commit_metadata() {
+    if effective_durability(volume).syncs_recovery_protocol_state() {
         os::fsync_dir_with_owner(object_dir, namespace_owner.clone())
             .await
             .map_err(to_file_error)?;
@@ -1020,7 +1388,7 @@ async fn restore_delete_rollback_with_namespace_owner(
             Err(err) => return Err(to_file_error(err).into()),
         }
     }
-    if effective_durability(volume).syncs_commit_metadata() {
+    if effective_durability(volume).syncs_recovery_protocol_state() {
         os::fsync_dir_with_owner(&rollback_path, namespace_owner.clone())
             .await
             .map_err(to_file_error)?;
@@ -1072,7 +1440,7 @@ async fn remove_version_delete_markers(
         }
         // Also sync on retry: a previous unlink may have succeeded before its
         // directory sync failed. Keep the journal until those removals persist.
-        if effective_durability(volume).syncs_commit_metadata() {
+        if effective_durability(volume).syncs_recovery_protocol_state() {
             os::fsync_dir_with_owner(&entry.path(), namespace_owner.clone())
                 .await
                 .map_err(to_file_error)?;
@@ -1723,7 +2091,7 @@ const RUSTFS_OBJECT_MMAP_READ_METHOD_DIRECT_READ_COPY: &str = "direct_read_copy"
 const ENV_RUSTFS_DRIVE_SYNC_ENABLE: &str = "RUSTFS_DRIVE_SYNC_ENABLE";
 const DEFAULT_RUSTFS_DRIVE_SYNC_ENABLE: bool = true;
 
-/// Durability tier for object data-path writes: `strict` (default) | `relaxed` | `none`.
+/// Durability tier for object data-path writes: `strict` (default) | `file-sync` | `relaxed` | `none`.
 /// See docs/operations/durability-modes.md for the power-loss guarantee matrix.
 const ENV_RUSTFS_DURABILITY_MODE: &str = "RUSTFS_DURABILITY_MODE";
 
@@ -1949,10 +2317,15 @@ pub(crate) enum DurabilityMode {
     /// Every commit point is fsynced: shard/part contents, xl.meta contents,
     /// rollback backups, and the directory entries of commit renames.
     Strict,
+    /// Payload and metadata file contents are fdatasynced, while ordinary
+    /// object commit and newly created ancestor directory entries are left to
+    /// the filesystem. Recovery protocol state retains strict barriers.
+    FileSync,
     /// Object payload bytes (erasure shard files, multipart part files) are
     /// still fdatasynced before the commit rename, but metadata commits
     /// (xl.meta contents, rollback backups, directory entries) are left to
-    /// the page cache. Aligned with MinIO's default durability posture.
+    /// the page cache. This is weaker than MinIO's default for xl.meta, which
+    /// syncs the metadata file contents but not each commit parent directory.
     Relaxed,
     /// No fsync on the object data path at all. System-critical namespaces
     /// are still pinned to `Strict`.
@@ -1967,6 +2340,7 @@ impl DurabilityMode {
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "strict" => Some(Self::Strict),
+            "file-sync" => Some(Self::FileSync),
             "relaxed" => Some(Self::Relaxed),
             "none" => Some(Self::None),
             _ => None,
@@ -1976,6 +2350,7 @@ impl DurabilityMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Strict => "strict",
+            Self::FileSync => "file-sync",
             Self::Relaxed => "relaxed",
             Self::None => "none",
             Self::LegacyOff => "legacy-off",
@@ -1985,13 +2360,55 @@ impl DurabilityMode {
     /// Whether object payload bytes (erasure shard files, multipart part
     /// files) must be fdatasynced at commit points.
     fn syncs_data_shards(self) -> bool {
-        matches!(self, Self::Strict | Self::Relaxed)
+        matches!(self, Self::Strict | Self::FileSync | Self::Relaxed)
     }
 
-    /// Whether metadata commits must be fsynced: xl.meta contents, rollback
-    /// backups, and the directory entries created by commit renames.
-    fn syncs_commit_metadata(self) -> bool {
+    /// Whether metadata file contents, including xl.meta and rollback
+    /// backups, must be fdatasynced before publication.
+    fn syncs_metadata_files(self) -> bool {
+        matches!(self, Self::Strict | Self::FileSync)
+    }
+
+    /// Whether ordinary commit rename directory entries and newly created
+    /// ancestor directories must be fsynced before acknowledgement.
+    fn syncs_commit_directories(self) -> bool {
         matches!(self, Self::Strict)
+    }
+
+    /// A rollback directory's entry in the object directory is recovery state.
+    fn syncs_metadata_commit_directory(self, has_recovery_backup: bool) -> bool {
+        self.syncs_commit_directories() || (has_recovery_backup && self.syncs_recovery_protocol_state())
+    }
+
+    /// Whether a target has the complete file-and-directory durability proof
+    /// required by recovery protocols that may otherwise resync it.
+    fn fully_syncs_commit_target(self) -> bool {
+        self.syncs_metadata_files() && self.syncs_commit_directories()
+    }
+
+    /// Whether recovery journals, witnesses, and protocol state must retain
+    /// their complete barriers. This is independent from ordinary object
+    /// namespace publication so a future file-only tier cannot weaken
+    /// crash-recovery ordering.
+    fn syncs_recovery_protocol_state(self) -> bool {
+        matches!(self, Self::Strict | Self::FileSync)
+    }
+
+    fn recovery_sync_mode(self) -> SyncMode {
+        if self.syncs_recovery_protocol_state() {
+            SyncMode::FileAndDir
+        } else {
+            SyncMode::None
+        }
+    }
+
+    fn metadata_sync_mode(self) -> SyncMode {
+        match (self.syncs_metadata_files(), self.syncs_commit_directories()) {
+            (true, true) => SyncMode::FileAndDir,
+            (true, false) => SyncMode::FileOnly,
+            (false, false) => SyncMode::None,
+            (false, true) => SyncMode::FileAndDir,
+        }
     }
 }
 
@@ -2011,7 +2428,7 @@ fn resolve_durability_mode(mode_env: Option<String>, legacy_drive_sync_enabled: 
             component = LOG_COMPONENT_ECSTORE,
             subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
             value = %raw,
-            "Invalid RUSTFS_DURABILITY_MODE value; expected strict|relaxed|none, falling back to the legacy drive-sync switch"
+            "Invalid RUSTFS_DURABILITY_MODE value; expected strict|file-sync|relaxed|none, falling back to the legacy drive-sync switch"
         );
     }
     if legacy_drive_sync_enabled {
@@ -3343,14 +3760,17 @@ pub(crate) fn has_delete_version_test_failpoints() -> bool {
 #[cfg(not(test))]
 pub(crate) fn has_delete_version_test_failpoints() -> bool {
     #[cfg(all(feature = "test-util", not(windows)))]
-    if os::prepared_publication_test_hooks::has_any_hooks() {
-        return true;
-    }
+    let prepared_hooks = os::prepared_publication_test_hooks::has_any_hooks();
+    #[cfg(not(all(feature = "test-util", not(windows))))]
+    let prepared_hooks = false;
     #[cfg(feature = "e2e-test-hooks")]
-    if std::env::var_os("RUSTFS_DELETE_RECOVERY_BARRIER_DIR").is_some() {
-        return true;
+    {
+        prepared_hooks || std::env::var_os("RUSTFS_DELETE_RECOVERY_BARRIER_DIR").is_some()
     }
-    false
+    #[cfg(not(feature = "e2e-test-hooks"))]
+    {
+        prepared_hooks
+    }
 }
 
 #[cfg(test)]
@@ -3528,34 +3948,123 @@ fn run_format_probe_hook(path: &Path, read: bool) {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct CachedSlotCohort {
+    pub disk_id: Uuid,
+    pub data: Bytes,
+    pub set: usize,
+    pub physical_slot: usize,
+    pub disk_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FormatInfo {
     pub id: Option<Uuid>,
     pub data: Bytes,
     pub file_info: Option<Metadata>,
     pub last_check: Option<OffsetDateTime>,
+    pub(crate) slot_cohort: Option<CachedSlotCohort>,
+}
+
+fn read_format_control_record(
+    parent: &Path,
+    name: &str,
+    base: &Path,
+    root: &os::PublicationRoot,
+    pinned: &os::ExistingBaseDirectoryGuard,
+) -> std::io::Result<Option<FormatV3>> {
+    #[cfg(unix)]
+    let bytes = {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let _ = (parent, base, root);
+        let directory = pinned.last().ok_or(DiskError::InvalidPath)?;
+        let file = match openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => std::fs::File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        const MAX_BYTES: u64 = 16 * 1024 * 1024;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_BYTES {
+            return Err(DiskError::CorruptedFormat.into());
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).map_err(|_| DiskError::CorruptedFormat)?);
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_BYTES + 1), &mut bytes)?;
+        if u64::try_from(bytes.len()).map_err(|_| DiskError::CorruptedFormat)? > MAX_BYTES {
+            return Err(DiskError::CorruptedFormat.into());
+        }
+        bytes
+    };
+    #[cfg(not(unix))]
+    let bytes = {
+        let _ = pinned;
+        match os::read_multipart_source_metadata(&parent.join(name), base, root) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    };
+    FormatV3::try_from(bytes.as_slice())
+        .map(Some)
+        .map_err(|_| DiskError::CorruptedFormat.into())
+}
+
+fn validate_format_control_publication(
+    path: &Path,
+    bytes: &[u8],
+    base: &Path,
+    root: &os::PublicationRoot,
+) -> std::io::Result<os::ExistingBaseDirectoryGuard> {
+    let incoming = FormatV3::try_from(bytes).map_err(|_| DiskError::CorruptedFormat)?;
+    incoming
+        .find_disk_index_by_disk_id(incoming.erasure.this)
+        .map_err(|_| DiskError::CorruptedFormat)?;
+    let parent = path.parent().ok_or(DiskError::InvalidPath)?;
+    let pinned = os::pin_multipart_source_directory(parent, base, root)?;
+    let done = read_format_control_record(parent, super::FORMAT_BOOTSTRAP_DONE_FILE, base, root, &pinned)?;
+    if path.file_name().is_some_and(|name| name == super::FORMAT_BOOTSTRAP_FILE) && done.is_some() {
+        return Err(DiskError::MethodNotAllowed.into());
+    }
+    for existing in [
+        read_format_control_record(parent, super::FORMAT_CONFIG_FILE, base, root, &pinned)?,
+        read_format_control_record(parent, super::FORMAT_BOOTSTRAP_FILE, base, root, &pinned)?,
+        done,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if existing.shared_identity() != incoming.shared_identity() || existing.erasure.this != incoming.erasure.this {
+            return Err(DiskError::CorruptedFormat.into());
+        }
+    }
+    Ok(pinned)
 }
 
 /// Durability mode for `write_all_internal`.
 ///
-/// `FileOnly` is reserved for tmp files the caller immediately renames away.
-/// The safe-rename recipe (file content fdatasync -> rename -> fsync of the
-/// destination parent directory) never needs the tmp directory entry to be
-/// durable: the rename removes it, and a crash before the rename means the
-/// operation was never acknowledged, so there is nothing to recover. Files
-/// that stay where they are written (format.json via `write_all_public`, the
-/// old-metadata rollback backup in `rename_data`, ...) must use `FileAndDir`
-/// so both the contents and the new directory entry survive power loss.
+/// For strict durability, `FileOnly` is used for tmp files the caller
+/// immediately renames away and follows with a destination-parent sync. The
+/// tmp directory entry need not be durable because the rename removes it and
+/// a crash before publication was never acknowledged. A file-only durability
+/// tier may also deliberately omit the later namespace barrier while still
+/// requiring the file inode contents to reach stable storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncMode {
     /// No fsync; durability is not required (or drive sync is disabled).
     None,
     /// fdatasync the file contents, then fsync its parent directory.
     FileAndDir,
-    /// fdatasync only the file contents. Only valid when the caller renames
-    /// the file away right after the write and fsyncs the rename
-    /// destination's parent directory before acknowledging.
+    /// fdatasync only the file contents.
     FileOnly,
 }
+
+// Keep 2 MiB of shard data plus up to 128 32-byte hashes in one file buffer.
+const SHARD_FILE_MAX_BUF_SIZE: usize = 2 * 1024 * 1024 + 4096;
 
 #[allow(
     dead_code,
@@ -3578,6 +4087,33 @@ struct FileCacheReclaimReader {
     reclaim_len: usize,
     reclaim_on_drop: bool,
     reclaimed: bool,
+    /// Current read position, advanced by every successful poll.
+    pos: u64,
+    /// End of the ranged read (`reclaim_offset + reclaim_len`).
+    end: u64,
+    /// Page-cache read-ahead has been requested up to here.
+    advised_until: u64,
+    /// Read-ahead window in bytes; `0` disables.
+    read_ahead: u64,
+}
+
+/// Largest single read a ranged stream hands the blocking pool; one RDMA chunk.
+const STREAM_READ_MAX_BUF_SIZE: usize = 4 * 1024 * 1024;
+
+/// The next range to request page-cache read-ahead for, if less than half of
+/// the window is still queued in front of `pos`.
+#[cfg(any(target_os = "linux", test))]
+fn next_read_ahead_range(pos: u64, advised_until: u64, end: u64, window: u64) -> Option<(u64, u64)> {
+    if window == 0 || advised_until >= end {
+        return None;
+    }
+    let queued = advised_until.saturating_sub(pos);
+    if queued > window / 2 {
+        return None;
+    }
+    let start = advised_until.max(pos);
+    let stop = start.saturating_add(window).min(end);
+    (stop > start).then_some((start, stop))
 }
 
 struct StallTimeoutReader<R> {
@@ -3878,20 +4414,58 @@ async fn read_dir_entry_batch_with_walk_stall(
 }
 
 impl FileCacheReclaimReader {
-    fn new(inner: File, reclaim_offset: u64, reclaim_len: usize, reclaim_on_drop: bool) -> Self {
+    fn new(mut inner: File, reclaim_offset: u64, reclaim_len: usize, reclaim_on_drop: bool, read_ahead: usize) -> Self {
+        inner.set_max_buf_size(SHARD_FILE_MAX_BUF_SIZE);
         #[cfg(target_os = "macos")]
         if reclaim_on_drop {
             let _ = set_fd_nocache(&inner);
         }
 
-        Self {
+        let mut reader = Self {
             inner,
             reclaim_offset,
             reclaim_len,
             reclaim_on_drop,
             reclaimed: false,
-        }
+            pos: reclaim_offset,
+            end: reclaim_offset.saturating_add(reclaim_len as u64),
+            advised_until: reclaim_offset,
+            read_ahead: read_ahead as u64,
+        };
+        reader.advise_read_ahead();
+        reader
     }
+
+    /// Queues page-cache read-ahead in front of the read position (Linux).
+    ///
+    /// `WILLNEED` allocates the pages and submits the reads before it
+    /// returns (a few milliseconds per 16 MiB), so it runs on the blocking
+    /// pool over a duplicate descriptor; the bookkeeping is optimistic.
+    #[cfg(target_os = "linux")]
+    fn advise_read_ahead(&mut self) {
+        use core::num::NonZeroU64;
+        use rustix::fs::{Advice, fadvise};
+        use std::os::fd::AsFd;
+
+        let Some((start, stop)) = next_read_ahead_range(self.pos, self.advised_until, self.end, self.read_ahead) else {
+            return;
+        };
+        let Some(len) = NonZeroU64::new(stop - start) else {
+            return;
+        };
+        let Ok(fd) = self.inner.as_fd().try_clone_to_owned() else {
+            self.read_ahead = 0;
+            return;
+        };
+        self.advised_until = stop;
+        tokio::task::spawn_blocking(move || {
+            // Best effort: a refused range only costs the read-ahead.
+            let _ = fadvise(&fd, start, Some(len), Advice::WillNeed);
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn advise_read_ahead(&mut self) {}
 
     #[cfg(target_os = "linux")]
     fn reclaim_file_cache(&mut self) -> std::io::Result<()> {
@@ -3950,7 +4524,13 @@ impl AsyncRead for FileCacheReclaimReader {
         cx: &mut std::task::Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &polled {
+            self.pos = self.pos.saturating_add((buf.filled().len() - before) as u64);
+            self.advise_read_ahead();
+        }
+        polled
     }
 }
 
@@ -4317,6 +4897,21 @@ fn mark_presynced_tmp_file(file: impl AsRef<Path>) {
     PRESYNCED_TMP_FILES.insert(file.as_ref(), ());
 }
 
+fn mark_presynced_after_lazy_write(file_path: &Path, volume_dir: &Path, mark_dir_presynced: bool) {
+    if mark_dir_presynced && let Some(parent) = file_path.parent() {
+        mark_presynced_tmp_data_dir(parent);
+        if file_path.file_name() == Some(std::ffi::OsStr::new("part.1"))
+            && let Some(grandparent) = parent.parent()
+            && !volume_dir.as_os_str().is_empty()
+            && grandparent != volume_dir
+            && grandparent.parent() == Some(volume_dir)
+        {
+            return;
+        }
+    }
+    mark_presynced_tmp_file(file_path);
+}
+
 fn unmark_presynced_tmp_file(file: &Path) {
     let _ = PRESYNCED_TMP_FILES.remove(file);
 }
@@ -4339,10 +4934,19 @@ fn open_lazy_local_file_std(
         _ => {
             if let Some(parent) = file_path.parent()
                 && (volume_dir.as_os_str().is_empty() || !volume_dir.starts_with(parent))
-                && let Err(err) = super::fs::create_dir_all_std(parent)
-                && err.kind() != std::io::ErrorKind::AlreadyExists
             {
-                return Err(to_file_error(err));
+                if let Some(grandparent) = parent.parent()
+                    && !volume_dir.as_os_str().is_empty()
+                    && grandparent != volume_dir
+                    && grandparent.parent() == Some(volume_dir)
+                {
+                    let _ = std::fs::create_dir(grandparent);
+                }
+                if let Err(err) = super::fs::create_dir_all_std(parent)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(to_file_error(err));
+                }
             }
             open_opts.open(file_path).map_err(to_file_error)?
         }
@@ -4397,6 +5001,7 @@ pub(crate) struct LazyLocalFileWriter {
     parent_exists: bool,
     bytes_written: usize,
     last_integrity_digest: Option<[u8; 32]>,
+    pending_integrity_idx: Option<(String, Bytes)>,
     state: LazyLocalFileWriterState,
 }
 
@@ -4430,6 +5035,7 @@ impl LazyLocalFileWriter {
             parent_exists,
             bytes_written: 0,
             last_integrity_digest: None,
+            pending_integrity_idx: None,
             state: LazyLocalFileWriterState::Unopened,
         }
     }
@@ -4442,12 +5048,14 @@ impl LazyLocalFileWriter {
     ) {
         let hash_len = hash_algo.as_ref().map_or(0, rustfs_utils::HashAlgorithm::size);
         let wire_len = hash_len.saturating_add(payload.len());
-        let close_after = self.reclaim_len > 0 && self.bytes_written.saturating_add(wire_len) >= self.reclaim_len;
+        let close_after =
+            integrity_spec.is_none() && self.reclaim_len > 0 && self.bytes_written.saturating_add(wire_len) >= self.reclaim_len;
         let reclaim_len = self.bytes_written.saturating_add(wire_len).max(self.reclaim_len);
         let reclaim_on_shutdown = self.reclaim_on_shutdown;
         let sync_on_close = self.sync_on_close;
         let mark_dir_presynced = self.mark_dir_presynced;
         let parent_exists = self.parent_exists;
+        let volume_dir_for_presync = (close_after && sync_on_close).then(|| self.volume_dir.clone());
         self.last_integrity_digest = None;
         let write_and_finish = move |mut file: std::fs::File, file_path: PathBuf| {
             let digest = match integrity_spec {
@@ -4475,11 +5083,8 @@ impl LazyLocalFileWriter {
                 }
                 reclaim_std_file_cache(&file, reclaim_len, reclaim_on_shutdown);
                 drop(file);
-                if sync_on_close {
-                    if mark_dir_presynced && let Some(parent) = file_path.parent() {
-                        mark_presynced_tmp_data_dir(parent);
-                    }
-                    mark_presynced_tmp_file(file_path);
+                if let Some(ref volume_dir) = volume_dir_for_presync {
+                    mark_presynced_after_lazy_write(&file_path, volume_dir, mark_dir_presynced);
                 }
                 Ok((None, wire_len, digest))
             } else {
@@ -4537,6 +5142,21 @@ impl LazyLocalFileWriter {
         self.start_write_payload(shard, Some(hash_algo), integrity_spec);
         std::future::poll_fn(|cx| self.poll_in_flight_write(cx)).await?;
         Ok((shard_len, self.last_integrity_digest.take()))
+    }
+
+    pub(crate) fn set_pending_integrity_index(&mut self, idx_file_name: &str, idx_payload: Bytes) -> bool {
+        if !matches!(self.state, LazyLocalFileWriterState::Open(_) | LazyLocalFileWriterState::Writing(_)) {
+            return false;
+        }
+        let Some(parent) = self.file_path.parent() else {
+            return false;
+        };
+        let idx_path = parent.join(idx_file_name);
+        if check_path_length(idx_path.to_string_lossy().as_ref()).is_err() {
+            return false;
+        }
+        self.pending_integrity_idx = Some((idx_file_name.to_owned(), idx_payload));
+        true
     }
 
     fn poll_in_flight_write(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<usize>> {
@@ -4643,21 +5263,47 @@ impl AsyncWrite for LazyLocalFileWriter {
                 }
                 LazyLocalFileWriterState::Open(file) => {
                     let file_path = self.file_path.clone();
+                    let volume_dir = self.volume_dir.clone();
+                    let pending_idx = self.pending_integrity_idx.take();
                     let reclaim_len = self.bytes_written.max(self.reclaim_len);
                     let reclaim_on_shutdown = self.reclaim_on_shutdown;
                     let sync_on_close = self.sync_on_close;
                     let mark_dir_presynced = self.mark_dir_presynced;
                     self.state = LazyLocalFileWriterState::Closing(tokio::task::spawn_blocking(move || {
+                        let idx_written = if let Some((idx_file_name, idx_payload)) = pending_idx {
+                            let parent = file_path.parent().ok_or_else(|| {
+                                std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+                            })?;
+                            let idx_path = parent.join(idx_file_name);
+                            if file_path.starts_with(&volume_dir) {
+                                unmark_presynced_tmp_file(&idx_path);
+                                let _ = unmark_presynced_tmp_data_dir(parent);
+                            }
+                            os::record_native_publication(&idx_path);
+                            let mut open_opts = std::fs::OpenOptions::new();
+                            open_opts.write(true).create(true).truncate(true);
+                            let mut idx_file = open_opts.open(&idx_path).map_err(to_file_error)?;
+                            std::io::Write::write_all(&mut idx_file, &idx_payload).map_err(to_file_error)?;
+                            Some((idx_file, idx_path))
+                        } else {
+                            None
+                        };
                         if sync_on_close {
                             file.sync_data().map_err(to_file_error)?;
+                            if let Some((ref idx_file, _)) = idx_written {
+                                idx_file.sync_data().map_err(to_file_error)?;
+                            }
                         }
                         reclaim_std_file_cache(&file, reclaim_len, reclaim_on_shutdown);
                         drop(file);
-                        if sync_on_close {
-                            if mark_dir_presynced && let Some(parent) = file_path.parent() {
-                                mark_presynced_tmp_data_dir(parent);
+                        if let Some((idx_file, idx_path)) = idx_written {
+                            drop(idx_file);
+                            if sync_on_close {
+                                mark_presynced_tmp_file(idx_path);
                             }
-                            mark_presynced_tmp_file(file_path);
+                        }
+                        if sync_on_close {
+                            mark_presynced_after_lazy_write(&file_path, &volume_dir, mark_dir_presynced);
                         }
                         Ok(())
                     }));
@@ -4678,7 +5324,8 @@ impl AsyncWrite for LazyLocalFileWriter {
 
 #[cfg(test)]
 impl FileCacheReclaimWriter {
-    fn new(inner: File, reclaim_len: usize, reclaim_on_shutdown: bool) -> Self {
+    fn new(mut inner: File, reclaim_len: usize, reclaim_on_shutdown: bool) -> Self {
+        inner.set_max_buf_size(SHARD_FILE_MAX_BUF_SIZE);
         #[cfg(target_os = "macos")]
         if reclaim_on_shutdown {
             let _ = set_fd_nocache(&inner);
@@ -4785,6 +5432,13 @@ cached_read_env! {
     );
 }
 
+cached_read_env! {
+    fn stream_read_ahead_bytes() -> usize = rustfs_utils::get_env_usize(
+        rustfs_config::ENV_OBJECT_STREAM_READ_AHEAD_BYTES,
+        rustfs_config::DEFAULT_OBJECT_STREAM_READ_AHEAD_BYTES,
+    );
+}
+
 fn should_reclaim_file_cache_after_read(length: usize) -> bool {
     if length == 0 {
         return false;
@@ -4806,7 +5460,7 @@ fn should_reclaim_file_cache_after_read(length: usize) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WriteMode {
     Truncate { size_hint: i64 },
-    TruncateSync { size_hint: i64 },
+    TruncateSync { size_hint: i64, sync_parent_dir: bool },
     Append,
 }
 
@@ -4957,6 +5611,16 @@ impl StdBackend {
         &self.root
     }
 
+    fn resolve_bucket_and_object_path(&self, volume: &str, path: &str) -> Result<(PathBuf, PathBuf)> {
+        local_disk_bucket_and_object_path_with_mount_lease(
+            self.io_root(),
+            #[cfg(target_os = "linux")]
+            self.mount_lease.as_deref(),
+            volume,
+            path,
+        )
+    }
+
     async fn open_file(&self, path: impl AsRef<Path>, mode: usize, skip_parent: impl AsRef<Path>) -> Result<File> {
         if mode == O_CREATE | O_WRONLY | O_TRUNC {
             os::record_native_publication(path.as_ref());
@@ -5037,7 +5701,7 @@ impl StdBackend {
             options.write(true).create(true);
             let (reclaim_len, reclaim_on_shutdown) = match mode {
                 // Leaving the data directory unmarked keeps commit's full file sync.
-                WriteMode::Truncate { size_hint } | WriteMode::TruncateSync { size_hint } => {
+                WriteMode::Truncate { size_hint } | WriteMode::TruncateSync { size_hint, .. } => {
                     options.truncate(true);
                     (size_hint.max(0) as usize, should_reclaim_file_cache_after_write(size_hint))
                 }
@@ -5176,7 +5840,13 @@ impl LocalIoBackend for StdBackend {
                 // Resolve the part path unconditionally: the O_DIRECT branch (large
                 // reads) opens its own aligned descriptor by path even on a cache hit.
                 let path_resolve_start = metrics_enabled.then(StdInstant::now);
-                let file_path = local_disk_object_path(&root, &volume_owned, &path_owned)?;
+                let (volume_dir, file_path) = local_disk_bucket_and_object_path_with_mount_lease(
+                    &root,
+                    #[cfg(target_os = "linux")]
+                    _mount_lease.as_deref(),
+                    &volume_owned,
+                    &path_owned,
+                )?;
                 check_path_length(file_path.to_string_lossy().as_ref())?;
                 let path_resolve_duration = path_resolve_start.map_or(StdDuration::ZERO, |started_at| started_at.elapsed());
 
@@ -5199,7 +5869,6 @@ impl LocalIoBackend for StdBackend {
                     // Measure the volume access probe only — the part-path resolution
                     // above is accounted in `path_resolve_duration` (rustfs/backlog#1801).
                     let access_check_start = metrics_enabled.then(StdInstant::now);
-                    let volume_dir = local_disk_bucket_path(&root, &volume_owned)?;
                     if !skip_access_checks(&volume_owned) {
                         crate::disk::fs::access_std(&volume_dir)
                             .map_err(|e| DiskError::from(to_access_error(e, DiskError::VolumeAccessDenied)))?;
@@ -5615,14 +6284,13 @@ impl LocalIoBackend for StdBackend {
     }
 
     async fn open_read_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<FileReader> {
-        let volume_dir = local_disk_bucket_path(self.io_root(), volume)?;
+        let (volume_dir, file_path) = self.resolve_bucket_and_object_path(volume, path)?;
         if !skip_access_checks(volume) {
             cached_access(&volume_dir)
                 .await
                 .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
         }
 
-        let file_path = local_disk_object_path(self.io_root(), volume, path)?;
         check_path_length(file_path.to_string_lossy().as_ref())?;
 
         if let Some(resources) = current_resource_unit() {
@@ -5655,21 +6323,21 @@ impl LocalIoBackend for StdBackend {
         if offset > 0 {
             f.seek(SeekFrom::Start(offset as u64)).await?;
         }
+        f.set_max_buf_size(STREAM_READ_MAX_BUF_SIZE);
 
         let reclaim_on_drop = should_reclaim_file_cache_after_read(length);
-        let reader = FileCacheReclaimReader::new(f, offset as u64, length, reclaim_on_drop);
+        let reader = FileCacheReclaimReader::new(f, offset as u64, length, reclaim_on_drop, stream_read_ahead_bytes());
         Ok(Box::new(StallTimeoutReader::new(reader, get_object_disk_read_timeout())))
     }
 
     async fn open_full_read(&self, volume: &str, path: &str) -> Result<FileReader> {
-        let volume_dir = local_disk_bucket_path(self.io_root(), volume)?;
+        let (volume_dir, file_path) = self.resolve_bucket_and_object_path(volume, path)?;
         if !skip_access_checks(volume) {
             cached_access(&volume_dir)
                 .await
                 .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
         }
 
-        let file_path = local_disk_object_path(self.io_root(), volume, path)?;
         check_path_length(file_path.to_string_lossy().as_ref())?;
 
         if let Some(resources) = current_resource_unit() {
@@ -5684,10 +6352,12 @@ impl LocalIoBackend for StdBackend {
     async fn open_write(&self, volume: &str, path: &str, mode: WriteMode) -> Result<FileWriter> {
         self.invalidate_cached_fd(volume, path).await;
         match mode {
-            WriteMode::Truncate { size_hint } | WriteMode::TruncateSync { size_hint } => {
-                let sync_on_close = matches!(mode, WriteMode::TruncateSync { .. });
-                let volume_dir = local_disk_bucket_path(self.io_root(), volume)?;
-                let file_path = local_disk_object_path(self.io_root(), volume, path)?;
+            WriteMode::Truncate { size_hint } | WriteMode::TruncateSync { size_hint, .. } => {
+                let (sync_on_close, sync_parent_dir) = match mode {
+                    WriteMode::TruncateSync { sync_parent_dir, .. } => (true, sync_parent_dir),
+                    _ => (false, false),
+                };
+                let (volume_dir, file_path) = self.resolve_bucket_and_object_path(volume, path)?;
                 check_path_length(file_path.to_string_lossy().as_ref())?;
                 let mut mark_dir_presynced = false;
                 let mut parent_exists = false;
@@ -5699,7 +6369,9 @@ impl LocalIoBackend for StdBackend {
                         let parent_was_presynced = unmark_presynced_tmp_data_dir(parent);
                         parent_exists |= parent_was_presynced;
                         let file_name = file_path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                        mark_dir_presynced = sync_on_close
+                        parent_exists |= file_name.contains(".integrity.")
+                            || (file_name.starts_with(".part.") && file_name.contains(".proof."));
+                        mark_dir_presynced = sync_parent_dir
                             && (file_name == "part.1"
                                 || (parent_was_presynced
                                     && (file_name.starts_with("part.1.integrity.")
@@ -5755,14 +6427,13 @@ impl LocalIoBackend for StdBackend {
                 )))
             }
             WriteMode::Append => {
-                let volume_dir = local_disk_bucket_path(self.io_root(), volume)?;
+                let (volume_dir, file_path) = self.resolve_bucket_and_object_path(volume, path)?;
                 if !skip_access_checks(volume) {
                     cached_access(&volume_dir)
                         .await
                         .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
                 }
 
-                let file_path = local_disk_object_path(self.io_root(), volume, path)?;
                 check_path_length(file_path.to_string_lossy().as_ref())?;
 
                 if let Some(resources) = current_resource_unit() {
@@ -6812,13 +7483,12 @@ fn is_io_uring_unsupported(err: &std::io::Error) -> bool {
 /// they genuinely share; each caller opens the returned path its own way
 /// (buffered vs `O_DIRECT`) and maps the error into its own type.
 #[cfg(target_os = "linux")]
-fn resolve_uring_object_path(root: &Path, volume: &str, path: &str) -> Result<PathBuf> {
-    let volume_dir = local_disk_bucket_path(root, volume)?;
+fn resolve_uring_object_path(root: &Path, mount_lease: Option<&std::fs::File>, volume: &str, path: &str) -> Result<PathBuf> {
+    let (volume_dir, file_path) = local_disk_bucket_and_object_path_with_mount_lease(root, mount_lease, volume, path)?;
     if !skip_access_checks(volume) {
         crate::disk::fs::access_std(&volume_dir)
             .map_err(|e| DiskError::from(to_access_error(e, DiskError::VolumeAccessDenied)))?;
     }
-    let file_path = local_disk_object_path(root, volume, path)?;
     check_path_length(file_path.to_string_lossy().as_ref())?;
     Ok(file_path)
 }
@@ -7258,7 +7928,7 @@ impl UringBackend {
                 let mount_lease = self.inner.mount_lease.clone();
                 let (file, len) = spawn_blocking_with_disk_io_permit(None, move || -> Result<(std::fs::File, u64)> {
                     let _mount_lease = mount_lease;
-                    let file_path = resolve_uring_object_path(&root, &volume_owned, &path_owned)?;
+                    let file_path = resolve_uring_object_path(&root, _mount_lease.as_deref(), &volume_owned, &path_owned)?;
                     let file = std::fs::File::open(&file_path).map_err(DiskError::from)?;
                     let meta = file.metadata().map_err(DiskError::from)?;
                     let end_offset_u64 = u64::try_from(end_offset).map_err(|_| DiskError::FileCorrupt)?;
@@ -7403,8 +8073,8 @@ impl UringBackend {
                     move || -> std::result::Result<(std::fs::File, u64, usize), DirectOpenError> {
                         let _mount_lease = mount_lease;
                         use std::os::unix::fs::OpenOptionsExt;
-                        let file_path =
-                            resolve_uring_object_path(&root, &volume_owned, &path_owned).map_err(DirectOpenError::Disk)?;
+                        let file_path = resolve_uring_object_path(&root, _mount_lease.as_deref(), &volume_owned, &path_owned)
+                            .map_err(DirectOpenError::Disk)?;
                         let file = match std::fs::OpenOptions::new()
                             .read(true)
                             .custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32)
@@ -7701,7 +8371,9 @@ pub struct LocalDisk {
     pub root: PathBuf,
     publication_root: os::PublicationRoot,
     publication_history: Option<os::NativePublicationRegistration>,
+    delete_reserve: Arc<delete_reserve::DeleteReserve>,
     multipart_proof_authority: OnceLock<crate::disk::multipart_source::ProofVerificationContext>,
+    pub(crate) usage_watch_binding: Arc<super::usage_watch::DiskUsageWatchBinding>,
     multipart_index: Arc<multipart_index::IndexOwner>,
     /// I/O root pinned to the mount instance that was opened while the disk
     /// was initialized. On Linux this is `/proc/self/fd/<dirfd>/.`; resolving
@@ -7710,14 +8382,19 @@ pub struct LocalDisk {
     io_root: PathBuf,
     #[cfg(target_os = "linux")]
     mount_lease: Arc<std::fs::File>,
+    // The descriptor pins this identity even if the configured path is remounted.
     #[cfg(target_os = "linux")]
-    mount_lease_mount_id: Option<u64>,
+    mount_lease_identity: Option<ReplacementMountIdentity>,
     /// Public path for callers that need the configured disk layout. Internal
     /// disk I/O uses `io_format_path`, which is rooted at `mount_lease`.
     pub format_path: PathBuf,
     io_format_path: PathBuf,
-    pub format_info: RwLock<FormatInfo>,
+    pub format_info: Arc<RwLock<FormatInfo>>,
+    // Registry-only key. Physical identity shares serialization across reopened
+    // handles while separating replacement roots at the same configured path.
+    format_control_key: PathBuf,
     pub endpoint: Endpoint,
+    endpoint_pool_idx: std::sync::atomic::AtomicI32,
     pub disk_info_cache: Arc<Cache<DiskInfo>>,
     pub scanning: Arc<AtomicU32>,
     pub rotational: bool,
@@ -7829,6 +8506,9 @@ impl Drop for SnapshotLeaseDeleteClaim {
 
 impl Drop for LocalDisk {
     fn drop(&mut self) {
+        let io_root = self.io_root();
+        clear_part_txn_receipts_under(io_root, &self.root);
+        delete_recovery::clear_delete_receipts_under(io_root, &self.root);
         if let Some(exit_signal) = self.exit_signal.take() {
             let _ = exit_signal.send(());
         }
@@ -7905,72 +8585,50 @@ struct ReplacementMountIdentity {
 }
 
 #[cfg(target_os = "linux")]
-fn replacement_mount_identity(metadata: &std::fs::Metadata, mount_id: u64) -> ReplacementMountIdentity {
-    use std::os::unix::fs::MetadataExt as _;
-
-    ReplacementMountIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        mount_id,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn mount_id_for_fd(fd: &std::fs::File) -> Option<u64> {
-    use rustix::fs::{AtFlags, StatxFlags};
-    use std::os::fd::AsRawFd as _;
-
-    rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
-        .ok()
-        .filter(|statx| StatxFlags::from_bits_retain(statx.stx_mask).contains(StatxFlags::MNT_ID))
-        .map(|statx| statx.stx_mnt_id)
-        .or_else(|| mount_id_from_fdinfo(fd.as_raw_fd()))
-}
-
-#[cfg(target_os = "linux")]
-fn mount_id_for_path(path: &Path) -> Option<u64> {
-    use rustix::fs::{AtFlags, CWD, StatxFlags};
-
-    rustix::fs::statx(CWD, path, AtFlags::empty(), StatxFlags::MNT_ID)
-        .ok()
-        .filter(|statx| StatxFlags::from_bits_retain(statx.stx_mask).contains(StatxFlags::MNT_ID))
-        .map(|statx| statx.stx_mnt_id)
-        .or_else(|| {
-            std::fs::canonicalize(path)
-                .ok()
-                .and_then(|path| mount_id_from_mountinfo(&path))
+fn statx_replacement_mount_identity(
+    dir: impl std::os::fd::AsFd,
+    path: &Path,
+    flags: rustix::fs::AtFlags,
+) -> Option<ReplacementMountIdentity> {
+    use rustix::fs::{FileType, StatxFlags, makedev, statx};
+    let fields = StatxFlags::TYPE | StatxFlags::INO | StatxFlags::MNT_ID;
+    let stat = statx(dir, path, flags, fields).ok()?;
+    (StatxFlags::from_bits_retain(stat.stx_mask).contains(fields) && FileType::from_raw_mode(stat.stx_mode.into()).is_dir())
+        .then_some(ReplacementMountIdentity {
+            device: makedev(stat.stx_dev_major, stat.stx_dev_minor),
+            inode: stat.stx_ino,
+            mount_id: stat.stx_mnt_id,
         })
 }
 
 #[cfg(target_os = "linux")]
-fn mount_id_from_fdinfo(fd: std::os::fd::RawFd) -> Option<u64> {
-    std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+fn replacement_mount_identity_for_fd(directory: &std::fs::File) -> Option<ReplacementMountIdentity> {
+    statx_replacement_mount_identity(directory, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH)
+        .or_else(|| replacement_mount_identity_from_fdinfo(directory))
+}
+
+#[cfg(target_os = "linux")]
+fn replacement_mount_identity_for_path(path: &Path) -> Option<ReplacementMountIdentity> {
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, open};
+    statx_replacement_mount_identity(CWD, path, AtFlags::empty()).or_else(|| {
+        let directory = std::fs::File::from(open(path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()?);
+        replacement_mount_identity_from_fdinfo(&directory)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn replacement_mount_identity_from_fdinfo(directory: &std::fs::File) -> Option<ReplacementMountIdentity> {
+    use std::os::{fd::AsRawFd as _, unix::fs::MetadataExt as _};
+    let fd = directory.as_raw_fd();
+    let mount_id = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
         .ok()?
         .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
-}
-
-#[cfg(target_os = "linux")]
-fn mount_id_from_mountinfo(path: &Path) -> Option<u64> {
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    mount_id_from_mountinfo_contents(&mountinfo, path)
-}
-
-#[cfg(target_os = "linux")]
-fn mount_id_from_mountinfo_contents(mountinfo: &str, path: &Path) -> Option<u64> {
-    let mountpoint = path
-        .to_string_lossy()
-        .replace('\\', "\\134")
-        .replace('\t', "\\011")
-        .replace('\n', "\\012")
-        .replace(' ', "\\040");
-    mountinfo.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let mount_id = fields.next()?.parse().ok()?;
-        fields.next()?;
-        fields.next()?;
-        fields.next()?;
-        (fields.next()? == mountpoint).then_some(mount_id)
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())?;
+    let metadata = directory.metadata().ok()?;
+    Some(ReplacementMountIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        mount_id,
     })
 }
 
@@ -8005,6 +8663,16 @@ impl LocalDisk {
             .unwrap_or(crate::disk::multipart_source::ProofVerificationContext::RpcOnly)
     }
 
+    pub(crate) fn current_endpoint(&self) -> Endpoint {
+        let mut ep = self.endpoint.clone();
+        ep.pool_idx = self.endpoint_pool_idx.load(Ordering::Acquire);
+        ep
+    }
+
+    pub(crate) fn set_pool_index(&self, pool_idx: i32) {
+        self.endpoint_pool_idx.store(pool_idx, Ordering::Release);
+    }
+
     pub(crate) fn bind_multipart_proof_authority(
         &self,
         authority: &crate::disk::multipart_source::ProofVerificationContext,
@@ -8016,7 +8684,7 @@ impl LocalDisk {
                 Err(DiskError::ConditionalDeleteConflict)
             };
         }
-        authority.validate_endpoint(&self.endpoint)?;
+        authority.validate_endpoint(&self.current_endpoint())?;
         let stored = self.multipart_proof_authority.get_or_init(|| authority.clone());
         if !stored.same_authority(authority) {
             return Err(DiskError::ConditionalDeleteConflict);
@@ -8028,24 +8696,53 @@ impl LocalDisk {
     /// configured endpoint still names the directory held by `mount_lease`.
     pub fn has_replacement_mount_lease(&self) -> bool {
         #[cfg(target_os = "linux")]
-        {
-            let Ok(configured) = std::fs::metadata(self.endpoint.get_file_path()) else {
-                return false;
-            };
-            let Ok(pinned) = self.mount_lease.metadata() else {
-                return false;
-            };
-            let Some(configured_mount_id) = mount_id_for_path(Path::new(&self.endpoint.get_file_path())) else {
-                return false;
-            };
-            let Some(pinned_mount_id) = self.mount_lease_mount_id else {
-                return false;
-            };
-            replacement_mount_identity(&configured, configured_mount_id) == replacement_mount_identity(&pinned, pinned_mount_id)
-        }
+        return self
+            .current_replacement_mount_identity(Path::new(&self.endpoint.get_file_path()))
+            .is_some();
 
         #[cfg(not(target_os = "linux"))]
         false
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_replacement_mount_identity(&self, configured_path: &Path) -> Option<ReplacementMountIdentity> {
+        let pinned = self.mount_lease_identity?;
+        (replacement_mount_identity_for_path(configured_path)? == pinned).then_some(pinned)
+    }
+
+    pub(super) fn replacement_mount(&self, _mount_roots: &[PathBuf]) -> Option<super::ReplacementMount> {
+        #[cfg(target_os = "linux")]
+        {
+            let configured_path = self.endpoint.get_file_path();
+            let configured_path = Path::new(&configured_path);
+            let canonical_path = std::fs::canonicalize(&self.io_root).ok()?;
+            let expected = _mount_roots
+                .iter()
+                .filter(|root| root.is_absolute() && (configured_path.starts_with(root) || canonical_path.starts_with(root)))
+                .max_by_key(|root| root.components().count())
+                .unwrap_or(&canonical_path);
+            // The expected root must be its own mount boundary. If it is
+            // unmounted, the exposed directory and its parent share a mount ID.
+            if !canonical_path.starts_with(expected) {
+                return None;
+            }
+            // When the configured endpoint is the expected mount root, this
+            // live observation also supplies the mount ID for the boundary.
+            let identity = self.current_replacement_mount_identity(configured_path)?;
+            if (expected != configured_path && replacement_mount_identity_for_path(expected)?.mount_id != identity.mount_id)
+                || replacement_mount_identity_for_path(expected.parent()?)?.mount_id == identity.mount_id
+            {
+                return None;
+            }
+            Some(super::ReplacementMount {
+                canonical_path,
+                physical_device_ids: rustfs_utils::os::get_physical_device_ids(self.io_root.to_str()?).ok()?,
+                filesystem_identity: format!("{}:{}:{}", identity.mount_id, identity.device, identity.inode),
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        None
     }
 
     /// Return the descriptor-rooted path for the mount instance admitted for
@@ -8096,16 +8793,29 @@ impl LocalDisk {
         // subsequent path-based operation so retargeting the configured alias
         // cannot split ordinary IO from handle-relative publication.
         let root = publication_root.path().to_path_buf();
+        let (format_device, format_file_id) = publication_root.physical_identity().map_err(DiskError::from)?;
+        let format_control_key =
+            PathBuf::from(format!(".rustfs-format-control/{format_device:x}/{}", Uuid::from_bytes(format_file_id)));
 
         #[cfg(target_os = "linux")]
-        let (mount_lease, io_root, mount_lease_mount_id) = (
+        let (mount_lease, io_root, mount_lease_identity) = (
             publication_root.directory().clone(),
             publication_root.io_path().to_path_buf(),
-            mount_id_for_fd(publication_root.directory()),
+            replacement_mount_identity_for_fd(publication_root.directory()),
         );
         #[cfg(not(target_os = "linux"))]
         let io_root = Self::open_mount_lease(&root)?;
 
+        // A persisted reserve can also make a full disk writable after restart.
+        let reserve_root = io_root.clone();
+        let lease = os::acquire_namespace_mutation_lease_with_owner(&io_root, None).await;
+        let delete_reserve = os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+            let reserve = delete_reserve::DeleteReserve::acquire(&reserve_root)?;
+            let _ = reserve.release_if_low();
+            Ok(reserve)
+        })
+        .await
+        .map_err(DiskError::from)?;
         Self::check_startup_writable(&publication_root, &root).await?;
         multipart_source_state::invalidate_active_multipart_sources_under(&io_root);
         multipart_source_state::invalidate_active_multipart_sources_under(&root);
@@ -8121,6 +8831,16 @@ impl LocalDisk {
             .inspect_err(|err| {
                 log_startup_disk_error("ensure_data_usage_layout", &root, err);
             })?;
+
+        let reserve = delete_reserve.clone();
+        let lease = os::acquire_namespace_mutation_lease_with_owner(&io_root, None).await;
+        os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+            // Reservation is best effort: a legacy full disk must remain readable.
+            let _ = reserve.initialize();
+            Ok(())
+        })
+        .await
+        .map_err(DiskError::from)?;
 
         let startup_cleanup_ready = Arc::new(AtomicU32::new(u32::from(!cleanup)));
         let startup_cleanup_notify = Arc::new(Notify::new());
@@ -8168,6 +8888,7 @@ impl LocalDisk {
         let mut id = None;
         // let mut format_legacy = false;
         let mut format_last_check = None;
+        let mut slot_cohort = None;
 
         if !format_data.is_empty() {
             let s = format_data.as_ref();
@@ -8181,6 +8902,15 @@ impl LocalDisk {
             id = Some(fm.erasure.this);
             // format_legacy = fm.erasure.distribution_algo == DistributionAlgoVersion::V1;
             format_last_check = Some(OffsetDateTime::now_utc());
+            if let Some(cohort) = fm.erasure.sets.get(set_idx) {
+                slot_cohort = Some(CachedSlotCohort {
+                    disk_id: fm.erasure.this,
+                    data: format_data.clone(),
+                    set: set_idx,
+                    physical_slot: disk_idx,
+                    disk_ids: cohort.clone(),
+                });
+            }
         }
 
         let format_info = FormatInfo {
@@ -8188,6 +8918,7 @@ impl LocalDisk {
             data: format_data,
             file_info: format_meta,
             last_check: format_last_check,
+            slot_cohort,
         };
         let root_clone = root.clone();
         let update_fn: UpdateFn<DiskInfo> = Box::new(move || {
@@ -8253,20 +8984,24 @@ impl LocalDisk {
         let multipart_index = multipart_index::IndexOwner::acquire(&publication_root, &root, &io_root)?;
         let blocking_queue = multipart_index.attach_blocking_queue(&root, &io_root);
         let mut disk = Self {
+            delete_reserve,
             multipart_index,
             root: root.clone(),
             publication_root,
             publication_history,
             multipart_proof_authority: OnceLock::new(),
+            usage_watch_binding: Arc::new(super::usage_watch::DiskUsageWatchBinding::default()),
             io_root: io_root.clone(),
             #[cfg(target_os = "linux")]
             mount_lease: mount_lease.clone(),
             #[cfg(target_os = "linux")]
-            mount_lease_mount_id,
+            mount_lease_identity,
             endpoint: ep.clone(),
+            endpoint_pool_idx: std::sync::atomic::AtomicI32::new(ep.pool_idx),
             format_path,
             io_format_path,
-            format_info: RwLock::new(format_info),
+            format_info: Arc::new(RwLock::new(format_info)),
+            format_control_key,
             disk_info_cache: Arc::new(cache),
             scanning: Arc::new(AtomicU32::new(0)),
             rotational: Default::default(),
@@ -8641,10 +9376,29 @@ impl LocalDisk {
         }
         let path = trash.join(name);
         let result = async {
-            if entry.file_type().await?.is_dir() {
-                fs::remove_dir_all(&path).await
-            } else {
-                fs::remove_file(&path).await
+            let is_dir = entry.file_type().await?.is_dir();
+            #[cfg(windows)]
+            {
+                // Competing recursive deletions can deny each other's directory
+                // handles. Keep ownership until the blocking operation returns.
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&path, None).await;
+                let path = path.clone();
+                os::run_blocking_namespace_operation(lease, move || {
+                    if is_dir {
+                        std::fs::remove_dir_all(path)
+                    } else {
+                        std::fs::remove_file(path)
+                    }
+                })
+                .await
+            }
+            #[cfg(not(windows))]
+            {
+                if is_dir {
+                    fs::remove_dir_all(&path).await
+                } else {
+                    fs::remove_file(&path).await
+                }
             }
         }
         .await;
@@ -9101,8 +9855,9 @@ impl LocalDisk {
         fi: FileInfo,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
+        let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
         if volume == RUSTFS_META_BUCKET {
-            crate::bucket::metadata_sys::bump_local_meta_mutation_gen();
+            crate::bucket::metadata_sys::maybe_bump_local_meta_mutation_gen_for_path(volume, path);
         }
         if volume == RUSTFS_META_MULTIPART_BUCKET {
             crate::disk::multipart_source::native_source_protocol(&fi)?;
@@ -9110,13 +9865,16 @@ impl LocalDisk {
 
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
         crate::hp_guard!("LocalDisk::write_metadata");
+        let mut validated_multipart_recovery = None;
         if volume == super::RUSTFS_META_MULTIPART_BUCKET {
-            let recovery = self.io_get_object_path(volume, &format!("{path}/{}", super::MULTIPART_RECOVERY_DIR))?;
-            match std::fs::symlink_metadata(recovery) {
+            let (volume_dir, recovery) =
+                self.io_get_bucket_and_object_path(volume, &format!("{path}/{}", super::MULTIPART_RECOVERY_DIR))?;
+            match std::fs::symlink_metadata(&recovery) {
                 Ok(_) => return Err(DiskError::FileNotFound),
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(to_file_error(error).into()),
             }
+            validated_multipart_recovery = Some((volume_dir, recovery));
         }
         fi.validate_for_metadata_read()?;
         let initial_source = if volume == RUSTFS_META_MULTIPART_BUCKET {
@@ -9131,13 +9889,31 @@ impl LocalDisk {
         } else {
             false
         };
-        let source_admission = self.multipart_source_admission(volume, path, false, initial_source)?;
-        if volume == super::RUSTFS_META_MULTIPART_BUCKET
-            && let Some(ref admission) = source_admission
-        {
-            multipart_source_state::invalidate_active_multipart_source_head(admission.source());
-        }
-        let p = self.io_get_object_path(volume, format!("{path}/{STORAGE_FORMAT_FILE}").as_str())?;
+        let xl_rel_path = format!("{path}/{STORAGE_FORMAT_FILE}");
+        let (source_admission, volume_dir, p) = if let Some((volume_dir, recovery)) = validated_multipart_recovery {
+            let Some(upload_dir) = recovery.parent() else {
+                return Err(DiskError::InvalidPath);
+            };
+            let admission =
+                self.multipart_source_admission_with_validated_dir(volume, path, false, initial_source, upload_dir)?;
+            if let Some(ref admission) = admission {
+                multipart_source_state::invalidate_active_multipart_source_head(admission.source());
+            }
+            let p = recovery.with_file_name(STORAGE_FORMAT_FILE);
+            if std::fs::symlink_metadata(&p).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(DiskError::InvalidPath);
+            }
+            #[cfg(debug_assertions)]
+            if let Ok((expected_vol, expected_p)) = self.io_get_bucket_and_object_path(volume, &xl_rel_path) {
+                debug_assert_eq!(volume_dir, expected_vol);
+                debug_assert_eq!(p, expected_p);
+            }
+            (admission, volume_dir, p)
+        } else {
+            let admission = self.multipart_source_admission(volume, path, false, initial_source)?;
+            let (volume_dir, p) = self.io_get_bucket_and_object_path(volume, &xl_rel_path)?;
+            (admission, volume_dir, p)
+        };
 
         let mut meta = FileMeta::new();
         if !fi.fresh {
@@ -9155,15 +9931,18 @@ impl LocalDisk {
 
         // Atomic temp+rename: this path also rewrites live xl.meta (delete markers,
         // decommission), where an in-place truncate would expose torn metadata.
-        self.write_all_meta_with_source_admission(
-            volume,
-            format!("{path}/{STORAGE_FORMAT_FILE}").as_str(),
-            fm_bytes.clone(),
-            true,
-            namespace_owner.clone(),
-            source_admission.clone(),
-        )
-        .await?;
+        let precomputed_stamp = self
+            .write_all_meta_with_source_admission_and_paths(
+                volume,
+                xl_rel_path.as_str(),
+                fm_bytes.clone(),
+                true,
+                namespace_owner.clone(),
+                source_admission.clone(),
+                Some((volume_dir, p)),
+                initial_source,
+            )
+            .await?;
 
         if initial_source
             && let Some(admission) = source_admission
@@ -9179,7 +9958,12 @@ impl LocalDisk {
                 },
             )
         {
-            multipart_source_state::put_active_multipart_source_head(admission.source(), fm_bytes, cached_fi);
+            multipart_source_state::put_active_multipart_source_head_with_stamp(
+                admission.source(),
+                fm_bytes,
+                cached_fi,
+                precomputed_stamp,
+            );
         }
         drop(namespace_owner);
 
@@ -9310,6 +10094,7 @@ impl LocalDisk {
         opts: DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Vec<Option<Error>> {
+        let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
         let concurrency = delete_version_batch_concurrency(&versions, &opts);
         let mut errors = vec![None; versions.len()];
         let mut pending = stream::iter(
@@ -9342,6 +10127,7 @@ impl LocalDisk {
         opts: DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Vec<Option<DiskError>> {
+        let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
         let payload = super::GuardedDeleteVersionsPayload {
             versions,
             opts,
@@ -9377,8 +10163,10 @@ impl LocalDisk {
         mut fi: FileInfo,
         mutation: DeleteVersionMutation,
     ) -> Result<()> {
+        let mut mutation = mutation;
+        mutation.namespace_owner = self.usage_watch_binding.owner(volume, mutation.namespace_owner.take());
         if volume == RUSTFS_META_BUCKET {
-            crate::bucket::metadata_sys::bump_local_meta_mutation_gen();
+            crate::bucket::metadata_sys::maybe_bump_local_meta_mutation_gen_for_path(volume, path);
         }
         pool_meta_native::reject_noncanonical_object(&self.root, volume, path)?;
         let DeleteVersionMutation {
@@ -9420,18 +10208,52 @@ impl LocalDisk {
                 .await;
         }
 
-        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
-
-        check_path_length(file_path.to_string_lossy().as_ref())?;
+        #[cfg(target_os = "linux")]
+        let (volume_dir, file_path, object_path) = {
+            let (volume_dir, file_path) = build_local_disk_object_path(self.io_root(), volume, path);
+            check_local_disk_object_path_components(self.io_root(), &volume_dir, &file_path)?;
+            check_path_length(file_path.to_string_lossy().as_ref())?;
+            let (root_bucket, object_path) = build_local_disk_object_path(&self.root, volume, path);
+            check_local_disk_object_path_components(&self.root, &root_bucket, &object_path)?;
+            (volume_dir, file_path, object_path)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (volume_dir, file_path, object_path) = {
+            let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
+            check_path_length(file_path.to_string_lossy().as_ref())?;
+            let object_path = self.get_object_path(volume, path)?;
+            (volume_dir, file_path, object_path)
+        };
 
         let xl_path = path_join(&[file_path.as_path(), Path::new(STORAGE_FORMAT_FILE)]);
-        let object_path = self.get_object_path(volume, path)?;
+        // Lock ordering: metadata_lock -> volume_lock -> namespace_lock.
+        let metadata_lock = os::lookup_metadata_mutation_lock(&object_path);
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await);
+            Some(os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await);
+        let mut volume_lock_opt = None;
         if opts.recoverable_delete || (opts.undo_write && opts.undo_delete) {
-            let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
+            let volume_lock = os::disk_volume_mutation_lock(&self.root, volume);
+            let volume_guard = volume_lock.clone().read_owned().await;
+            volume_lock_opt = Some(volume_lock);
             namespace_owner = Some(Arc::new((namespace_owner, volume_guard)));
         }
+        #[cfg(target_os = "linux")]
+        let preopened_delete_dir = {
+            let fused_eligible = opts.old_data_dir.is_some()
+                && opts.recoverable_delete
+                && !opts.undo_write
+                && opts.expected_delete_marker.is_none()
+                && !pool_meta_native::is_object(&self.root, volume, path)
+                && !has_delete_version_test_failpoints();
+            if fused_eligible {
+                validate_and_open_local_disk_object_dir_at(self.io_root(), &self.mount_lease, &file_path)?
+            } else {
+                reject_local_disk_symlink_components_at(self.io_root(), &self.mount_lease, &file_path)?;
+                delete_recovery::PreopenedDeleteDir::Unopened
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let preopened_delete_dir = delete_recovery::PreopenedDeleteDir::Unopened;
         if pool_meta_native::is_object(&self.root, volume, path) {
             self.check_pool_meta_undo(&mut fi, &opts, &file_path).await?;
         }
@@ -9459,7 +10281,13 @@ impl LocalDisk {
                     &opts,
                     rollback_dir,
                     namespace_owner.clone(),
-                    Some((object_path, volume_dir.clone(), file_path.clone())),
+                    Some(delete_recovery::PrevalidatedDeleteContext {
+                        bucket_path: volume_dir.clone(),
+                        file_path: file_path.clone(),
+                        preopened_dir: preopened_delete_dir,
+                        metadata_lock,
+                        volume_lock: volume_lock_opt,
+                    }),
                 )
                 .await?
         {
@@ -9897,6 +10725,20 @@ impl LocalDisk {
         immediate_purge: bool,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
+        self.move_to_trash_with_namespace_owner_and_options(delete_path, recursive, immediate_purge, namespace_owner, None, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn move_to_trash_with_namespace_owner_and_options(
+        &self,
+        delete_path: &PathBuf,
+        recursive: bool,
+        immediate_purge: bool,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        prechecked_multipart: Option<Option<multipart_source_abort::OrdinaryMultipartDeleteCheck>>,
+        prune_until_base: Option<&Path>,
+    ) -> Result<bool> {
         if let Some(name) = delete_path.file_name().and_then(|n| n.to_str())
             && let Some((_, gen_str)) = name.split_once(".integrity.")
             && let Ok(generation) = Uuid::parse_str(gen_str)
@@ -9908,27 +10750,30 @@ impl LocalDisk {
             && !delete_path.to_string_lossy().ends_with(SLASH_SEPARATOR)
             && os::rename_source_is_missing(delete_path, &self.publication_root)
         {
-            return Ok(());
+            return Ok(false);
         }
 
         // TODO(backlog): make disk space checks and trash cleanup event-driven instead of poll-based
 
-        let trash_path = self.io_get_object_path(RUSTFS_META_TMP_DELETED_BUCKET, Uuid::new_v4().to_string().as_str())?;
-        // if let Some(parent) = trash_path.parent() {
-        //     if !parent.exists() {
-        //         fs::create_dir_all(parent).await?;
-        //     }
-        // }
-
-        let multipart_check = self.multipart_delete_check(delete_path, true)?;
+        let multipart_check = match prechecked_multipart {
+            Some(prechecked) => prechecked,
+            None => self.multipart_delete_check(delete_path, true)?,
+        };
         if let Some(check) = &multipart_check {
             multipart_source_state::invalidate_active_multipart_source_head(check.source());
         }
+        let trash_key = Uuid::new_v4().to_string();
+        let (trash_base_dir, trash_path) = if cfg!(target_os = "linux") && (recursive || multipart_check.is_some()) {
+            self.io_get_bucket_and_object_open_path(RUSTFS_META_TMP_DELETED_BUCKET, &trash_key)?
+        } else {
+            self.io_get_bucket_and_object_path(RUSTFS_META_TMP_DELETED_BUCKET, &trash_key)?
+        };
+        let mut ancestors_pruned = false;
         let err = if let Some(check) = &multipart_check {
             if !recursive {
                 let delete_path_owned = delete_path.clone();
                 let trash_path_owned = trash_path.clone();
-                let base_dir = self.io_get_bucket_path(RUSTFS_META_TMP_DELETED_BUCKET)?;
+                let base_dir = trash_base_dir;
                 let root = self.publication_root.clone();
                 let callback = check.callback();
                 let lease = os::acquire_namespace_mutation_lease_with_owner(&trash_path_owned, namespace_owner.clone()).await;
@@ -9969,37 +10814,90 @@ impl LocalDisk {
             } else {
                 let delete_path_owned = delete_path.clone();
                 let trash_path_owned = trash_path.clone();
-                let base_dir = self.io_get_bucket_path(RUSTFS_META_TMP_DELETED_BUCKET)?;
+                let base_dir = trash_base_dir;
                 let root = self.publication_root.clone();
                 let callback = check.callback();
+                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                let has_hooks = os::prepared_publication_test_hooks::has_any_hooks();
+                #[cfg(not(all(any(test, feature = "test-util"), not(windows))))]
+                let has_hooks = false;
+                let inline_prune_base = prune_until_base
+                    .filter(|base| !has_hooks && !is_root_path(base) && delete_path.as_path() == check.source())
+                    .map(Path::to_path_buf);
                 let lease = os::acquire_namespace_mutation_lease_with_owner(&trash_path_owned, namespace_owner.clone()).await;
-                os::run_blocking_namespace_operation(lease, move || {
-                    os::rename_all_with_precondition_and_parent_sync_std(
+                match os::run_blocking_namespace_operation(lease, move || -> std::io::Result<Result<bool>> {
+                    if let Err(err) = os::rename_all_with_precondition_and_parent_sync_std(
                         &delete_path_owned,
                         &trash_path_owned,
                         &base_dir,
                         &root,
                         Some(callback.as_ref()),
                         false,
-                    )?;
-                    Ok(())
+                    ) {
+                        return Ok(Err(Error::from(to_file_error(err))));
+                    }
+                    let Some(prune_base) = inline_prune_base else {
+                        return Ok(Ok(false));
+                    };
+                    #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                    if os::prepared_publication_test_hooks::has_any_hooks() {
+                        return Ok(Ok(false));
+                    }
+                    let mut current = delete_path_owned.parent();
+                    while let Some(dir_path) = current.filter(|parent| *parent != prune_base && parent.starts_with(&prune_base)) {
+                        if std::fs::symlink_metadata(dir_path.join(STORAGE_FORMAT_FILE)).is_ok() {
+                            break;
+                        }
+                        match std::fs::remove_dir(dir_path) {
+                            Ok(()) => current = dir_path.parent(),
+                            Err(err) if is_dir_not_empty_error(&err) => break,
+                            Err(err) if is_benign_object_rmdir_error(&err) => current = dir_path.parent(),
+                            Err(err) => {
+                                warn!(
+                                    event = EVENT_DISK_LOCAL_DELETE_FAILED,
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                                    path = ?dir_path,
+                                    operation = "remove_dir",
+                                    error_kind = %err.kind(),
+                                    "Disk local delete failed"
+                                );
+                                return Ok(Err(Error::other(FileAccessDeniedWithContext {
+                                    path: dir_path.to_path_buf(),
+                                    source: err,
+                                })));
+                            }
+                        }
+                    }
+                    Ok(Ok(true))
                 })
                 .await
-                .map_err(|error| Error::from(to_file_error(error)))
-                .err()
+                {
+                    Ok(Ok(pruned)) => {
+                        ancestors_pruned = pruned;
+                        None
+                    }
+                    Ok(Err(disk_err)) => Some(disk_err),
+                    Err(io_err) => Some(Error::from(to_file_error(io_err))),
+                }
             }
         } else if recursive {
             os::rename_all_ignore_missing_source_with_owner(
                 delete_path,
                 trash_path,
-                self.io_get_bucket_path(RUSTFS_META_TMP_DELETED_BUCKET)?,
+                trash_base_dir,
                 &self.publication_root,
                 namespace_owner.clone(),
             )
             .await
             .err()
         } else {
-            match rename(&delete_path, &trash_path).await {
+            let renamed = if namespace_owner.is_some() {
+                os::rename_with_namespace_owner(delete_path, &trash_path, namespace_owner.clone()).await
+            } else {
+                rename(delete_path, &trash_path).await
+            };
+            match renamed {
                 Ok(()) => None,
                 Err(err)
                     if err.kind() == ErrorKind::NotFound && os::rename_source_is_missing(delete_path, &self.publication_root) =>
@@ -10011,11 +10909,16 @@ impl LocalDisk {
         };
 
         if multipart_check.is_none() && (immediate_purge || delete_path.to_string_lossy().ends_with(SLASH_SEPARATOR)) {
-            let trash_path2 = self.io_get_object_path(RUSTFS_META_TMP_DELETED_BUCKET, Uuid::new_v4().to_string().as_str())?;
+            let trash_key2 = Uuid::new_v4().to_string();
+            let (trash_base_dir2, trash_path2) = if cfg!(target_os = "linux") {
+                self.io_get_bucket_and_object_open_path(RUSTFS_META_TMP_DELETED_BUCKET, &trash_key2)?
+            } else {
+                self.io_get_bucket_and_object_path(RUSTFS_META_TMP_DELETED_BUCKET, &trash_key2)?
+            };
             let _ = os::rename_all_ignore_missing_source_with_owner(
                 encode_dir_object(delete_path.to_string_lossy().as_ref()),
                 trash_path2,
-                self.io_get_bucket_path(RUSTFS_META_TMP_DELETED_BUCKET)?,
+                trash_base_dir2,
                 &self.publication_root,
                 namespace_owner.clone(),
             )
@@ -10032,7 +10935,7 @@ impl LocalDisk {
                     remove_std(delete_path).map_err(to_file_error)?;
                 }
 
-                return Ok(());
+                return Ok(false);
             }
 
             // Missing sources are folded into `None` above. Any remaining error is
@@ -10040,7 +10943,7 @@ impl LocalDisk {
             return Err(err);
         }
 
-        Ok(())
+        Ok(ancestors_pruned)
     }
 
     #[tracing::instrument(name = "delete", level = "trace", skip_all)]
@@ -10051,8 +10954,9 @@ impl LocalDisk {
         opt: DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
+        let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
         if volume == RUSTFS_META_BUCKET {
-            crate::bucket::metadata_sys::bump_local_meta_mutation_gen();
+            crate::bucket::metadata_sys::maybe_bump_local_meta_mutation_gen_for_path(volume, path);
         }
         if let Some((_, gen_str)) = path.rsplit_once(".integrity.")
             && let Ok(generation) = Uuid::parse_str(gen_str)
@@ -10060,7 +10964,7 @@ impl LocalDisk {
             crate::io_support::shard_integrity::invalidate_verified_stripe_records(generation);
         }
         if volume == RUSTFS_META_MULTIPART_BUCKET
-            && let Ok(source_dir) = self.io_get_object_path(volume, multipart_staging::upload_scope_root(path, true))
+            && let Ok(source_dir) = self.io_get_object_open_path(volume, multipart_staging::upload_scope_root(path, true))
         {
             multipart_source_state::invalidate_active_multipart_source_head(&source_dir);
         }
@@ -10074,8 +10978,8 @@ impl LocalDisk {
                 .and_then(|(_, id)| Uuid::parse_str(id).ok())
                 .is_some_and(|id| !id.is_nil());
         if volume == RUSTFS_META_MULTIPART_BUCKET
-            && let Some(check) = self.multipart_delete_check(&self.io_get_object_path(volume, path)?, opt.recursive)?
             && (opt.orphan_data_dir || is_version_delete_path)
+            && let Some(check) = self.multipart_delete_check(&self.io_get_object_path(volume, path)?, opt.recursive)?
         {
             self.validate_multipart_delete_admission(check, namespace_owner.clone())
                 .await?;
@@ -10192,7 +11096,7 @@ impl LocalDisk {
             // decision and also covers inline objects with no data directory.
             let receipt_path = transaction_path.join(DELETE_QUORUM_COMMITTED_FILE);
             let lease = os::acquire_namespace_mutation_lease_with_owner(&receipt_path, namespace_owner.clone()).await;
-            let sync = effective_durability(volume).syncs_commit_metadata();
+            let sync = effective_durability(volume).syncs_recovery_protocol_state();
             os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
                 let receipt = match std::fs::OpenOptions::new().write(true).create_new(true).open(&receipt_path) {
                     Ok(receipt) => receipt,
@@ -10226,7 +11130,7 @@ impl LocalDisk {
                     Err(err) => return Err(to_file_error(err).into()),
                 }
             }
-            if effective_durability(volume).syncs_commit_metadata() {
+            if effective_durability(volume).syncs_recovery_protocol_state() {
                 os::fsync_dir_with_owner(&self.io_get_object_path(volume, &path)?, namespace_owner.clone())
                     .await
                     .map_err(to_file_error)?;
@@ -10290,16 +11194,15 @@ impl LocalDisk {
         staging_cleanup: Option<&StagingCleanupLease>,
     ) -> Result<()> {
         let namespace_owner = self.validate_multipart_delete_owner(&source_owner, volume, path)?;
-        let volume_dir = self.io_get_bucket_path(volume)?;
+        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
         if !skip_access_checks(volume)
             && let Err(e) = cached_access(&volume_dir).await
         {
             return Err(to_access_error(e, DiskError::VolumeAccessDenied).into());
         }
 
-        let file_path = self.io_get_object_path(volume, path)?;
         check_path_length(file_path.to_string_lossy().as_ref())?;
-        let multipart_check = self.multipart_delete_check(&file_path, opt.recursive)?;
+        let mut multipart_check = self.multipart_delete_check_prevalidated(&file_path, opt.recursive)?;
         if !source_owner.is_validated()
             && (opt.orphan_data_dir || opt.old_data_dir.is_some() || !opt.recursive)
             && let Some(check) = &multipart_check
@@ -10325,7 +11228,7 @@ impl LocalDisk {
             }
             let metadata_path = self.io_get_object_path(volume, &format!("{object}/{STORAGE_FORMAT_FILE}"))?;
             let lease = os::acquire_namespace_mutation_lease_with_owner(&file_path, Some(owner)).await;
-            let sync = effective_durability(volume).syncs_commit_metadata();
+            let sync = effective_durability(volume).syncs_recovery_protocol_state();
             let result = os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
                 if let Some(check) = &multipart_check {
                     check.callback()()?;
@@ -10385,11 +11288,12 @@ impl LocalDisk {
             // after classification and must never be recursively removed.
             let lease = os::acquire_namespace_mutation_lease_with_owner(&file_path, namespace_owner.clone()).await;
             let data_path = file_path.clone();
-            let sync = effective_durability(volume).syncs_commit_metadata();
+            let sync = effective_durability(volume).syncs_recovery_protocol_state();
             let keep_rollback_witnesses = opt.recoverable_delete;
             let recovery_scope = delete_recovery::recovery_operation_scope();
+            let multipart_check_for_old = multipart_check.take();
             os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
-                if let Some(check) = &multipart_check {
+                if let Some(check) = &multipart_check_for_old {
                     check.callback()()?;
                 }
                 let entries = match std::fs::read_dir(&data_path) {
@@ -10472,13 +11376,15 @@ impl LocalDisk {
             })?;
             recursive = false;
         }
-        self.delete_file_with_namespace_owner(
+        let prechecked_multipart = recursive.then_some(multipart_check);
+        self.delete_file_with_namespace_owner_and_multipart_check(
             &volume_dir,
             &file_path,
             recursive,
             opt.immediate,
             namespace_owner,
             staging_cleanup,
+            prechecked_multipart,
         )
         .await?;
         // A deleted shard must not remain readable through the io_uring fd cache.
@@ -10486,6 +11392,7 @@ impl LocalDisk {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn delete_file(&self, base_path: &Path, delete_path: &PathBuf, recursive: bool, immediate_purge: bool) -> Result<()> {
         self.delete_file_with_namespace_owner(base_path, delete_path, recursive, immediate_purge, None, None)
             .await
@@ -10501,6 +11408,28 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         staging_cleanup: Option<&'a StagingCleanupLease>,
     ) -> BoxFuture<'a, Result<()>> {
+        self.delete_file_with_namespace_owner_and_multipart_check(
+            base_path,
+            delete_path,
+            recursive,
+            immediate_purge,
+            namespace_owner,
+            staging_cleanup,
+            None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn delete_file_with_namespace_owner_and_multipart_check<'a>(
+        &'a self,
+        base_path: &'a Path,
+        delete_path: &'a PathBuf,
+        recursive: bool,
+        immediate_purge: bool,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        staging_cleanup: Option<&'a StagingCleanupLease>,
+        prechecked_multipart: Option<Option<multipart_source_abort::OrdinaryMultipartDeleteCheck>>,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // debug!("delete_file {:?}\n base_path:{:?}", &delete_path, &base_path);
 
@@ -10514,8 +11443,115 @@ impl LocalDisk {
                 return Ok(());
             }
 
+            if !recursive
+                && staging_cleanup.is_none()
+                && delete_path.file_name().and_then(|n| n.to_str()) == Some(STORAGE_FORMAT_FILE_BACKUP)
+                && self.multipart_delete_check(delete_path, false)?.is_none()
+            {
+                let target_path = delete_path.clone();
+                let root_base = base_path.to_path_buf();
+                let prune_op = move |is_cancelled: &dyn Fn() -> bool, check_cancel: bool| -> Result<()> {
+                    if check_cancel && is_cancelled() {
+                        return Err(DiskError::Io(std::io::Error::other("blocking namespace operation cancelled")));
+                    }
+                    #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                    os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &target_path);
+                    #[cfg(not(target_os = "linux"))]
+                    let start_as_dir = target_path.is_dir();
+                    #[cfg(target_os = "linux")]
+                    let start_as_dir = false;
+                    let mut current = if start_as_dir {
+                        Some(target_path.as_path())
+                    } else {
+                        match std::fs::remove_file(&target_path) {
+                            Ok(()) => target_path.parent(),
+                            Err(err) if err.kind() == ErrorKind::NotFound => target_path.parent(),
+                            Err(err)
+                                if err.kind() == ErrorKind::IsADirectory
+                                    || (cfg!(not(target_os = "linux"))
+                                        && err.kind() == ErrorKind::PermissionDenied
+                                        && target_path.is_dir()) =>
+                            {
+                                Some(target_path.as_path())
+                            }
+                            Err(err) => {
+                                warn!(
+                                    event = EVENT_DISK_LOCAL_DELETE_FAILED,
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                                    path = ?target_path,
+                                    operation = "remove_file",
+                                    error = ?err,
+                                    "Disk local delete failed"
+                                );
+                                return Err(Error::other(FileAccessDeniedWithContext {
+                                    path: target_path.clone(),
+                                    source: err,
+                                }));
+                            }
+                        }
+                    };
+                    let first_dir = current;
+                    while let Some(dir_path) = current.filter(|parent| *parent != root_base && parent.starts_with(&root_base)) {
+                        if Some(dir_path) != first_dir && std::fs::symlink_metadata(dir_path.join(STORAGE_FORMAT_FILE)).is_ok() {
+                            return Ok(());
+                        }
+                        if dir_path != target_path.as_path() {
+                            #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                            os::prepared_publication_test_hooks::run(
+                                os::prepared_publication_test_hooks::Stage::Remove,
+                                dir_path,
+                            );
+                        }
+                        match std::fs::remove_dir(dir_path) {
+                            Ok(()) => current = dir_path.parent(),
+                            Err(err) if is_dir_not_empty_error(&err) => return Ok(()),
+                            Err(err) if is_benign_object_rmdir_error(&err) => current = dir_path.parent(),
+                            Err(err) => {
+                                warn!(
+                                    event = EVENT_DISK_LOCAL_DELETE_FAILED,
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                                    path = ?dir_path,
+                                    operation = "remove_dir",
+                                    error_kind = %err.kind(),
+                                    "Disk local delete failed"
+                                );
+                                return Err(Error::other(FileAccessDeniedWithContext {
+                                    path: dir_path.to_path_buf(),
+                                    source: err,
+                                }));
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                return match namespace_owner {
+                    Some(owner) => {
+                        let lease = os::acquire_namespace_mutation_lease_with_owner(delete_path, Some(owner)).await;
+                        os::run_blocking_namespace_operation(lease, move || Ok(prune_op(&|| false, false)))
+                            .await
+                            .map_err(to_file_error)?
+                    }
+                    None => self
+                        .blocking_queue
+                        .run_cancellable(move |is_cancelled| Ok(prune_op(is_cancelled, true)))
+                        .await
+                        .map_err(to_file_error)?,
+                };
+            }
+
+            let mut ancestors_pruned = false;
             if recursive {
-                self.move_to_trash_with_namespace_owner(delete_path, recursive, immediate_purge, namespace_owner.clone())
+                ancestors_pruned = self
+                    .move_to_trash_with_namespace_owner_and_options(
+                        delete_path,
+                        recursive,
+                        immediate_purge,
+                        namespace_owner.clone(),
+                        prechecked_multipart,
+                        staging_cleanup.is_none().then_some(base_path),
+                    )
                     .await?;
             } else if staging_cleanup.is_some_and(|staging| staging.io_prefix == *delete_path) || delete_path.is_dir() {
                 // debug!("delete_file remove_dir {:?}", &delete_path);
@@ -10590,10 +11626,11 @@ impl LocalDisk {
                 }
             }
 
-            if let Some(dir_path) = delete_path
-                .parent()
-                .filter(|parent| *parent != base_path && parent.starts_with(base_path))
-                && (!recursive || dir_path.is_dir())
+            if !ancestors_pruned
+                && let Some(dir_path) = delete_path
+                    .parent()
+                    .filter(|parent| *parent != base_path && parent.starts_with(base_path))
+                && (!recursive || (std::fs::symlink_metadata(dir_path.join(STORAGE_FORMAT_FILE)).is_err() && dir_path.is_dir()))
             {
                 self.delete_file_with_namespace_owner(
                     base_path,
@@ -10721,6 +11758,20 @@ impl LocalDisk {
         Ok(data)
     }
 
+    fn part_path_resolver(&self) -> impl Fn(&str, &str) -> Result<PathBuf> + Send + use<> {
+        let root = self.io_root().to_owned();
+        #[cfg(target_os = "linux")]
+        let mount_lease = self.mount_lease.clone();
+        move |bucket, key| {
+            let (bucket_path, path) = build_local_disk_object_path(&root, bucket, key);
+            #[cfg(target_os = "linux")]
+            check_local_disk_valid_object_path_at(&root, &mount_lease, &bucket_path, &path)?;
+            #[cfg(not(target_os = "linux"))]
+            check_local_disk_valid_object_path(&root, &bucket_path, &path)?;
+            Ok(path)
+        }
+    }
+
     async fn read_part_metadata(&self, bucket: &str, volume_dir: &Path, path_str: &str) -> Result<ObjectPartInfo> {
         let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
         let path = Path::new(path_str);
@@ -10733,8 +11784,10 @@ impl LocalDisk {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or_default();
         let parent_str = path.parent().unwrap_or_else(|| Path::new("")).to_string_lossy();
-        let data_path = self.io_get_object_path(bucket, &path_join_buf(&[parent_str.as_ref(), &format!("part.{num}")]))?;
-        let metadata_path = self.io_get_object_path(bucket, path.to_string_lossy().as_ref());
+        let data_key = path_join_buf(&[parent_str.as_ref(), &format!("part.{num}")]);
+        let metadata_key = path_str.to_owned();
+        let volume = bucket.to_owned();
+        let resolve = self.part_path_resolver();
         // A part's existence check, metadata read and decode share one dispatch.
         // Keep open errors unmapped for the existing missing-volume fallback.
         let root = self.publication_root.clone();
@@ -10744,12 +11797,13 @@ impl LocalDisk {
                 error: Some(error),
                 ..Default::default()
             };
+            let data_path = resolve(&volume, &data_key)?;
             if let Err(err) = std::fs::metadata(data_path) {
                 return Ok(Ok(part_error(err.to_string())));
             }
             // Invalid metadata paths remain request errors, but missing data wins
             // first, as it does in the serial reader.
-            let metadata_path = metadata_path?;
+            let metadata_path = resolve(&volume, &metadata_key)?;
             Ok(read_all_data_std(root.open_readonly(&metadata_path))
                 .map(|(data, _)| ObjectPartInfo::unmarshal(&data).unwrap_or_else(|err| part_error(err.to_string()))))
         })
@@ -11020,7 +12074,6 @@ impl LocalDisk {
         expected_current: Option<&CurrentDeleteGeneration>,
     ) -> Result<()> {
         pool_meta_native::reject_noncanonical_object(&self.root, volume, path)?;
-        let volume_dir = self.io_get_bucket_path(volume)?;
         let object_path = self.get_object_path(volume, path)?;
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
             Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await);
@@ -11028,7 +12081,8 @@ impl LocalDisk {
             let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
             namespace_owner = Some(Arc::new((namespace_owner, volume_guard)));
         }
-        let xlpath = self.io_get_object_path(volume, format!("{path}/{STORAGE_FORMAT_FILE}").as_str())?;
+        let (volume_dir, xlpath) =
+            self.io_get_bucket_and_object_path(volume, format!("{path}/{STORAGE_FORMAT_FILE}").as_str())?;
         let object_dir = xlpath
             .parent()
             .ok_or_else(|| DiskError::other("missing object metadata parent"))?;
@@ -11541,7 +12595,7 @@ impl LocalDisk {
         }
         // fsync_dir_std is a no-op outside Unix, so those platforms cannot
         // yet prove this repair's durable publication requirement.
-        if !cfg!(unix) || !effective_durability(volume).syncs_commit_metadata() {
+        if !cfg!(unix) || !effective_durability(volume).fully_syncs_commit_target() {
             return Err(DiskError::other(
                 "transition reconciliation requires Unix directory sync and enabled bucket metadata durability",
             ));
@@ -11623,6 +12677,23 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         admission: Option<multipart_staging::MultipartSourceAdmission>,
     ) -> Result<()> {
+        self.write_all_meta_with_source_admission_and_paths(volume, path, buf, sync, namespace_owner, admission, None, false)
+            .await
+            .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_all_meta_with_source_admission_and_paths(
+        &self,
+        volume: &str,
+        path: &str,
+        buf: Bytes,
+        sync: bool,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        admission: Option<multipart_staging::MultipartSourceAdmission>,
+        prevalidated_dst: Option<(PathBuf, PathBuf)>,
+        capture_initial_stamp: bool,
+    ) -> Result<Option<multipart_source_state::FileStamp>> {
         multipart_staging::reject_reserved_anchor(path)?;
         let fuse_with_admission = admission.is_some() && !crash_inject::is_armed(CrashPoint::MetaWriteAfterTmpBeforeRename, path);
         // Held until the staging root is published, by the filesystem work
@@ -11638,16 +12709,20 @@ impl LocalDisk {
         } else {
             None
         };
-        let volume_dir = self.io_get_bucket_path(volume)?;
-        let file_path = self.io_get_object_path(volume, path)?;
+        let (volume_dir, file_path) = match prevalidated_dst {
+            Some(paths) => paths,
+            None => self.io_get_bucket_and_object_path(volume, path)?,
+        };
         check_path_length(file_path.to_string_lossy().as_ref())?;
 
-        let tmp_volume_dir = self.io_get_bucket_path(RUSTFS_META_TMP_BUCKET)?;
-        let tmp_file_path = self.io_get_object_path(RUSTFS_META_TMP_BUCKET, Uuid::new_v4().to_string().as_str())?;
+        let (tmp_volume_dir, tmp_file_path) =
+            self.io_get_bucket_and_object_path(RUSTFS_META_TMP_BUCKET, Uuid::new_v4().to_string().as_str())?;
 
         let durability = effective_durability(volume);
 
-        let do_sync = sync && durability.syncs_commit_metadata();
+        let sync_file = sync && durability.syncs_metadata_files();
+        let sync_directory = sync && durability.syncs_commit_directories();
+        let uses_sync_lane = sync_file || sync_directory;
         if let Some(ref admission) = admission
             && !admission.is_initial()
         {
@@ -11657,7 +12732,7 @@ impl LocalDisk {
             let precondition = admission.as_ref().map(|a| a.precondition());
             let root = self.publication_root.clone();
             let lease = os::acquire_namespace_mutation_lease_with_owner(&file_path, namespace_owner).await;
-            os::run_blocking_namespace_operation_with_sync(lease, do_sync, move || {
+            let precomputed_stamp = os::run_blocking_namespace_operation_with_sync(lease, uses_sync_lane, move || {
                 let _index_pin = prepared_index.map(|record| record.run_std()).transpose()?;
                 #[cfg(test)]
                 if let Some(pin) = &_index_pin {
@@ -11668,9 +12743,22 @@ impl LocalDisk {
                 run_owned_file_before_open(&tmp_file_path);
                 let mut file = root.create_truncate(&tmp_file_path)?;
                 std::io::Write::write_all(&mut file, buf.as_ref())?;
-                if do_sync {
+                if sync_file {
                     file.sync_data()?;
                 }
+                #[cfg(all(unix, any(test, feature = "test-util"), not(windows)))]
+                let hooks_active = os::prepared_publication_test_hooks::has_any_hooks();
+                #[cfg(not(all(unix, any(test, feature = "test-util"), not(windows))))]
+                let hooks_active = false;
+                #[cfg(unix)]
+                let stamp = (capture_initial_stamp && !hooks_active)
+                    .then(|| multipart_source_state::FileStamp::from_file(&file))
+                    .flatten();
+                #[cfg(not(unix))]
+                let stamp = {
+                    let _ = (capture_initial_stamp, hooks_active);
+                    None
+                };
                 drop(file);
                 os::rename_all_with_precondition_and_parent_sync_std(
                     &tmp_file_path,
@@ -11678,20 +12766,21 @@ impl LocalDisk {
                     &volume_dir,
                     &root,
                     precondition.as_deref(),
-                    do_sync,
-                )
+                    sync_directory,
+                )?;
+                Ok(stamp)
             })
             .await
             .map_err(to_file_error)?;
-            return Ok(());
+            return Ok(precomputed_stamp);
         }
 
         // The tmp file is renamed to its final location right below, so only
         // its contents must be durable here (SyncMode::FileOnly): the rename
         // drops the tmp directory entry, and the destination parent directory
-        // is fsynced after the rename. Both are metadata commits, so relaxed
-        // tiers skip them.
-        let tmp_sync = if do_sync { SyncMode::FileOnly } else { SyncMode::None };
+        // is fsynced after the rename when the selected durability tier
+        // requires namespace persistence.
+        let tmp_sync = if sync_file { SyncMode::FileOnly } else { SyncMode::None };
         self.write_all_internal(&tmp_file_path, buf, tmp_sync, &tmp_volume_dir)
             .await?;
 
@@ -11716,13 +12805,13 @@ impl LocalDisk {
             &self.publication_root,
             publication_owner,
             admission.as_ref().map(|admission| admission.precondition()),
-            admission.is_some() && sync && durability.syncs_commit_metadata(),
+            admission.is_some() && sync_directory,
         )
         .await?;
 
         if sync
             && admission.is_none()
-            && durability.syncs_commit_metadata()
+            && sync_directory
             && let Some(parent) = file_path.parent()
         {
             os::fsync_dir_with_owner(parent, namespace_owner)
@@ -11730,7 +12819,7 @@ impl LocalDisk {
                 .map_err(to_file_error)?;
         }
 
-        Ok(())
+        Ok(None)
     }
 
     // write_all_public for trail
@@ -11748,6 +12837,7 @@ impl LocalDisk {
         if volume == RUSTFS_META_BUCKET && path == super::FORMAT_CONFIG_FILE {
             let mut format_info = self.format_info.write().await;
             format_info.data.clone_from(&data);
+            format_info.slot_cohort = None;
         }
 
         let volume_dir = self.io_get_bucket_path(volume)?;
@@ -11755,11 +12845,12 @@ impl LocalDisk {
         // Files written here (format.json, ...) stay where they land — no
         // rename follows — so the new directory entry must be fsynced too.
         // System-critical volumes are pinned to strict by effective_durability;
-        // only the legacy full-off switch (historical semantics) skips this.
-        let sync = if effective_durability(volume).syncs_commit_metadata() {
+        // A consumed shutdown receipt must never survive a later writer crash,
+        // including when data-shard syncing is disabled.
+        let sync = if volume == RUSTFS_META_BUCKET && path == super::UNCLEAN_SHUTDOWN_MARKER_PATH {
             SyncMode::FileAndDir
         } else {
-            SyncMode::None
+            effective_durability(volume).metadata_sync_mode()
         };
         self.write_all_private(volume, path, data, sync, &volume_dir).await?;
 
@@ -11770,7 +12861,7 @@ impl LocalDisk {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn write_all_private(&self, volume: &str, path: &str, buf: Bytes, sync: SyncMode, skip_parent: &Path) -> Result<()> {
         if volume == RUSTFS_META_BUCKET {
-            crate::bucket::metadata_sys::bump_local_meta_mutation_gen();
+            crate::bucket::metadata_sys::maybe_bump_local_meta_mutation_gen_for_path(volume, path);
         }
         let file_path = self.io_get_object_path(volume, path)?;
         check_path_length(file_path.to_string_lossy().as_ref())?;
@@ -11784,6 +12875,15 @@ impl LocalDisk {
     // Executes the given SyncMode verbatim: durability policy (tier gating,
     // system-critical pinning) is resolved by callers via effective_durability.
     async fn write_all_internal(&self, file_path: &Path, data: Bytes, sync: SyncMode, skip_parent: &Path) -> Result<()> {
+        let relative = file_path
+            .strip_prefix(self.io_root())
+            .or_else(|_| file_path.strip_prefix(&self.root));
+        let bucket = relative
+            .ok()
+            .and_then(|path| path.components().next())
+            .and_then(|component| component.as_os_str().to_str())
+            .unwrap_or("");
+        let usage_owner = self.usage_watch_binding.owner(bucket, None);
         let skip_parent = if skip_parent.as_os_str().is_empty() {
             self.io_root()
         } else {
@@ -11803,6 +12903,7 @@ impl LocalDisk {
 
         let root = self.publication_root.clone();
         let operation = move |is_cancelled: &dyn Fn() -> bool| {
+            let _usage_owner = usage_owner;
             if is_cancelled() {
                 return Err(std::io::Error::other("blocking namespace operation cancelled"));
             }
@@ -11847,36 +12948,196 @@ impl LocalDisk {
         Ok(f)
     }
 
+    async fn retire_format_bootstrap(&self) -> Result<()> {
+        let base = self.io_root().to_path_buf();
+        let parent = base.join(RUSTFS_META_BUCKET);
+        let root = self.publication_root.clone();
+        let backend = Arc::clone(&self.io_backend);
+        let owner = os::acquire_namespace_mutation_lease_with_owner(&self.format_control_key, None).await;
+        self.blocking_queue
+            .run_fsync_cancellable(move |is_cancelled| {
+                let _owner = owner;
+                if is_cancelled() {
+                    return Err(IoError::new(ErrorKind::Interrupted, "format bootstrap retirement cancelled"));
+                }
+                let invalidate = || {
+                    backend.invalidate_cached_fds_under(RUSTFS_META_BUCKET, super::FORMAT_BOOTSTRAP_FILE);
+                    backend.invalidate_cached_fds_under(RUSTFS_META_BUCKET, super::FORMAT_BOOTSTRAP_DONE_FILE);
+                };
+                invalidate();
+                let retire = || -> std::io::Result<()> {
+                    os::record_native_publication(&parent.join(super::FORMAT_BOOTSTRAP_DONE_FILE));
+                    #[cfg(unix)]
+                    {
+                        use rustix::fs::{Mode, OFlags, openat, renameat};
+
+                        let mut parents = os::pin_multipart_source_directory(&parent, &base, &root)?;
+                        let directory = std::fs::File::from(parents.pop().ok_or(DiskError::InvalidPath)?);
+                        let source = openat(
+                            &directory,
+                            super::FORMAT_BOOTSTRAP_FILE,
+                            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        );
+                        match source {
+                            Ok(source) => {
+                                let source = std::fs::File::from(source);
+                                if !source.metadata()?.is_file() {
+                                    return Err(DiskError::FileCorrupt.into());
+                                }
+                                renameat(
+                                    &directory,
+                                    super::FORMAT_BOOTSTRAP_FILE,
+                                    &directory,
+                                    super::FORMAT_BOOTSTRAP_DONE_FILE,
+                                )?;
+                            }
+                            Err(rustix::io::Errno::NOENT) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                        // Retry also synchronizes an already absent source. A visible
+                        // rename whose prior fsync failed grants no durable proof.
+                        os::fsync_directory_handle_std(&parent, Some(&directory))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let source = parent.join(super::FORMAT_BOOTSTRAP_FILE);
+                        let destination = parent.join(super::FORMAT_BOOTSTRAP_DONE_FILE);
+                        let _parents = os::pin_multipart_source_directory(&parent, &base, &root)?;
+                        match std::fs::symlink_metadata(&source) {
+                            Ok(metadata) if !metadata.is_file() => return Err(DiskError::FileCorrupt.into()),
+                            Ok(_) => {}
+                            Err(error) if error.kind() == ErrorKind::NotFound => return os::fsync_dir_std(&parent),
+                            Err(error) => return Err(error),
+                        }
+                        match os::rename_all_with_precondition_and_parent_sync_std(
+                            &source,
+                            &destination,
+                            &base,
+                            &root,
+                            None,
+                            true,
+                        ) {
+                            Err(error) if error.kind() == ErrorKind::NotFound => os::fsync_dir_std(&parent),
+                            result => result,
+                        }
+                    }
+                };
+                let result = retire();
+                invalidate();
+                result
+            })
+            .await
+            .map_err(to_file_error)
+            .map_err(DiskError::from)
+    }
+
+    async fn open_format_bootstrap_reader(&self, offset: usize, length: usize) -> Result<FileReader> {
+        use tokio::io::AsyncReadExt;
+
+        let file_path = self.io_get_object_open_path(RUSTFS_META_BUCKET, super::FORMAT_BOOTSTRAP_FILE)?;
+        let base = self.io_root().to_path_buf();
+        let root = self.publication_root.clone();
+        let offset = u64::try_from(offset).map_err(|_| DiskError::FileCorrupt)?;
+        let length = u64::try_from(length).map_err(|_| DiskError::FileCorrupt)?;
+        let end_offset = offset.checked_add(length).ok_or(DiskError::FileCorrupt)?;
+        self.blocking_queue
+            .run_cancellable(move |is_cancelled| {
+                if is_cancelled() {
+                    return Err(IoError::new(ErrorKind::Interrupted, "format bootstrap read cancelled"));
+                }
+                #[cfg(unix)]
+                let (reader, size) = {
+                    use rustix::fs::{Mode, OFlags, openat};
+
+                    let parent = file_path.parent().ok_or(DiskError::InvalidPath)?;
+                    let name = file_path.file_name().ok_or(DiskError::InvalidPath)?;
+                    let parents = os::pin_multipart_source_directory(parent, &base, &root)?;
+                    let directory = parents.last().ok_or(DiskError::InvalidPath)?;
+                    // Validate the opened inode before returning a reader. NONBLOCK
+                    // keeps a corrupt FIFO from occupying a native worker forever.
+                    let mut file = std::fs::File::from(openat(
+                        directory,
+                        name,
+                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )?);
+                    let metadata = file.metadata()?;
+                    if !metadata.is_file() {
+                        return Err(DiskError::FileCorrupt.into());
+                    }
+                    std::io::Seek::seek(&mut file, SeekFrom::Start(offset))?;
+                    (Box::new(File::from_std(file)) as FileReader, metadata.len())
+                };
+                #[cfg(not(unix))]
+                let (reader, size) = {
+                    let bytes = os::read_multipart_source_metadata(&file_path, &base, &root)?;
+                    let size = u64::try_from(bytes.len()).map_err(|_| DiskError::FileCorrupt)?;
+                    let mut cursor = std::io::Cursor::new(bytes);
+                    cursor.set_position(offset);
+                    (Box::new(cursor) as FileReader, size)
+                };
+                if size < end_offset {
+                    return Err(DiskError::FileCorrupt.into());
+                }
+                if length == 0 {
+                    Ok(reader)
+                } else {
+                    Ok(Box::new(reader.take(length)) as FileReader)
+                }
+            })
+            .await
+            .map_err(to_file_error)
+            .map_err(DiskError::from)
+    }
+
     #[allow(dead_code, reason = "MinIO-parity surface with no caller in this port (backlog#1823)")]
     fn get_metrics(&self) -> DiskMetrics {
         DiskMetrics::default()
     }
 
-    async fn bitrot_verify(&self, part_path: &PathBuf, part_size: usize, algo: HashAlgorithm, shard_size: usize) -> Result<()> {
+    async fn open_bitrot_reader(&self, part_path: &Path) -> Result<(FileReader, std::fs::Metadata)> {
+        if let Some(resources) = current_resource_unit() {
+            let path = part_path.to_owned();
+            #[cfg(target_os = "linux")]
+            let mount_lease = self.mount_lease.clone();
+            tokio::task::spawn_blocking(move || -> Result<(FileReader, std::fs::Metadata)> {
+                #[cfg(target_os = "linux")]
+                let _mount_lease = mount_lease;
+                #[cfg(test)]
+                run_owned_file_before_open(&path);
+                let file = std::fs::File::open(path).map_err(to_file_error)?;
+                let meta = file.metadata().map_err(to_file_error)?;
+                Ok((Box::new(ResourceFileReader::new(file, resources, None)), meta))
+            })
+            .await
+            .map_err(DiskError::from)?
+        } else {
+            let file = super::fs::open_file(part_path, O_RDONLY).await.map_err(to_file_error)?;
+            let meta = file.metadata().await.map_err(to_file_error)?;
+            Ok((Box::new(file), meta))
+        }
+    }
+
+    async fn bitrot_verify(
+        &self,
+        part_path: &Path,
+        part_size: usize,
+        algo: HashAlgorithm,
+        shard_size: usize,
+        read_stall: Duration,
+    ) -> Result<()> {
         let retry_count = bitrot_size_mismatch_retry_count();
         let retry_delay = bitrot_size_mismatch_retry_delay();
 
         for attempt in 0..=retry_count {
-            let (reader, meta): (FileReader, std::fs::Metadata) = if let Some(resources) = current_resource_unit() {
-                let path = part_path.clone();
-                #[cfg(target_os = "linux")]
-                let mount_lease = self.mount_lease.clone();
-                tokio::task::spawn_blocking(move || -> Result<(FileReader, std::fs::Metadata)> {
-                    #[cfg(target_os = "linux")]
-                    let _mount_lease = mount_lease;
-                    #[cfg(test)]
-                    run_owned_file_before_open(&path);
-                    let file = std::fs::File::open(path).map_err(to_file_error)?;
-                    let meta = file.metadata().map_err(to_file_error)?;
-                    Ok((Box::new(ResourceFileReader::new(file, resources, None)), meta))
-                })
-                .await
-                .map_err(DiskError::from)??
+            let open = self.open_bitrot_reader(part_path);
+            let (reader, meta) = if read_stall.is_zero() {
+                open.await?
             } else {
-                let file = super::fs::open_file(part_path, O_RDONLY).await.map_err(to_file_error)?;
-                let meta = file.metadata().await.map_err(to_file_error)?;
-                (Box::new(file), meta)
+                timeout(read_stall, open).await.map_err(|_| DiskError::Timeout)??
             };
+            let reader = StallTimeoutReader::new(reader, read_stall);
             let file_size = usize::try_from(meta.len()).map_err(|_| DiskError::FileCorrupt)?;
 
             match bitrot_verify(reader, file_size, part_size, algo.clone(), shard_size).await {
@@ -11897,6 +13158,7 @@ impl LocalDisk {
                     );
                     tokio::time::sleep(retry_delay).await;
                 }
+                Err(err) if !read_stall.is_zero() && err.kind() == ErrorKind::TimedOut => return Err(DiskError::Timeout),
                 Err(err) if is_bitrot_verification_error(&err) => return Err(DiskError::FileCorrupt),
                 Err(err) => return Err(to_file_error(err).into()),
             }
@@ -11906,296 +13168,305 @@ impl LocalDisk {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scan_dir<'a, W>(
-        &'a self,
-        mut current: String,
-        mut prefix: String,
-        opts: &'a WalkDirOptions,
-        out: &'a mut MetacacheWriter<W>,
-        objs_returned: &'a mut i32,
+    async fn scan_dir<W>(
+        &self,
+        current: String,
+        prefix: String,
+        opts: &WalkDirOptions,
+        out: &mut MetacacheWriter<W>,
+        objs_returned: &mut i32,
         skip_current_dir_object: bool,
         multipart_dir_to_skip: Option<HashSet<String>>,
-    ) -> BoxFuture<'a, Result<bool>>
+    ) -> Result<bool>
     where
-        W: AsyncWrite + Unpin + Send + 'a,
+        W: AsyncWrite + Unpin + Send,
     {
-        Box::pin(async move {
-            if opts.identifier_tree_leaf.is_some() {
-                let relative = current
-                    .strip_prefix(&opts.base_dir)
-                    .ok_or_else(|| DiskError::other("identifier-tree walk escaped its root"))?;
-                if relative.split('/').filter(|component| !component.is_empty()).count() > 512 {
-                    return Err(DiskError::other("identifier-tree walk exceeds its directory depth limit"));
-                }
-            }
-            // The part of forward_to below this directory, taken before `current`
-            // loses its trailing slash.
-            let forward_rest = opts
-                .forward_to
-                .as_ref()
-                .and_then(|v| v.strip_prefix(&current))
-                .map(str::to_owned);
-            let forward = {
-                forward_rest.as_deref().map(|forward| {
-                    if let Some(idx) = forward.find('/') {
-                        forward[..idx].to_owned()
-                    } else {
-                        forward.to_owned()
-                    }
-                })
-            };
+        type PendingDirectory = (String, bool, Option<HashSet<String>>, bool, bool);
 
-            if opts.limit > 0 && *objs_returned >= opts.limit {
-                return Ok(true);
-            }
+        struct ScanFrame {
+            current: String,
+            entries: Vec<String>,
+            entry_idx: usize,
+            dir_objes: HashSet<String>,
+            dir_stack: Vec<PendingDirectory>,
+            remaining_hidden: usize,
+            prefetched_batch: Option<ListingMetadataBatch>,
+            adaptive_batch_cap: usize,
+        }
 
-            // TODO(backlog): add directory listing lock to prevent concurrent enumeration
-
-            let stall = opts.stall_timeout_duration();
-
-            // Keep the existing in-memory sort contract, but bound each directory-entry
-            // read rather than treating the whole enumeration as one stalled disk
-            // operation. Object listing keeps using per-entry stall deadlines through
-            // `read_dir_entries_with_walk_stall` so wide prefixes can still be handled
-            // as a single logical read in API semantics.
-            let read_dir_started = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-            let dir_path_abs = self.io_get_object_path(&opts.bucket, current.trim_start_matches(SLASH_SEPARATOR))?;
-            let read_dir_result = if let Some(leaf) = opts.identifier_tree_leaf.as_deref() {
-                read_identifier_tree_entries(&dir_path_abs, leaf, stall).await
-            } else {
-                read_dir_entries_with_walk_stall(&dir_path_abs, -1, stall).await
-            };
-            let read_dir_result = match read_dir_result {
-                Err(err) if err == Error::FileNotFound && !skip_access_checks(&opts.bucket) => {
-                    let volume_dir = self.io_get_bucket_path(&opts.bucket)?;
-                    if let Err(access_err) = cached_access(&volume_dir).await {
-                        Err(to_access_error(access_err, DiskError::VolumeAccessDenied).into())
-                    } else {
-                        Err(err)
-                    }
-                }
-                result => result,
-            };
-            if let Some(started) = read_dir_started {
-                rustfs_io_metrics::record_list_objects_local_read_dir(rustfs_io_metrics::ListObjectsLocalReadDirObservation {
-                    outcome: if read_dir_result.is_ok() {
-                        rustfs_io_metrics::LIST_OBJECTS_LOCAL_READ_DIR_OUTCOME_OK
-                    } else {
-                        rustfs_io_metrics::LIST_OBJECTS_LOCAL_READ_DIR_OUTCOME_ERROR
-                    },
-                    requested_count: -1,
-                    returned_entries: read_dir_result.as_ref().map_or(0, Vec::len),
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    is_root: current.trim_matches('/').is_empty(),
-                    has_filter_prefix: !prefix.is_empty(),
-                    has_forward: forward.is_some(),
-                });
-            }
-
-            let mut entries = match read_dir_result {
-                Ok(res) => res,
-                Err(e) => {
-                    if e != DiskError::VolumeNotFound && e != Error::FileNotFound {
-                        error!(
-                            event = EVENT_DISK_LOCAL_SCAN_FAILED,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                            path = %current,
-                            operation = "list_dir",
-                            error = ?e,
-                            "Disk local scan failed"
-                        );
-                        return Err(e);
-                    }
-
-                    if opts.report_notfound && e == Error::FileNotFound && current == opts.base_dir {
-                        return Err(DiskError::FileNotFound);
-                    }
-
-                    return Ok(false);
-                }
-            };
-
-            if entries.is_empty() {
-                return Ok(false);
-            }
-
-            current = current.trim_matches('/').to_owned();
-
-            let bucket = opts.bucket.as_str();
-
-            let mut dir_objes = HashSet::new();
-
-            // First-level filtering
-            for item in entries.iter_mut() {
-                let entry = item.clone();
-                // check limit
-                if opts.limit > 0 && *objs_returned >= opts.limit {
-                    return Ok(true);
-                }
-                // check multipart dir
-                if skip_current_dir_object
-                    && let Some(ref dir_to_skip) = multipart_dir_to_skip
-                    && dir_to_skip.contains(entry.trim_end_matches(SLASH_SEPARATOR))
-                {
-                    *item = "".to_owned();
-                    continue;
-                }
-                // check prefix
-                if !prefix.is_empty() && !entry.starts_with(prefix.as_str()) {
-                    *item = "".to_owned();
-                    continue;
-                }
-
-                if let Some(forward) = &forward
-                    && &entry < forward
-                {
-                    *item = "".to_owned();
-                    continue;
-                }
-
-                if entry.ends_with(SLASH_SEPARATOR) {
-                    if entry.ends_with(GLOBAL_DIR_SUFFIX_WITH_SLASH) {
-                        let marker_name = entry.as_str().trim_end_matches(GLOBAL_DIR_SUFFIX_WITH_SLASH);
-                        // An empty marker name would schedule the directory being
-                        // scanned as its own child and recurse until the stack
-                        // overflows. Ignore malformed markers left by older writers
-                        // or corrupt disks instead of decoding them.
-                        if marker_name.is_empty() {
-                            item.clear();
-                            continue;
-                        }
-                        let entry = format!("{marker_name}{SLASH_SEPARATOR}");
-                        dir_objes.insert(entry.clone());
-                        *item = entry;
-                        continue;
-                    }
-
-                    *item = entry.trim_end_matches(SLASH_SEPARATOR).to_owned();
-                    continue;
-                }
-
-                *item = "".to_owned();
-
-                if entry.ends_with(STORAGE_FORMAT_FILE) {
-                    if skip_current_dir_object {
-                        continue;
-                    }
-
-                    let metadata = with_walk_stall_timeout(stall, self.read_listing_metadata(bucket, &current))
-                        .await?
-                        .bytes;
-
-                    let entry = entry.strip_suffix(STORAGE_FORMAT_FILE).unwrap_or_default().to_owned();
-                    let name = entry.trim_end_matches(SLASH_SEPARATOR);
-                    let name = decode_dir_object(format!("{}/{}", current, name).as_str());
-
-                    if opts.limit <= 0 || metadata_counts_toward_limit(&metadata) {
-                        *objs_returned += 1;
-                    }
-
-                    write_metacache_obj(
-                        out,
-                        &MetaCacheEntry {
-                            name: name.clone(),
-                            metadata: metadata.to_vec(),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-
-                    continue;
-                }
-            }
-
-            entries.sort();
-
-            // Every entry left here is a directory. Compare it as the key prefix it
-            // stands for, slash included: "s-x" sorts after "s" as a name, but all
-            // of "s-x/..." sorts before "s/..." ('-' < '/'), so a scan resuming
-            // inside "s/" has to leave "s-x" out even though it comes later.
-            if let Some(forward) = forward_rest.as_deref() {
-                entries.retain(|entry| {
-                    if entry.is_empty() {
-                        return true;
-                    }
-                    let key = if entry.ends_with(SLASH_SEPARATOR) {
-                        std::borrow::Cow::Borrowed(entry.as_str())
-                    } else {
-                        std::borrow::Cow::Owned(format!("{entry}{SLASH_SEPARATOR}"))
-                    };
-                    key.as_ref() >= forward || forward.starts_with(key.as_ref())
-                });
-            }
-
-            type PendingDirectory = (String, bool, Option<HashSet<String>>, bool, bool);
-            let mut dir_stack: Vec<PendingDirectory> = Vec::with_capacity(5);
-            // Explicit directory markers and real directories can resolve to the same logical path.
-            let schedule_dir = |dir_stack: &mut Vec<PendingDirectory>,
-                                dir_name: String,
-                                skip_object: bool,
-                                dir_to_skip: Option<HashSet<String>>,
-                                scan_required: bool,
-                                verify_prefix: bool| {
-                if let Some((
-                    last_dir_name,
-                    existing_skip_object,
-                    existing_dir_to_skip,
-                    existing_scan_required,
-                    existing_verify_prefix,
-                )) = dir_stack.last_mut()
-                    && *last_dir_name == dir_name
-                {
-                    *existing_skip_object |= skip_object;
-                    *existing_scan_required |= scan_required;
-                    *existing_verify_prefix |= verify_prefix;
-                    if let Some(existing_dir_to_skip) = existing_dir_to_skip {
-                        if let Some(new_dir_to_skip) = &dir_to_skip {
-                            existing_dir_to_skip.extend(new_dir_to_skip.iter().cloned());
-                        }
-                    } else {
-                        *existing_dir_to_skip = dir_to_skip;
+        // Explicit directory markers and real directories can resolve to the same logical path.
+        let schedule_dir = |dir_stack: &mut Vec<PendingDirectory>,
+                            dir_name: String,
+                            skip_object: bool,
+                            dir_to_skip: Option<HashSet<String>>,
+                            scan_required: bool,
+                            verify_prefix: bool| {
+            if let Some((
+                last_dir_name,
+                existing_skip_object,
+                existing_dir_to_skip,
+                existing_scan_required,
+                existing_verify_prefix,
+            )) = dir_stack.last_mut()
+                && *last_dir_name == dir_name
+            {
+                *existing_skip_object |= skip_object;
+                *existing_scan_required |= scan_required;
+                *existing_verify_prefix |= verify_prefix;
+                if let Some(existing_dir_to_skip) = existing_dir_to_skip {
+                    if let Some(new_dir_to_skip) = &dir_to_skip {
+                        existing_dir_to_skip.extend(new_dir_to_skip.iter().cloned());
                     }
                 } else {
-                    dir_stack.push((dir_name, skip_object, dir_to_skip, scan_required, verify_prefix));
+                    *existing_dir_to_skip = dir_to_skip;
                 }
-            };
-            let bounded_probe =
-                !opts.recursive && !opts.incl_deleted && !opts.skip_hidden_prefix_check && opts.hidden_entry_budget > 0;
-            let mut remaining_hidden = opts.hidden_entry_budget;
-            prefix = "".to_owned();
-            let mut prefetched_batch: Option<ListingMetadataBatch> = None;
-            let mut adaptive_batch_cap = WALK_DIR_BATCH_SIZE;
+            } else {
+                dir_stack.push((dir_name, skip_object, dir_to_skip, scan_required, verify_prefix));
+            }
+        };
 
-            for (entry_idx, entry) in entries.iter().enumerate() {
-                if entry.is_empty() {
-                    continue;
+        let bounded_probe =
+            !opts.recursive && !opts.incl_deleted && !opts.skip_hidden_prefix_check && opts.hidden_entry_budget > 0;
+        let stall = opts.stall_timeout_duration();
+        let mut initial_prefix = prefix.as_str();
+        let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip));
+        let mut ancestors = Vec::new();
+
+        'walk: loop {
+            let mut frame = if let Some((current, skip_current_dir_object, multipart_dir_to_skip)) = next_dir.take() {
+                if opts.identifier_tree_leaf.is_some() {
+                    let relative = current
+                        .strip_prefix(&opts.base_dir)
+                        .ok_or_else(|| DiskError::other("identifier-tree walk escaped its root"))?;
+                    if relative.split('/').filter(|component| !component.is_empty()).count() > 512 {
+                        return Err(DiskError::other("identifier-tree walk exceeds its directory depth limit"));
+                    }
                 }
+                // Strip the current directory before trimming its trailing slash.
+                let forward_rest = opts.forward_to.as_deref().and_then(|marker| marker.strip_prefix(&current));
+                let forward = forward_rest.map(|rest| rest.split_once('/').map_or(rest, |(component, _)| component));
+                let prefix = std::mem::take(&mut initial_prefix);
 
                 if opts.limit > 0 && *objs_returned >= opts.limit {
                     return Ok(true);
                 }
 
-                let name = path_join_buf(&[current.as_str(), entry.as_str()]);
+                // TODO(backlog): add directory listing lock to prevent concurrent enumeration
 
-                while let Some((last_name, _, _, _, _)) = dir_stack.last()
-                    && *last_name < name
+                // Keep the existing in-memory sort contract, but bound each directory-entry
+                // read rather than treating the whole enumeration as one stalled disk
+                // operation. Object listing keeps using per-entry stall deadlines through
+                // `read_dir_entries_with_walk_stall` so wide prefixes can still be handled
+                // as a single logical read in API semantics.
+                let read_dir_started = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
+                let dir_path_abs = self.io_get_object_path(&opts.bucket, current.trim_start_matches(SLASH_SEPARATOR))?;
+                let read_dir_result = if let Some(leaf) = opts.identifier_tree_leaf.as_deref() {
+                    read_identifier_tree_entries(&dir_path_abs, leaf, stall).await
+                } else {
+                    read_dir_entries_with_walk_stall(&dir_path_abs, -1, stall).await
+                };
+                let read_dir_result = match read_dir_result {
+                    Err(err) if err == Error::FileNotFound && !skip_access_checks(&opts.bucket) => {
+                        let volume_dir = self.io_get_bucket_path(&opts.bucket)?;
+                        if let Err(access_err) = cached_access(&volume_dir).await {
+                            Err(to_access_error(access_err, DiskError::VolumeAccessDenied).into())
+                        } else {
+                            Err(err)
+                        }
+                    }
+                    result => result,
+                };
+                if let Some(started) = read_dir_started {
+                    rustfs_io_metrics::record_list_objects_local_read_dir(
+                        rustfs_io_metrics::ListObjectsLocalReadDirObservation {
+                            outcome: if read_dir_result.is_ok() {
+                                rustfs_io_metrics::LIST_OBJECTS_LOCAL_READ_DIR_OUTCOME_OK
+                            } else {
+                                rustfs_io_metrics::LIST_OBJECTS_LOCAL_READ_DIR_OUTCOME_ERROR
+                            },
+                            requested_count: -1,
+                            returned_entries: read_dir_result.as_ref().map_or(0, Vec::len),
+                            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            is_root: current.trim_matches('/').is_empty(),
+                            has_filter_prefix: !prefix.is_empty(),
+                            has_forward: forward.is_some(),
+                        },
+                    );
+                }
+
+                let mut entries = match read_dir_result {
+                    Ok(res) => res,
+                    Err(e) => {
+                        if e != DiskError::VolumeNotFound && e != Error::FileNotFound {
+                            error!(
+                                event = EVENT_DISK_LOCAL_SCAN_FAILED,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                                path = %current,
+                                operation = "list_dir",
+                                error = ?e,
+                                "Disk local scan failed"
+                            );
+                            return Err(e);
+                        }
+
+                        if opts.report_notfound && e == Error::FileNotFound && current == opts.base_dir {
+                            return Err(DiskError::FileNotFound);
+                        }
+
+                        continue 'walk;
+                    }
+                };
+
+                if entries.is_empty() {
+                    continue 'walk;
+                }
+
+                let current = current.trim_matches('/').to_owned();
+
+                let bucket = opts.bucket.as_str();
+
+                let mut dir_objes = HashSet::new();
+
+                // First-level filtering
+                for item in entries.iter_mut() {
+                    // check limit
+                    if opts.limit > 0 && *objs_returned >= opts.limit {
+                        return Ok(true);
+                    }
+                    // check multipart dir
+                    if skip_current_dir_object
+                        && let Some(ref dir_to_skip) = multipart_dir_to_skip
+                        && dir_to_skip.contains(item.trim_end_matches(SLASH_SEPARATOR))
+                    {
+                        item.clear();
+                        continue;
+                    }
+                    // check prefix
+                    if !prefix.is_empty() && !item.starts_with(prefix) {
+                        item.clear();
+                        continue;
+                    }
+
+                    if let Some(forward) = forward
+                        && item.as_str() < forward
+                    {
+                        item.clear();
+                        continue;
+                    }
+
+                    if item.ends_with(SLASH_SEPARATOR) {
+                        if item.ends_with(GLOBAL_DIR_SUFFIX_WITH_SLASH) {
+                            let marker_name = item.trim_end_matches(GLOBAL_DIR_SUFFIX_WITH_SLASH);
+                            // Directory markers must resolve to a child of the current directory.
+                            if matches!(marker_name, "" | "." | "..") {
+                                item.clear();
+                                continue;
+                            }
+                            let entry = format!("{marker_name}{SLASH_SEPARATOR}");
+                            dir_objes.insert(entry.clone());
+                            *item = entry;
+                            continue;
+                        }
+
+                        item.truncate(item.trim_end_matches(SLASH_SEPARATOR).len());
+                        continue;
+                    }
+
+                    let entry = std::mem::take(item);
+
+                    if entry.ends_with(STORAGE_FORMAT_FILE) {
+                        if skip_current_dir_object {
+                            continue;
+                        }
+
+                        let metadata = with_walk_stall_timeout(stall, self.read_listing_metadata(bucket, &current))
+                            .await?
+                            .bytes;
+
+                        let entry = entry.strip_suffix(STORAGE_FORMAT_FILE).unwrap_or_default();
+                        let name = entry.trim_end_matches(SLASH_SEPARATOR);
+                        let name = decode_dir_object(format!("{}/{}", current, name).as_str());
+
+                        if opts.limit <= 0
+                            || (opts.forward_to.as_ref().is_none_or(|marker| &name >= marker)
+                                && metadata_counts_toward_limit(&metadata))
+                        {
+                            *objs_returned += 1;
+                        }
+
+                        write_metacache_obj(
+                            out,
+                            &MetaCacheEntry {
+                                name,
+                                metadata,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+
+                        continue;
+                    }
+                }
+
+                entries.retain(|entry| !entry.is_empty());
+                entries.sort_unstable();
+
+                // Every entry left here is a directory. Compare it as the key prefix it
+                // stands for, slash included: "s-x" sorts after "s" as a name, but all
+                // of "s-x/..." sorts before "s/..." ('-' < '/'), so a scan resuming
+                // inside "s/" has to leave "s-x" out even though it comes later.
+                if let Some(forward) = forward_rest {
+                    entries.retain(|entry| {
+                        let key = if entry.ends_with(SLASH_SEPARATOR) {
+                            std::borrow::Cow::Borrowed(entry.as_str())
+                        } else {
+                            std::borrow::Cow::Owned(format!("{entry}{SLASH_SEPARATOR}"))
+                        };
+                        key.as_ref() >= forward || forward.starts_with(key.as_ref())
+                    });
+                }
+
+                ScanFrame {
+                    current,
+                    entries,
+                    entry_idx: 0,
+                    dir_objes,
+                    dir_stack: Vec::new(),
+                    remaining_hidden: opts.hidden_entry_budget,
+                    prefetched_batch: None,
+                    adaptive_batch_cap: WALK_DIR_BATCH_SIZE,
+                }
+            } else if let Some(parent) = ancestors.pop() {
+                parent
+            } else {
+                return Ok(false);
+            };
+
+            loop {
+                let ScanFrame {
+                    current,
+                    entries,
+                    entry_idx,
+                    dir_objes,
+                    dir_stack,
+                    remaining_hidden,
+                    prefetched_batch,
+                    adaptive_batch_cap,
+                } = &mut frame;
+
+                let entry = entries.get(*entry_idx);
+                let name = entry.map(|entry| path_join_buf(&[current.as_str(), entry.as_str()]));
+
+                while let Some((dir, skip_object, dir_to_skip, scan_required, verify_prefix)) =
+                    dir_stack.pop_if(|(pending, _, _, _, _)| name.as_ref().is_none_or(|name| &*pending < name))
                 {
-                    // A prior iteration of this same loop may have just recursed
-                    // into a pending subdirectory and hit the page limit there.
-                    // Popping and recursing into another one anyway would still
-                    // scan (and emit entries for) a directory beyond where the
-                    // page was supposed to stop - stop draining the stack the
-                    // moment the limit is reached, same as the check below this
-                    // loop guards against for the current entry itself.
                     if opts.limit > 0 && *objs_returned >= opts.limit {
                         return Ok(true);
                     }
 
-                    let (pop, skip_object, dir_to_skip, scan_required, verify_prefix) =
-                        dir_stack.pop().expect("operation should succeed");
                     if verify_prefix {
-                        match self.probe_listing_prefix(opts, &pop, &mut remaining_hidden).await? {
+                        match self.probe_listing_prefix(opts, &dir, remaining_hidden).await? {
                             PrefixListingProbe::Empty => continue,
                             PrefixListingProbe::Visible => {}
                             PrefixListingProbe::Cut(entries) => {
@@ -12206,61 +13477,40 @@ impl LocalDisk {
                             }
                         }
                     }
-                    let more_ready_in_batch = !(opts.recursive && scan_required)
-                        && prefetched_batch.as_ref().is_some_and(|b| b.remaining > 0 && !b.rx.is_empty());
+                    let descend = opts.recursive && scan_required;
+                    let more_ready_in_batch = entry.is_some()
+                        && !descend
+                        && prefetched_batch
+                            .as_ref()
+                            .is_some_and(|batch| batch.remaining > 0 && !batch.rx.is_empty());
+                    let prefix = MetaCacheEntry {
+                        name: dir,
+                        ..Default::default()
+                    };
                     if more_ready_in_batch {
-                        out.write_obj_buffered(&MetaCacheEntry {
-                            name: pop.clone(),
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(metacache_write_error)?;
+                        out.write_obj_buffered(&prefix).await.map_err(metacache_write_error)?;
                     } else {
-                        write_metacache_obj(
-                            out,
-                            &MetaCacheEntry {
-                                name: pop.clone(),
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
+                        write_metacache_obj(out, &prefix).await?;
                     }
-
-                    let scan_path = pop.clone();
-                    if opts.recursive && scan_required {
-                        match self
-                            .scan_dir(pop, prefix.clone(), opts, out, objs_returned, skip_object, dir_to_skip)
-                            .await
-                        {
-                            Ok(true) => return Ok(true),
-                            Ok(false) => {}
-                            Err(er) => {
-                                if !er.is_metacache_output_stream_closed() {
-                                    error!(
-                                        event = EVENT_DISK_LOCAL_SCAN_FAILED,
-                                        component = LOG_COMPONENT_ECSTORE,
-                                        subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                                        path = %scan_path,
-                                        operation = "scan_dir",
-                                        error = ?er,
-                                        "Disk local scan failed"
-                                    );
-                                }
-                                return Err(er);
-                            }
+                    if descend {
+                        next_dir = Some((prefix.name, skip_object, dir_to_skip));
+                        // The final child needs no continuation for this directory.
+                        if entry.is_some() || !dir_stack.is_empty() {
+                            ancestors.push(frame);
                         }
+                        continue 'walk;
                     }
                 }
 
-                // The while-loop above may have just recursed into a pending
-                // subdirectory and hit the page limit there. `name` sorts after
-                // that subdirectory's entries, so emitting it now would hand the
-                // caller a continuation marker past the subdirectory's unscanned
-                // tail, permanently skipping those keys on the next page instead
-                // of just deferring them to it.
+                let Some((entry, name)) = entry.zip(name) else {
+                    continue 'walk;
+                };
                 if opts.limit > 0 && *objs_returned >= opts.limit {
                     return Ok(true);
                 }
+
+                let batch_start = *entry_idx;
+                *entry_idx += 1;
 
                 if let Some(leaf) = opts.identifier_tree_leaf.as_deref()
                     && entry != leaf
@@ -12268,7 +13518,7 @@ impl LocalDisk {
                     // Identifier directories can be namespaces at any depth,
                     // including components named tables or maintenance. Their
                     // own object metadata is outside this selected leaf scan.
-                    schedule_dir(&mut dir_stack, format!("{name}/"), true, None, true, false);
+                    schedule_dir(dir_stack, format!("{name}/"), true, None, true, false);
                     continue;
                 }
 
@@ -12304,11 +13554,11 @@ impl LocalDisk {
                                         || raw_res.as_ref().map_or(true, |r| r.has_namespace_child_candidate);
                                     let volume_dir = batch.volume_dir.clone();
                                     if stop {
-                                        prefetched_batch = None;
+                                        *prefetched_batch = None;
                                     }
                                     break (volume_dir, raw_res);
                                 }
-                                prefetched_batch = None;
+                                *prefetched_batch = None;
                                 if spawned {
                                     return Err(DiskError::other("listing metadata batch closed unexpectedly"));
                                 }
@@ -12317,16 +13567,16 @@ impl LocalDisk {
                             let batch_limit = if opts.limit > 0 {
                                 usize::try_from(opts.limit - *objs_returned)
                                     .unwrap_or(1)
-                                    .min(adaptive_batch_cap)
+                                    .min(*adaptive_batch_cap)
                             } else {
-                                adaptive_batch_cap
+                                *adaptive_batch_cap
                             };
                             let batch_names = if opts.identifier_tree_leaf.is_none()
                                 && batch_limit > 1
                                 && dir_objes.is_empty()
                                 && dir_stack.iter().all(|(_, _, _, scan_required, _)| !*scan_required)
                             {
-                                entries[entry_idx..]
+                                entries[batch_start..]
                                     .iter()
                                     .take_while(|c| !c.is_empty())
                                     .take(batch_limit)
@@ -12335,7 +13585,7 @@ impl LocalDisk {
                             } else {
                                 vec![meta.name.clone()]
                             };
-                            prefetched_batch = Some(self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?);
+                            *prefetched_batch = Some(self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?);
                         };
                         match raw_res {
                             Ok(read) => Ok(read),
@@ -12352,7 +13602,7 @@ impl LocalDisk {
 
                 match metadata_read {
                     Ok(read) => {
-                        adaptive_batch_cap = WALK_DIR_BATCH_SIZE;
+                        *adaptive_batch_cap = WALK_DIR_BATCH_SIZE;
                         if is_dir_obj {
                             meta.name = meta.name.trim_end_matches(GLOBAL_DIR_SUFFIX_WITH_SLASH).to_owned();
                             meta.name.push_str(SLASH_SEPARATOR);
@@ -12360,7 +13610,9 @@ impl LocalDisk {
 
                         meta.metadata = read.bytes;
 
-                        if opts.limit <= 0 || read.counts_toward_limit {
+                        if opts.limit <= 0
+                            || (opts.forward_to.as_ref().is_none_or(|marker| &meta.name >= marker) && read.counts_toward_limit)
+                        {
                             *objs_returned += 1;
                         }
 
@@ -12393,7 +13645,7 @@ impl LocalDisk {
                                 dir_name.push_str(SLASH_SEPARATOR);
                             }
                             schedule_dir(
-                                &mut dir_stack,
+                                dir_stack,
                                 dir_name,
                                 true,
                                 if dir_to_skip.is_empty() { None } else { Some(dir_to_skip) },
@@ -12421,7 +13673,7 @@ impl LocalDisk {
                             // separate real directory entry handled above.
                             let mut dir_name = meta.name.clone();
                             dir_name.push_str(SLASH_SEPARATOR);
-                            schedule_dir(&mut dir_stack, dir_name, true, None, true, bounded_probe);
+                            schedule_dir(dir_stack, dir_name, true, None, true, bounded_probe);
                         }
                     }
                     Err(err) => {
@@ -12429,7 +13681,7 @@ impl LocalDisk {
                             if opts.identifier_tree_leaf.is_some() {
                                 continue;
                             }
-                            adaptive_batch_cap = 1;
+                            *adaptive_batch_cap = 1;
                             // NOT an object, append to stack (with slash)
                             // If dirObject, but no metadata (which is unexpected) we skip it.
                             if !is_dir_obj && {
@@ -12449,7 +13701,7 @@ impl LocalDisk {
                                         .await?
                                 };
                                 if listable {
-                                    schedule_dir(&mut dir_stack, meta.name, false, None, true, bounded_probe);
+                                    schedule_dir(dir_stack, meta.name, false, None, true, bounded_probe);
                                 }
                             }
 
@@ -12470,61 +13722,7 @@ impl LocalDisk {
                     }
                 };
             }
-
-            while let Some((dir, skip_object, dir_to_skip, scan_required, verify_prefix)) = dir_stack.pop() {
-                if opts.limit > 0 && *objs_returned >= opts.limit {
-                    return Ok(true);
-                }
-
-                if verify_prefix {
-                    match self.probe_listing_prefix(opts, &dir, &mut remaining_hidden).await? {
-                        PrefixListingProbe::Empty => continue,
-                        PrefixListingProbe::Visible => {}
-                        PrefixListingProbe::Cut(entries) => {
-                            for entry in entries {
-                                write_metacache_obj(out, &entry).await?;
-                            }
-                            return Ok(true);
-                        }
-                    }
-                }
-                write_metacache_obj(
-                    out,
-                    &MetaCacheEntry {
-                        name: dir.clone(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-
-                let scan_path = dir.clone();
-                if opts.recursive && scan_required {
-                    match self
-                        .scan_dir(dir, prefix.clone(), opts, out, objs_returned, skip_object, dir_to_skip)
-                        .await
-                    {
-                        Ok(true) => return Ok(true),
-                        Ok(false) => {}
-                        Err(er) => {
-                            if !er.is_metacache_output_stream_closed() {
-                                error!(
-                                    event = EVENT_DISK_LOCAL_SCAN_FAILED,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                                    path = %scan_path,
-                                    operation = "scan_dir",
-                                    error = ?er,
-                                    "Disk local recursive scan failed"
-                                );
-                            }
-                            return Err(er);
-                        }
-                    }
-                }
-            }
-
-            Ok(false)
-        })
+        }
     }
 
     /// Whether the backing directory of plain object `object_name` also holds
@@ -13076,6 +14274,22 @@ fn local_disk_object_path(root: &Path, bucket: &str, key: &str) -> Result<PathBu
     Ok(path)
 }
 
+fn local_disk_bucket_and_object_path_with_mount_lease(
+    root: &Path,
+    #[cfg(target_os = "linux")] mount_lease: Option<&std::fs::File>,
+    bucket: &str,
+    key: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    let (bucket_path, path) = build_local_disk_object_path(root, bucket, key);
+    #[cfg(target_os = "linux")]
+    if let Some(mount_lease) = mount_lease {
+        check_local_disk_valid_object_path_at(root, mount_lease, &bucket_path, &path)?;
+        return Ok((bucket_path, path));
+    }
+    check_local_disk_valid_object_path(root, &bucket_path, &path)?;
+    Ok((bucket_path, path))
+}
+
 #[cfg(not(windows))]
 #[inline]
 fn is_clean_relative_segment(s: &str) -> bool {
@@ -13203,6 +14417,48 @@ fn reject_local_disk_symlink_components_at(root: &Path, root_fd: &std::fs::File,
     }
 }
 
+/// Validate `path` beneath `root_fd` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`
+/// and open the object directory (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) in a
+/// single `openat2` syscall when it already exists as a directory.
+///
+/// Must be called after `metadata_mutation_lease` (and `volume_guard` for
+/// recoverable deletes) has been acquired so the returned directory descriptor
+/// cannot reference a pre-lease stale directory inode.
+#[cfg(target_os = "linux")]
+fn validate_and_open_local_disk_object_dir_at(
+    root: &Path,
+    root_fd: &std::fs::File,
+    path: &Path,
+) -> Result<delete_recovery::PreopenedDeleteDir> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    use rustix::io::Errno;
+
+    let path = normalize_path_cow(path);
+    let relative = disk_path_strip_prefix_normalized(&path, root)?;
+    if relative.as_os_str().is_empty() {
+        return Ok(delete_recovery::PreopenedDeleteDir::Unopened);
+    }
+    let has_dotdot = rustfs_utils::path::unix_path_has_dotdot_segment(relative.as_os_str().as_encoded_bytes());
+    if !has_dotdot {
+        match openat2(
+            root_fd,
+            relative,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Ok(fd) => {
+                return Ok(delete_recovery::PreopenedDeleteDir::Opened(Arc::new(std::fs::File::from(fd))));
+            }
+            Err(Errno::LOOP | Errno::XDEV) => return Err(DiskError::InvalidPath),
+            Err(Errno::NOENT) => return Ok(delete_recovery::PreopenedDeleteDir::MissingOrNotDir),
+            Err(_) => {}
+        }
+    }
+    reject_local_disk_symlink_components_at(root, root_fd, &path)?;
+    Ok(delete_recovery::PreopenedDeleteDir::Unopened)
+}
+
 #[cfg(target_os = "linux")]
 enum LocalDiskPathValidationAtError {
     Unsupported,
@@ -13222,6 +14478,7 @@ fn validate_existing_local_disk_prefix_at(
         return Ok(());
     }
 
+    let has_dotdot = rustfs_utils::path::unix_path_has_dotdot_segment(relative.as_os_str().as_encoded_bytes());
     let mut candidate = relative;
     loop {
         match openat2(
@@ -13235,6 +14492,9 @@ fn validate_existing_local_disk_prefix_at(
             Err(Errno::NOSYS) => return Err(LocalDiskPathValidationAtError::Unsupported),
             Err(Errno::LOOP | Errno::XDEV) => return Err(LocalDiskPathValidationAtError::InvalidPath),
             Err(Errno::NOENT) => {
+                if !has_dotdot {
+                    return Ok(());
+                }
                 let Some(parent) =
                     rustfs_utils::path::unix_path_parent(candidate).filter(|parent| !parent.as_os_str().is_empty())
                 else {
@@ -13372,7 +14632,7 @@ impl LocalDisk {
                 #[cfg(test)]
                 run_owned_file_before_open(&marker_path);
                 let marker = std::fs::File::create(marker_path)?;
-                let sync = effective_durability(&volume).syncs_commit_metadata();
+                let sync = effective_durability(&volume).syncs_recovery_protocol_state();
                 if sync {
                     marker.sync_all()?;
                 }
@@ -13388,7 +14648,7 @@ impl LocalDisk {
             return Ok(true);
         }
         let marker = File::create(marker_path).await.map_err(to_file_error)?;
-        if effective_durability(volume).syncs_commit_metadata() {
+        if effective_durability(volume).syncs_recovery_protocol_state() {
             marker.sync_all().await.map_err(to_file_error)?;
             os::fsync_dir(&data_path).await.map_err(to_file_error)?;
         }
@@ -13461,7 +14721,7 @@ impl LocalDisk {
             DELETE_DATA_DIR_MARKER_PREFIX
         };
         let committed_name = format!("{prefix}{rollback_dir}");
-        let sync = effective_durability(volume).syncs_commit_metadata();
+        let sync = effective_durability(volume).syncs_recovery_protocol_state();
         for entry_path in matching_dirs {
             let reserved_path = entry_path.join(&reserved_name);
             match os::rename_with_namespace_owner(&reserved_path, &entry_path.join(&committed_name), namespace_owner.clone())
@@ -13862,12 +15122,62 @@ impl LocalDisk {
     }
 }
 
-/// Batch positioned reads for local EC shard files in a single `spawn_blocking`.
-///
-/// Collapses per-shard blocking-pool round-trips that dominate warm GET
-/// fan-out on single-node multi-disk topologies.
+/// Shard windows at least this large are copy-bound: reading them concurrently
+/// beats one serial blocking pass, while smaller windows stay coalesced to save
+/// blocking-pool round trips.
 #[cfg(unix)]
+const LOCAL_BATCH_PARALLEL_MIN_SHARD_BYTES: usize = 512 * 1024;
+
+/// Positioned reads for local EC shard files, returned in request order.
+///
+/// Small windows share a single `spawn_blocking`, collapsing per-shard
+/// blocking-pool round-trips that dominate warm GET fan-out on single-node
+/// multi-disk topologies. When every window reaches
+/// `LOCAL_BATCH_PARALLEL_MIN_SHARD_BYTES`, each shard gets its own dispatch so
+/// copies and device reads proceed concurrently.
+///
+/// Enforces the process-wide in-flight read memory budget before allocating
+/// shard buffers and binds each permit to the returned [`Bytes`] lifetime.
+#[cfg(all(unix, test))]
 pub(crate) async fn batch_shard_pread(requests: Vec<(std::path::PathBuf, usize, usize)>) -> Vec<Result<Bytes>> {
+    let lengths: Vec<usize> = requests.iter().map(|(_, _, length)| *length).collect();
+    let Some(permits) = crate::set_disk::read_budget::global_in_flight_read_budget().try_reserve_batch(&lengths) else {
+        return (0..requests.len())
+            .map(|_| Err(crate::set_disk::read_budget::in_flight_read_budget_exhausted_error()))
+            .collect();
+    };
+    let permitted = requests
+        .into_iter()
+        .zip(permits)
+        .map(|((path, offset, length), permit)| (path, offset, length, permit))
+        .collect();
+    batch_shard_pread_with_permits(permitted).await
+}
+
+#[cfg(unix)]
+pub(crate) type PermittedShardPreadRequest = (std::path::PathBuf, usize, usize, crate::set_disk::read_budget::ReadMemoryPermit);
+
+/// Positioned reads for local EC shard files with pre-reserved in-flight byte
+/// permits, returned in request order.
+#[cfg(unix)]
+pub(crate) async fn batch_shard_pread_with_permits(requests: Vec<PermittedShardPreadRequest>) -> Vec<Result<Bytes>> {
+    if requests.len() < 2
+        || requests
+            .iter()
+            .any(|(_, _, length, _)| *length < LOCAL_BATCH_PARALLEL_MIN_SHARD_BYTES)
+    {
+        return batch_shard_pread_blocking(requests).await;
+    }
+    futures::future::join_all(requests.into_iter().map(|request| batch_shard_pread_blocking(vec![request])))
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Read every request in turn inside one `spawn_blocking`.
+#[cfg(unix)]
+async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -> Vec<Result<Bytes>> {
     let n = requests.len();
     let metrics = rustfs_io_metrics::LocalBatchReadMetrics::capture();
     let submitted = metrics.as_ref().map(|_| std::time::Instant::now());
@@ -13875,7 +15185,7 @@ pub(crate) async fn batch_shard_pread(requests: Vec<(std::path::PathBuf, usize, 
     let diagnostic = crate::diagnostics::batch_read_diagnostics::Sample::capture();
     tokio::task::spawn_blocking(move || {
         use rustfs_io_metrics::LocalBatchReadStage;
-        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
 
         // The disabled build expands directly to the original operation.
         macro_rules! diagnostic_stage {
@@ -13910,7 +15220,7 @@ pub(crate) async fn batch_shard_pread(requests: Vec<(std::path::PathBuf, usize, 
             metrics.record_batch(n);
         }
         let mut results = Vec::with_capacity(n);
-        for (file_path, offset, length) in requests {
+        for (file_path, offset, length, permit) in requests {
             #[cfg(feature = "diagnostic-local-batch")]
             let _index = results.len();
             let mut total = 0usize;
@@ -13943,32 +15253,55 @@ pub(crate) async fn batch_shard_pread(requests: Vec<(std::path::PathBuf, usize, 
                         metrics.as_deref(),
                         LocalBatchReadStage::Read,
                         || {
-                            if offset == 0 {
-                                use std::io::Read as _;
-                                total = (&file)
-                                    .take(u64::try_from(length).unwrap_or(u64::MAX))
-                                    .read_to_end(&mut buf)
-                                    .map_err(DiskError::from)?;
-                                if total < length {
+                            // Preload the requested window before reading it. Kernel
+                            // readahead is advisory and may still extend past the
+                            // window, so the tail is reclaimed after the read below.
+                            #[cfg(target_os = "linux")]
+                            if let (Ok(start), Ok(len)) = (u64::try_from(offset), u64::try_from(length)) {
+                                let _ = rustix::fs::fadvise(
+                                    &file,
+                                    start,
+                                    std::num::NonZeroU64::new(len),
+                                    rustix::fs::Advice::WillNeed,
+                                );
+                            }
+                            // `with_capacity` reserves exactly `length` bytes, so each
+                            // positioned read fills only the remaining requested span
+                            // without zero-initializing it first.
+                            while total < length {
+                                let position = u64::try_from(offset + total).map_err(|_| DiskError::FileCorrupt)?;
+                                let nbytes = match rustix::io::pread(&file, rustix::buffer::spare_capacity(&mut buf), position) {
+                                    Ok(nbytes) => nbytes,
+                                    Err(rustix::io::Errno::INTR) => continue,
+                                    Err(err) => return Err(DiskError::from(std::io::Error::from(err))),
+                                };
+                                if nbytes == 0 {
                                     return Err(DiskError::FileCorrupt);
                                 }
-                            } else {
-                                buf.resize(length, 0);
-                                while total < length {
-                                    let nbytes = file
-                                        .read_at(&mut buf[total..], u64::try_from(offset + total).unwrap_or(u64::MAX))
-                                        .map_err(DiskError::from)?;
-                                    if nbytes == 0 {
-                                        return Err(DiskError::FileCorrupt);
-                                    }
-                                    total += nbytes;
+                                total += nbytes;
+                            }
+                            // Keep a cold shard window from evicting unrelated data
+                            // when the kernel over-reads. The requested tail page is
+                            // retained because its final bytes may share a page with
+                            // the readahead range.
+                            #[cfg(target_os = "linux")]
+                            if let Ok(page) = mmap_page_size() {
+                                let aligned_end = end
+                                    .checked_add(page.saturating_sub(1))
+                                    .map(|value| value / page * page)
+                                    .unwrap_or(end);
+                                if aligned_end < meta.len()
+                                    && let Some(reclaim_len) = std::num::NonZeroU64::new(meta.len() - aligned_end)
+                                {
+                                    let _ =
+                                        rustix::fs::fadvise(&file, aligned_end, Some(reclaim_len), rustix::fs::Advice::DontNeed);
                                 }
                             }
                             Ok::<_, DiskError>(())
                         }
                     ))?;
                 }
-                Ok(Bytes::from(buf))
+                Ok(permit.wrap_vec(buf))
             })();
             #[cfg(feature = "diagnostic-local-batch")]
             if let Some(sample) = &diagnostic {
@@ -14012,6 +15345,18 @@ fn measure_local_batch_stage<T>(
         metrics.record_stage(stage, result.is_ok(), started.elapsed());
     }
     result
+}
+
+impl LocalDisk {
+    async fn check_deferred_org_volume(&self, org_volume: &str) -> Result<()> {
+        let org_volume_path = self.io_get_bucket_path(org_volume)?;
+        if !skip_access_checks(org_volume) {
+            cached_access(&org_volume_path)
+                .await
+                .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -14140,13 +15485,16 @@ impl DiskAPI for LocalDisk {
     }
 
     fn endpoint(&self) -> Endpoint {
-        self.endpoint.clone()
+        self.current_endpoint()
     }
 
     async fn close(&self) -> Result<()> {
         if let Some(history) = self.publication_history.as_ref() {
             history.invalidate();
         }
+        let io_root = self.io_root();
+        clear_part_txn_receipts_under(io_root, &self.root);
+        delete_recovery::clear_delete_receipts_under(io_root, &self.root);
         // This disk instance is being retired (e.g. replaced by renew_disk on
         // reconnect). Drop its cached descriptors so a replacement instance's
         // invalidations are never defeated by this one continuing to serve stale
@@ -14161,14 +15509,9 @@ impl DiskAPI for LocalDisk {
     }
 
     fn get_disk_location(&self) -> DiskLocation {
+        let pool_idx = self.endpoint_pool_idx.load(Ordering::Acquire);
         DiskLocation {
-            pool_idx: {
-                if self.endpoint.pool_idx < 0 {
-                    None
-                } else {
-                    Some(self.endpoint.pool_idx as usize)
-                }
-            },
+            pool_idx: { if pool_idx < 0 { None } else { Some(pool_idx as usize) } },
             set_idx: {
                 if self.endpoint.set_idx < 0 {
                     None
@@ -14188,21 +15531,18 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn get_disk_id(&self) -> Result<Option<Uuid>> {
-        let format_info = {
+        let (id, cached_file_info) = {
             let format_info = self.format_info.read().await;
-            format_info.clone()
-        };
-
-        let id = format_info.id;
-
-        if format_info.file_info.is_some() && id.is_some() {
-            // Reuse the cached disk id only when the cached format check is fresh.
-            if let Some(last_check) = format_info.last_check
+            let id = format_info.id;
+            if format_info.file_info.is_some()
+                && id.is_some()
+                && let Some(last_check) = format_info.last_check
                 && last_check.unix_timestamp() + 1 >= OffsetDateTime::now_utc().unix_timestamp()
             {
                 return Ok(id);
             }
-        }
+            (id, format_info.file_info.clone())
+        };
 
         let file_meta = match self.check_format_json().await {
             Ok(meta) => meta,
@@ -14213,12 +15553,13 @@ impl DiskAPI for LocalDisk {
                     format_info.data = Bytes::new();
                     format_info.file_info = None;
                     format_info.last_check = None;
+                    format_info.slot_cohort = None;
                 }
                 return Err(err);
             }
         };
 
-        if let Some(file_info) = &format_info.file_info
+        if let Some(file_info) = &cached_file_info
             && super::fs::same_file(&file_meta, file_info)
         {
             let mut format_info = self.format_info.write().await;
@@ -14251,11 +15592,21 @@ impl DiskAPI for LocalDisk {
             return Err(DiskError::InconsistentDisk);
         }
 
+        let data_bytes: Bytes = b.into();
+        let slot_cohort = fm.erasure.sets.get(m).map(|cohort| CachedSlotCohort {
+            disk_id,
+            data: data_bytes.clone(),
+            set: m,
+            physical_slot: n,
+            disk_ids: cohort.clone(),
+        });
+
         let mut format_info = self.format_info.write().await;
         format_info.id = Some(disk_id);
         format_info.file_info = Some(file_meta);
-        format_info.data = b.into();
+        format_info.data = data_bytes;
         format_info.last_check = Some(OffsetDateTime::now_utc());
+        format_info.slot_cohort = slot_cohort;
         drop(format_info);
 
         Ok(Some(disk_id))
@@ -14287,6 +15638,62 @@ impl DiskAPI for LocalDisk {
     async fn write_all(&self, volume: &str, path: &str, data: Bytes) -> Result<()> {
         crate::hp_guard!("LocalDisk::write_all");
         self.write_all_public(volume, path, data).await
+    }
+
+    async fn write_format_control(&self, path: &str, data: Bytes) -> Result<()> {
+        super::validate_format_control_path(path)?;
+        let file_path = self.io_get_object_open_path(RUSTFS_META_BUCKET, path)?;
+        let base = self.io_root().to_path_buf();
+        let root = self.publication_root.clone();
+        let backend = Arc::clone(&self.io_backend);
+        let format_info = (path == super::FORMAT_CONFIG_FILE).then(|| Arc::clone(&self.format_info));
+        let path = path.to_owned();
+        let owner = os::acquire_namespace_mutation_lease_with_owner(&self.format_control_key, None).await;
+        self.blocking_queue
+            .run_fsync_cancellable(move |is_cancelled| {
+                let _owner = owner;
+                if is_cancelled() {
+                    return Err(IoError::new(ErrorKind::Interrupted, "format control publication cancelled"));
+                }
+                let invalidate = || {
+                    backend.invalidate_cached_fds_under(RUSTFS_META_BUCKET, &path);
+                    if let Some(format_info) = &format_info {
+                        let mut format_info = format_info.blocking_write();
+                        format_info.data = Bytes::new();
+                        format_info.id = None;
+                        format_info.file_info = None;
+                        format_info.last_check = None;
+                        format_info.slot_cohort = None;
+                    }
+                };
+                // The native owner outlives a cancelled RPC. Both invalidations
+                // run there, with cache guards released throughout filesystem I/O.
+                invalidate();
+                let publish = || {
+                    let pinned = validate_format_control_publication(&file_path, &data, &base, &root)?;
+                    #[cfg(unix)]
+                    let mut pinned = pinned;
+                    #[cfg(unix)]
+                    let leaf = pinned.pop().ok_or(DiskError::InvalidPath)?;
+                    #[cfg(not(unix))]
+                    let _pinned = pinned;
+                    os::replace_multipart_source_metadata_with_leaf_fd(
+                        &file_path,
+                        &data,
+                        &base,
+                        &root,
+                        #[cfg(unix)]
+                        Some(leaf),
+                    )
+                };
+                let result = publish();
+                invalidate();
+                crate::bucket::metadata_sys::bump_local_meta_mutation_gen();
+                result
+            })
+            .await
+            .map_err(to_file_error)
+            .map_err(DiskError::from)
     }
 
     async fn compare_and_update_file(
@@ -14322,7 +15729,7 @@ impl DiskAPI for LocalDisk {
 
             let file_path = self.io_get_object_path(volume, path)?;
             let path = path.to_string();
-            let sync_metadata = effective_durability(volume).syncs_commit_metadata();
+            let sync_metadata = effective_durability(volume).syncs_recovery_protocol_state();
             os::record_native_publication(&file_path);
             #[cfg(target_os = "linux")]
             let mount_lease = self.mount_lease.clone();
@@ -14455,7 +15862,7 @@ impl DiskAPI for LocalDisk {
         #[cfg(windows)]
         {
             let file_path = self.io_get_object_path(volume, path)?;
-            let sync_metadata = effective_durability(volume).syncs_commit_metadata();
+            let sync_metadata = effective_durability(volume).syncs_recovery_protocol_state();
             let publication_root = self.publication_root.clone();
             return Ok(spawn_blocking_with_disk_io_permit(None, move || {
                 #[cfg(test)]
@@ -14510,6 +15917,21 @@ impl DiskAPI for LocalDisk {
         )
         .map_err(DiskError::from)?;
         fi.validate(ValidationMode::RequireErasure)?;
+        let frame_size = crate::object_api::persisted_ec_read_quantum(
+            &fi.metadata,
+            codec_erasure.block_size,
+            codec_erasure.data_shards,
+            codec_erasure.shard_size(),
+        )
+        .map_err(|_| DiskError::FileCorrupt)?
+        .unwrap_or_else(|| codec_erasure.shard_size());
+        // Staged writes wait for this scan before publication. Bound each stalled read
+        // independently so a large shard can keep making progress.
+        let read_stall = if volume == RUSTFS_META_TMP_BUCKET {
+            get_object_disk_read_timeout()
+        } else {
+            Duration::ZERO
+        };
         for (i, part) in fi.parts.iter().enumerate() {
             let checksum_info = erasure.get_checksum_info(part.number);
             let checksum_algo = if fi.uses_legacy_checksum && checksum_info.algorithm == HashAlgorithm::HighwayHash256S {
@@ -14531,10 +15953,14 @@ impl DiskAPI for LocalDisk {
                     &part_path,
                     codec_erasure.shard_file_size(part.size as i64) as usize,
                     checksum_algo,
-                    codec_erasure.shard_size(),
+                    frame_size,
+                    read_stall,
                 )
                 .await
                 .err();
+            if !read_stall.is_zero() && matches!(err, Some(DiskError::Timeout)) {
+                return Err(DiskError::Timeout);
+            }
             resp.results[i] = conv_part_err_to_int(&err);
             if resp.results[i] == CHECK_PART_UNKNOWN
                 && let Some(err) = err
@@ -14570,43 +15996,43 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_parts(&self, bucket: &str, paths: &[String]) -> Result<Vec<ObjectPartInfo>> {
-        if bucket == RUSTFS_META_MULTIPART_BUCKET && !paths.is_empty() {
-            let mut cached_parts = Vec::with_capacity(paths.len());
-            let mut all_cached = true;
-            let mut verified_source: Option<(&str, PathBuf)> = None;
-            for path_str in paths {
-                let Some(num) = Path::new(path_str)
-                    .file_name()
-                    .and_then(|v| v.to_str())
-                    .and_then(|v| v.strip_prefix("part."))
-                    .and_then(|v| v.strip_suffix(".meta"))
-                    .and_then(|v| v.parse::<usize>().ok())
-                else {
-                    all_cached = false;
-                    break;
-                };
-                let scope_root = multipart_staging::upload_scope_root(path_str, true);
-                let (source, head_already_verified) = match verified_source.as_ref() {
-                    Some((prev_root, prev_source)) if *prev_root == scope_root => (prev_source, true),
-                    _ => {
-                        let Ok(source) = self.io_get_object_open_path(bucket, scope_root) else {
-                            all_cached = false;
-                            break;
-                        };
-                        verified_source = Some((scope_root, source));
-                        (&verified_source.as_ref().expect("just initialized").1, false)
+        if bucket == RUSTFS_META_MULTIPART_BUCKET
+            && let Some(first_key) = paths.first()
+            && let Some((first_scope, first_dir, first_num)) = multipart_staging::parse_canonical_part_meta_key(first_key)
+        {
+            let (_, first_source) = build_local_disk_object_path(self.io_root(), RUSTFS_META_MULTIPART_BUCKET, first_scope);
+            if multipart_source_state::has_cached_active_multipart_source_part(&first_source, first_dir, first_num) {
+                let permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+                let resolve = self.part_path_resolver();
+                let keys = paths.to_owned();
+                let cached = spawn_blocking_with_disk_io_permit(permit, move || {
+                    let mut parts = Vec::with_capacity(keys.len());
+                    let mut verified: Option<(&str, &str, PathBuf)> = None;
+                    for key in &keys {
+                        let (scope, dir_str, num) = multipart_staging::parse_canonical_part_meta_key(key)?;
+                        let same_head = verified
+                            .as_ref()
+                            .is_some_and(|(prev_scope, prev_dir, _)| *prev_scope == scope && *prev_dir == dir_str);
+                        if !same_head {
+                            let resolved_data_dir = resolve(RUSTFS_META_MULTIPART_BUCKET, &format!("{scope}/{dir_str}")).ok()?;
+                            let source = resolved_data_dir.parent()?.to_path_buf();
+                            verified = Some((scope, dir_str, source));
+                        }
+                        let (_, expected_dir, source) = verified.as_ref()?;
+                        parts.push(multipart_source_state::get_active_multipart_source_part_with_head_in_dir(
+                            source,
+                            Some(*expected_dir),
+                            num,
+                            same_head,
+                        )?);
                     }
-                };
-                let Some(part) =
-                    multipart_source_state::get_active_multipart_source_part_with_head(source, num, head_already_verified)
-                else {
-                    all_cached = false;
-                    break;
-                };
-                cached_parts.push(part);
-            }
-            if all_cached {
-                return Ok(cached_parts);
+                    Some(parts)
+                })
+                .await
+                .map_err(DiskError::from)?;
+                if let Some(parts) = cached {
+                    return Ok(parts);
+                }
             }
         }
         let volume_dir = self.io_get_bucket_path(bucket)?;
@@ -14720,10 +16146,18 @@ impl DiskAPI for LocalDisk {
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), src_volume, src_path)?;
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), dst_volume, dst_path)?;
         multipart_staging::reject_noncanonical_scope(&self.root, self.io_root(), src_volume, src_path)?;
-        let source_owner = self.multipart_source_owner(dst_volume, dst_path, true, false, None).await?;
-        let admission = self.multipart_source_admission(dst_volume, dst_path, true, false)?;
+        let usage_owner = self.usage_watch_binding.owner(src_volume, None);
+        let usage_owner = if src_volume == dst_volume {
+            usage_owner
+        } else {
+            self.usage_watch_binding.owner(dst_volume, usage_owner)
+        };
+        // Lock ordering: usage_owner -> UploadEntry.lock -> NamespaceMutationLock.
+        let upload_lock = self.lookup_multipart_upload_lock(dst_volume, dst_path, true)?;
+        let source_owner = Self::acquire_multipart_source_owner_with_handle(upload_lock.as_ref(), false, usage_owner).await;
         let (src_volume_dir, src_file_path) = self.io_get_bucket_and_object_path(src_volume, src_path)?;
         let (dst_volume_dir, dst_file_path) = self.io_get_bucket_and_object_path(dst_volume, dst_path)?;
+        let admission = self.multipart_source_admission_after_validated_part_path(dst_volume, dst_path)?;
         if !skip_access_checks(src_volume) {
             super::fs::access_std(&src_volume_dir).map_err(|err| to_access_error(err, DiskError::VolumeAccessDenied))?;
         }
@@ -14739,11 +16173,21 @@ impl DiskAPI for LocalDisk {
 
         let durability = effective_durability(dst_volume);
         let part = ObjectPartInfo::unmarshal(&meta)?;
-        let integrity_prep = if let Some(integrity) = part.integrity {
+        if part.number == 0
+            || dst_file_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("part."))
+                .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<usize>().ok())
+                != Some(part.number)
+        {
+            return Err(DiskError::FileCorrupt);
+        }
+        let integrity_prep = if let Some(integrity) = part.integrity.clone() {
             integrity.validate()?;
             if usize::try_from(integrity.number).map_err(|_| DiskError::FileCorrupt)? != part.number
                 || usize::try_from(integrity.size).map_err(|_| DiskError::FileCorrupt)? != part.size
-                || dst_file_path.file_name().and_then(|name| name.to_str()) != Some(format!("part.{}", part.number).as_str())
             {
                 return Err(DiskError::FileCorrupt);
             }
@@ -14757,349 +16201,627 @@ impl DiskAPI for LocalDisk {
         } else {
             None
         };
-        let sync = durability.syncs_data_shards() || durability.syncs_commit_metadata();
+        let sync = durability.syncs_data_shards() || durability.syncs_metadata_files() || durability.syncs_commit_directories();
         let publication_root = self.publication_root.clone();
         let admission_source = admission.as_ref().map(|a| a.source().to_path_buf());
-        if let Some(ref source) = admission_source {
-            multipart_source_state::begin_active_multipart_part_transaction(source, part.number);
-        }
+        let admission_source_for_err = admission_source.clone();
+        let part_number = part.number;
         os::record_native_publication(&transaction_path);
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&transaction_path, source_owner).await;
-        let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<Result<()>> {
-            if let Some(ref admission) = admission
-                && let Err(err) = admission.validate()
-            {
-                return Ok(Err(to_file_error(err).into()));
-            }
-            let source = match std::fs::symlink_metadata(&src_file_path) {
-                Ok(source) => source,
-                Err(err) => return Ok(Err(to_file_error(err).into())),
-            };
-            if !source.is_file() {
-                return Ok(Err(DiskError::FileAccessDenied));
-            }
-            match std::fs::symlink_metadata(&transaction_path) {
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Ok(m) if m.file_type().is_symlink() => return Ok(Err(DiskError::InvalidPath)),
-                Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
-                Err(err) => return Ok(Err(to_file_error(err).into())),
-            }
-            let mut created_transaction_parent = false;
-            if let Some((integrity, source, destination, expected_len)) = integrity_prep {
-                let stat = match std::fs::symlink_metadata(&source) {
-                    Ok(stat) => stat,
-                    Err(err) => return Ok(Err(to_file_error(err).into())),
-                };
-                if !stat.is_file() || stat.len() != expected_len {
-                    return Ok(Err(DiskError::FileCorrupt));
+        let txn_namespace_lock = os::lookup_namespace_mutation_lock(&transaction_path);
+        let lease = os::acquire_namespace_mutation_lease_with_lock_and_queue(
+            &txn_namespace_lock,
+            Arc::clone(&self.blocking_queue),
+            source_owner,
+        )
+        .await;
+        let res = match os::run_blocking_namespace_operation_with_sync(
+            lease,
+            sync,
+            move || -> std::io::Result<Result<(PathBuf, PreparedPartTxnReceipt)>> {
+                if let Some(ref source) = admission_source {
+                    multipart_source_state::begin_active_multipart_part_transaction(source, part_number);
                 }
-                let presynced_proof = take_presynced_tmp_file(&source);
-                let verify_and_sync = (|| -> std::io::Result<bool> {
-                    let mut file = os::open_file_for_sync_std(&source)?;
-                    let mut header = [0u8; rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE];
-                    std::io::Read::read_exact(&mut file, &mut header)?;
-                    if header != integrity.index_header() {
-                        return Ok(false);
+                let inner_res: std::io::Result<Result<(PathBuf, PreparedPartTxnReceipt)>> = (|| {
+                    if let Some(ref admission) = admission
+                        && let Err(err) = admission.validate()
+                    {
+                        return Ok(Err(to_file_error(err).into()));
                     }
-                    if durability.syncs_data_shards() && !presynced_proof {
-                        file.sync_all()?;
-                    }
-                    Ok(true)
-                })();
-                match verify_and_sync {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(Err(DiskError::FileCorrupt)),
-                    Err(err) => return Ok(Err(to_file_error(err).into())),
-                }
-                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
-                let has_hooks = os::prepared_publication_test_hooks::has_any_hooks();
-                #[cfg(not(all(any(test, feature = "test-util"), not(windows))))]
-                let has_hooks = false;
-                let precondition = has_hooks
-                    .then(|| admission.as_ref().map(|check| check.precondition()))
-                    .flatten();
-                // Publish the immutable generation before preparing the part switch.
-                // Rollback retains the old generation; an unreferenced new index is
-                // reclaimed with the upload directory if preparation is interrupted.
-                // Defer the parent directory fsync to the transaction_parent fsync
-                // below when both live in the same parent directory.
-                let same_parent = destination.parent() == transaction_path.parent();
-                if let Err(err) = os::rename_all_with_precondition_and_parent_sync_std(
-                    &source,
-                    &destination,
-                    &dst_volume_dir,
-                    &publication_root,
-                    precondition.as_deref(),
-                    durability.syncs_commit_metadata() && !same_parent,
-                ) {
-                    return Ok(Err(to_file_error(err).into()));
-                }
-                created_transaction_parent = same_parent;
-            }
+                    let Some(transaction_parent) = transaction_path.parent() else {
+                        return Ok(Err(DiskError::InvalidPath));
+                    };
+                    #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                    let has_hooks = os::prepared_publication_test_hooks::has_any_hooks();
+                    #[cfg(not(all(any(test, feature = "test-util"), not(windows))))]
+                    let has_hooks = false;
+                    let precondition = has_hooks
+                        .then(|| admission.as_ref().map(|check| check.precondition()))
+                        .flatten();
 
-            let Some(transaction_parent) = transaction_path.parent() else {
-                return Ok(Err(DiskError::InvalidPath));
-            };
-            if !created_transaction_parent && let Err(err) = std::fs::create_dir_all(transaction_parent) {
-                return Ok(Err(to_file_error(err).into()));
-            }
-            let staging_path = transaction_parent.join(format!(".part-txn-{}", Uuid::new_v4()));
-            if let Err(err) = std::fs::create_dir(&staging_path) {
-                return Ok(Err(to_file_error(err).into()));
-            }
+                    #[cfg(unix)]
+                    let src_parent_fd = (!has_hooks)
+                        .then(|| {
+                            src_file_path
+                                .parent()
+                                .and_then(|p| open_part_dir_fd(&publication_root, p).ok())
+                        })
+                        .flatten()
+                        .map(Arc::new);
+                    #[cfg(not(unix))]
+                    let src_parent_fd: Option<Arc<std::fs::File>> = None;
 
-            let prepare_result = (|| -> std::io::Result<(bool, bool)> {
-                let old_data_absent = staging_path.join(PART_TRANSACTION_OLD_DATA_ABSENT);
-                let old_meta_absent = staging_path.join(PART_TRANSACTION_OLD_META_ABSENT);
-                let had_old_data = snapshot_part_transaction_file(
-                    &dst_file_path,
-                    &staging_path.join(PART_TRANSACTION_OLD_DATA),
-                    &old_data_absent,
-                )?;
-                let had_old_meta = match std::fs::symlink_metadata(&dst_meta_path) {
-                    Ok(metadata) if metadata.is_file() => {
-                        std::fs::hard_link(&dst_meta_path, staging_path.join(PART_TRANSACTION_OLD_META))?;
-                        true
-                    }
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        return Err(std::io::Error::new(ErrorKind::InvalidInput, "multipart transaction source is a symlink"));
-                    }
-                    Ok(_) => {
-                        return Err(std::io::Error::new(ErrorKind::InvalidData, "multipart transaction source is not a file"));
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        if !had_old_data && std::fs::hard_link(&old_data_absent, &old_meta_absent).is_ok() {
-                            false
+                    #[cfg(unix)]
+                    let (mut txn_parent_fd, txn_parent_missing) = if !has_hooks {
+                        match open_part_dir_fd(&publication_root, transaction_parent) {
+                            Ok(fd) => (Some(Arc::new(fd)), false),
+                            Err(err) if err.kind() == ErrorKind::NotFound => (None, true),
+                            Err(_) => (None, false),
+                        }
+                    } else {
+                        (None, false)
+                    };
+                    #[cfg(not(unix))]
+                    let (txn_parent_fd, txn_parent_missing): (Option<Arc<std::fs::File>>, bool) = (None, false);
+
+                    #[cfg(unix)]
+                    let src_is_file =
+                        if let (Some(src_p_fd), Some(src_name)) = (src_parent_fd.as_deref(), src_file_path.file_name()) {
+                            use rustix::fs::{AtFlags, FileType, statat};
+                            match statat(src_p_fd, src_name, AtFlags::SYMLINK_NOFOLLOW) {
+                                Ok(stat) => FileType::from_raw_mode(stat.st_mode).is_file(),
+                                Err(err) => return Ok(Err(to_file_error(std::io::Error::from(err)).into())),
+                            }
                         } else {
-                            std::fs::write(&old_meta_absent, [])?;
-                            false
+                            match std::fs::symlink_metadata(&src_file_path) {
+                                Ok(source) => source.is_file(),
+                                Err(err) => return Ok(Err(to_file_error(err).into())),
+                            }
+                        };
+                    #[cfg(not(unix))]
+                    let src_is_file = match std::fs::symlink_metadata(&src_file_path) {
+                        Ok(source) => source.is_file(),
+                        Err(err) => return Ok(Err(to_file_error(err).into())),
+                    };
+                    if !src_is_file {
+                        return Ok(Err(DiskError::FileAccessDenied));
+                    }
+
+                    #[cfg(unix)]
+                    if !txn_parent_missing {
+                        if let (Some(txn_p_fd), Some(tx_name)) = (txn_parent_fd.as_deref(), transaction_path.file_name()) {
+                            use rustix::fs::{AtFlags, FileType, statat};
+                            match statat(txn_p_fd, tx_name, AtFlags::SYMLINK_NOFOLLOW) {
+                                Err(rustix::io::Errno::NOENT) => {}
+                                Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_symlink() => {
+                                    return Ok(Err(DiskError::InvalidPath));
+                                }
+                                Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
+                                Err(err) => return Ok(Err(to_file_error(std::io::Error::from(err)).into())),
+                            }
+                        } else {
+                            match std::fs::symlink_metadata(&transaction_path) {
+                                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                                Ok(m) if m.file_type().is_symlink() => return Ok(Err(DiskError::InvalidPath)),
+                                Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
+                                Err(err) => return Ok(Err(to_file_error(err).into())),
+                            }
                         }
                     }
-                    Err(err) => return Err(err),
-                };
+                    #[cfg(not(unix))]
+                    let _ = txn_parent_missing;
+                    #[cfg(not(unix))]
+                    match std::fs::symlink_metadata(&transaction_path) {
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Ok(m) if m.file_type().is_symlink() => return Ok(Err(DiskError::InvalidPath)),
+                        Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
+                        Err(err) => return Ok(Err(to_file_error(err).into())),
+                    }
+                    let mut created_transaction_parent = false;
+                    if let Some((integrity, source, destination, expected_len)) = integrity_prep {
+                        let presynced_proof = take_presynced_tmp_file(&source);
+                        // A presync receipt skips the sync after validating the proof bound to this transaction.
+                        let verify_and_sync = (|| -> std::io::Result<bool> {
+                            #[cfg(unix)]
+                            let mut file =
+                                if let (Some(src_p_fd), Some(src_name)) = (src_parent_fd.as_deref(), source.file_name()) {
+                                    use rustix::fs::{Mode, OFlags, openat};
+                                    match openat(
+                                        src_p_fd,
+                                        src_name,
+                                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                                        Mode::empty(),
+                                    ) {
+                                        Ok(fd) => std::fs::File::from(fd),
+                                        Err(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) => return Ok(false),
+                                        Err(err) => return Err(std::io::Error::from(err)),
+                                    }
+                                } else {
+                                    let stat = std::fs::symlink_metadata(&source)?;
+                                    if !stat.is_file() || stat.len() != expected_len {
+                                        return Ok(false);
+                                    }
+                                    os::open_file_for_sync_std(&source)?
+                                };
+                            #[cfg(not(unix))]
+                            let mut file = {
+                                let stat = std::fs::symlink_metadata(&source)?;
+                                if !stat.is_file() || stat.len() != expected_len {
+                                    return Ok(false);
+                                }
+                                os::open_file_for_sync_std(&source)?
+                            };
+                            #[cfg(unix)]
+                            if src_parent_fd.is_some() {
+                                let stat = file.metadata()?;
+                                if !stat.is_file() || stat.len() != expected_len {
+                                    return Ok(false);
+                                }
+                            }
+                            let mut header = [0u8; rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE];
+                            std::io::Read::read_exact(&mut file, &mut header)?;
+                            if header != integrity.index_header() {
+                                return Ok(false);
+                            }
+                            if durability.syncs_data_shards() && !presynced_proof {
+                                file.sync_all()?;
+                            }
+                            Ok(true)
+                        })();
+                        match verify_and_sync {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(Err(DiskError::FileCorrupt)),
+                            Err(err) => return Ok(Err(to_file_error(err).into())),
+                        }
+                        // Publish the immutable generation before preparing the part switch.
+                        // Rollback retains the old generation; an unreferenced new index is
+                        // reclaimed with the upload directory if preparation is interrupted.
+                        // Defer the parent directory fsync to the transaction_parent fsync
+                        // below when both live in the same parent directory.
+                        let same_parent = destination.parent() == transaction_path.parent();
+                        #[cfg(unix)]
+                        if !has_hooks && same_parent && txn_parent_missing && txn_parent_fd.is_none() {
+                            txn_parent_fd = create_and_open_part_dir_fd(&publication_root, transaction_parent)
+                                .ok()
+                                .map(Arc::new);
+                        }
+                        #[cfg(unix)]
+                        let fast_idx_renamed = if !has_hooks
+                            && same_parent
+                            && let (Some(src_p_fd), Some(dst_p_fd), Some(src_name), Some(dst_name)) = (
+                                src_parent_fd.as_deref(),
+                                txn_parent_fd.as_deref(),
+                                source.file_name(),
+                                destination.file_name(),
+                            ) {
+                            #[cfg(test)]
+                            if let Err(err) = os::multipart_source_syscall_failures::check(
+                                os::multipart_source_syscall_failures::Stage::Rename,
+                                &destination,
+                            ) {
+                                return Ok(Err(to_file_error(err).into()));
+                            }
+                            os::record_native_publication(&destination);
+                            match rustix::fs::renameat(src_p_fd, src_name, dst_p_fd, dst_name) {
+                                Ok(()) => true,
+                                Err(err) => return Ok(Err(to_file_error(std::io::Error::from(err)).into())),
+                            }
+                        } else {
+                            false
+                        };
+                        #[cfg(not(unix))]
+                        let fast_idx_renamed = false;
 
-                let new_meta_path = staging_path.join(PART_TRANSACTION_NEW_META);
-                let mut new_meta = std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&new_meta_path)?;
-                std::io::Write::write_all(&mut new_meta, &meta)?;
-                if durability.syncs_commit_metadata() {
-                    new_meta.sync_data()?;
-                }
-                // Windows rejects renaming a directory while one of its children is
-                // still open, even when the child handle shares delete access.
-                drop(new_meta);
-                let _ = std::fs::hard_link(&new_meta_path, staging_path.join(PART_TRANSACTION_PUBLISH_META));
-                let sync_overwrite_backup = durability.syncs_commit_metadata() && (had_old_data || had_old_meta);
-                if sync_overwrite_backup {
-                    os::fsync_dir_std(&staging_path)?;
-                }
-                std::fs::rename(&staging_path, &transaction_path)?;
-                if sync_overwrite_backup {
-                    os::fsync_dir_std(transaction_parent)?;
-                }
-                Ok((had_old_data, had_old_meta))
-            })();
+                        if !fast_idx_renamed
+                            && let Err(err) = os::rename_all_with_precondition_and_parent_sync_std(
+                                &source,
+                                &destination,
+                                &dst_volume_dir,
+                                &publication_root,
+                                precondition.as_deref(),
+                                durability.syncs_commit_directories() && !same_parent,
+                            )
+                        {
+                            return Ok(Err(to_file_error(err).into()));
+                        }
+                        created_transaction_parent = same_parent;
+                    }
 
-            let (had_old_data, had_old_meta) = match prepare_result {
-                Ok(flags) => flags,
-                Err(err) => {
-                    let _ = remove_dir_all_if_exists(&staging_path);
-                    return Ok(Err(to_file_error(err).into()));
-                }
-            };
-            put_prepared_part_txn_receipt(
-                &transaction_path,
-                PreparedPartTxnReceipt {
-                    src_volume_dir,
-                    dst_volume_dir,
-                    src_file_path,
-                    dst_file_path,
-                    dst_meta_path,
-                    transaction_path: transaction_path.clone(),
-                    meta,
-                    had_old_data,
-                    had_old_meta,
-                },
-            );
+                    #[cfg(unix)]
+                    if txn_parent_fd.is_none() {
+                        if !has_hooks && txn_parent_missing {
+                            txn_parent_fd = create_and_open_part_dir_fd(&publication_root, transaction_parent)
+                                .ok()
+                                .map(Arc::new);
+                        }
+                        if txn_parent_fd.is_none() {
+                            txn_parent_fd = match open_part_dir_fd(&publication_root, transaction_parent) {
+                                Ok(fd) => Some(Arc::new(fd)),
+                                Err(err) if err.kind() == ErrorKind::NotFound => {
+                                    if let Err(err) = std::fs::create_dir_all(transaction_parent) {
+                                        return Ok(Err(to_file_error(err).into()));
+                                    }
+                                    open_part_dir_fd(&publication_root, transaction_parent).ok().map(Arc::new)
+                                }
+                                Err(_) => {
+                                    if !created_transaction_parent && let Err(err) = std::fs::create_dir_all(transaction_parent) {
+                                        return Ok(Err(to_file_error(err).into()));
+                                    }
+                                    None
+                                }
+                            };
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    if !created_transaction_parent && let Err(err) = std::fs::create_dir_all(transaction_parent) {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                    let staging_name = format!(".part-txn-{}", Uuid::new_v4());
+                    let staging_path = transaction_parent.join(&staging_name);
+                    let txn_dir_fd = match mkdir_and_open_part_txn_dir(txn_parent_fd.as_deref(), &staging_name, &staging_path) {
+                        Ok(fd) => fd,
+                        Err(err) => return Ok(Err(to_file_error(err).into())),
+                    };
 
-            Ok(Ok(()))
-        })
+                    let prepare_result = (|| -> std::io::Result<(bool, bool)> {
+                        // Create new.meta first inside the private staging directory (which is
+                        // published atomically by rename_in_same_dir_fd below) so absent old-part
+                        // markers can share its immutable inode via linkat instead of allocating
+                        // a second inode with openat(O_CREAT) + close.
+                        let new_meta_path = staging_path.join(PART_TRANSACTION_NEW_META);
+                        let mut new_meta =
+                            create_new_in_dir_fd(txn_dir_fd.as_deref(), PART_TRANSACTION_NEW_META, &new_meta_path)?;
+                        std::io::Write::write_all(&mut new_meta, &meta)?;
+                        if durability.syncs_metadata_files() {
+                            new_meta.sync_data()?;
+                        }
+                        // Windows rejects renaming a directory while one of its children is
+                        // still open, even when the child handle shares delete access.
+                        drop(new_meta);
+                        let _ = link_in_same_dir_fd(
+                            txn_dir_fd.as_deref(),
+                            PART_TRANSACTION_NEW_META,
+                            &new_meta_path,
+                            PART_TRANSACTION_PUBLISH_META,
+                            &staging_path.join(PART_TRANSACTION_PUBLISH_META),
+                        );
+
+                        let old_data_absent = staging_path.join(PART_TRANSACTION_OLD_DATA_ABSENT);
+                        let old_meta_absent = staging_path.join(PART_TRANSACTION_OLD_META_ABSENT);
+                        let absent_link_source = Some((PART_TRANSACTION_NEW_META, new_meta_path.as_path()));
+                        let had_old_data = snapshot_part_transaction_file(
+                            &dst_file_path,
+                            txn_parent_fd.as_deref(),
+                            &staging_path.join(PART_TRANSACTION_OLD_DATA),
+                            txn_dir_fd.as_deref(),
+                            PART_TRANSACTION_OLD_DATA,
+                            &old_data_absent,
+                            PART_TRANSACTION_OLD_DATA_ABSENT,
+                            absent_link_source,
+                        )?;
+                        let had_old_meta = snapshot_part_transaction_file(
+                            &dst_meta_path,
+                            txn_parent_fd.as_deref(),
+                            &staging_path.join(PART_TRANSACTION_OLD_META),
+                            txn_dir_fd.as_deref(),
+                            PART_TRANSACTION_OLD_META,
+                            &old_meta_absent,
+                            PART_TRANSACTION_OLD_META_ABSENT,
+                            absent_link_source,
+                        )?;
+                        let sync_overwrite_backup = durability.syncs_recovery_protocol_state() && (had_old_data || had_old_meta);
+                        if sync_overwrite_backup {
+                            os::fsync_directory_handle_std(&staging_path, txn_dir_fd.as_deref())?;
+                        }
+                        rename_in_same_dir_fd(
+                            txn_parent_fd.as_deref(),
+                            Some(&staging_name),
+                            &staging_path,
+                            transaction_path.file_name().and_then(|n| n.to_str()),
+                            &transaction_path,
+                        )?;
+                        if sync_overwrite_backup {
+                            os::fsync_directory_handle_std(transaction_parent, txn_parent_fd.as_deref())?;
+                        }
+                        Ok((had_old_data, had_old_meta))
+                    })();
+
+                    let (had_old_data, had_old_meta) = match prepare_result {
+                        Ok(flags) => flags,
+                        Err(err) => {
+                            drop(src_parent_fd);
+                            drop(txn_dir_fd);
+                            drop(txn_parent_fd);
+                            let _ = remove_dir_all_if_exists(&staging_path);
+                            return Ok(Err(to_file_error(err).into()));
+                        }
+                    };
+                    Ok(Ok((
+                        transaction_path.clone(),
+                        PreparedPartTxnReceipt {
+                            src_volume_dir,
+                            dst_volume_dir,
+                            src_file_path,
+                            dst_file_path,
+                            dst_meta_path,
+                            transaction_path,
+                            meta,
+                            part_info: part,
+                            had_old_data,
+                            had_old_meta,
+                            admission,
+                            upload_lock,
+                            txn_namespace_lock,
+                            src_parent_fd,
+                            txn_dir_fd,
+                            txn_parent_fd,
+                        },
+                    )))
+                })();
+                if !matches!(inner_res, Ok(Ok(_)))
+                    && let Some(ref source) = admission_source
+                {
+                    multipart_source_state::invalidate_active_multipart_source_head(source);
+                }
+                inner_res
+            },
+        )
         .await
-        .map_err(to_file_error)?;
-        if res.is_err()
-            && let Some(ref source) = admission_source
         {
-            multipart_source_state::invalidate_active_multipart_source_head(source);
-        }
-        res
+            Ok(inner) => inner,
+            Err(err) => {
+                if let Some(ref source) = admission_source_for_err {
+                    multipart_source_state::invalidate_active_multipart_source_head(source);
+                }
+                return Err(to_file_error(err).into());
+            }
+        };
+        let (txn_path, entry) = res?;
+        put_prepared_part_txn_receipt(&txn_path, entry);
+        Ok(())
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> Result<()> {
-        let source_owner = self.multipart_source_owner(volume, path, true, false, None).await?;
-        let admission = self.multipart_source_admission(volume, path, true, false)?;
-        let admission_source = admission.as_ref().map(|a| a.source().to_path_buf());
+        multipart_staging::reject_noncanonical_scope(&self.root, self.io_root(), volume, path)?;
+        let usage_owner = self.usage_watch_binding.owner(volume, None);
         let txn_rel_path = crate::disk::part_transaction_path(path);
-        let cached_published = self
-            .io_get_object_open_path(volume, &txn_rel_path)
-            .ok()
-            .and_then(|txn_open| take_published_part_txn_receipt(&txn_open));
-        let (current_data_path, current_meta_path, transaction_path, skip_obsolete_read_on_commit, cached_old_flags) =
-            match cached_published {
-                Some(entry) => (
-                    entry.current_data_path,
-                    entry.current_meta_path,
-                    entry.transaction_path,
-                    !entry.had_old_meta,
-                    Some((entry.had_old_data, entry.had_old_meta)),
-                ),
-                None => {
-                    let (_, current_data_path) = self.io_get_bucket_and_object_path(volume, path)?;
-                    let current_meta_path = self.io_get_object_path(volume, &format!("{path}.meta"))?;
-                    let transaction_path = self.io_get_object_path(volume, &txn_rel_path)?;
-                    for candidate in [&current_data_path, &current_meta_path, &transaction_path] {
-                        check_path_length(candidate.to_string_lossy().as_ref())?;
-                    }
-                    (current_data_path, current_meta_path, transaction_path, false, None)
+        let txn_open_path = self.io_get_object_open_path(volume, &txn_rel_path).ok();
+        let cached_upload_lock = txn_open_path.as_deref().and_then(|txn_open| {
+            PUBLISHED_PART_TXN_RECEIPTS
+                .with_get(txn_open, |entry| entry.upload_lock.clone())
+                .or_else(|| PREPARED_PART_TXN_RECEIPTS.with_get(txn_open, |entry| entry.upload_lock.clone()))
+        });
+        // Lock ordering: usage_owner -> UploadEntry.lock -> NamespaceMutationLock.
+        let upload_lock = match cached_upload_lock {
+            Some(lock) => lock,
+            None => self.lookup_multipart_upload_lock(volume, path, true)?,
+        };
+        let source_owner = Self::acquire_multipart_source_owner_with_handle(upload_lock.as_ref(), false, usage_owner).await;
+        let cached_published = txn_open_path.as_deref().and_then(take_published_part_txn_receipt);
+        if cached_published.is_none()
+            && let Some(ref txn_open) = txn_open_path
+        {
+            let _ = take_prepared_part_txn_receipt(txn_open);
+        }
+        let (
+            current_data_path,
+            current_meta_path,
+            transaction_path,
+            skip_obsolete_read_on_commit,
+            cached_old_flags,
+            admission,
+            cached_txn_namespace_lock,
+            mut txn_dir_fd,
+            mut txn_parent_fd,
+        ) = match cached_published {
+            Some(entry) => (
+                entry.current_data_path,
+                entry.current_meta_path,
+                entry.transaction_path,
+                !entry.had_old_meta,
+                Some((entry.had_old_data, entry.had_old_meta)),
+                entry.admission,
+                Some(entry.txn_namespace_lock),
+                entry.txn_dir_fd,
+                entry.txn_parent_fd,
+            ),
+            None => {
+                let admission = self.multipart_source_admission(volume, path, true, false)?;
+                let (_, current_data_path) = self.io_get_bucket_and_object_path(volume, path)?;
+                let current_meta_path = self.io_get_object_path(volume, &format!("{path}.meta"))?;
+                let transaction_path = self.io_get_object_path(volume, &txn_rel_path)?;
+                for candidate in [&current_data_path, &current_meta_path, &transaction_path] {
+                    check_path_length(candidate.to_string_lossy().as_ref())?;
                 }
-            };
+                (
+                    current_data_path,
+                    current_meta_path,
+                    transaction_path,
+                    false,
+                    None,
+                    admission,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        };
+        let admission_source = admission.as_ref().map(|a| a.source().to_path_buf());
+        let admission_source_for_err = admission_source.clone();
         let durability = effective_durability(volume);
-        let sync = durability.syncs_commit_metadata();
+        let sync = durability.syncs_recovery_protocol_state();
         let part_number = current_data_path
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("part."))
             .and_then(|num| num.parse::<usize>().ok());
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&transaction_path, source_owner).await;
+        let lease = match cached_txn_namespace_lock {
+            Some(ref lock) => {
+                os::acquire_namespace_mutation_lease_with_lock_and_queue(lock, Arc::clone(&self.blocking_queue), source_owner)
+                    .await
+            }
+            None => {
+                os::acquire_namespace_mutation_lease_with_queue(&transaction_path, Arc::clone(&self.blocking_queue), source_owner)
+                    .await
+            }
+        };
 
         os::record_native_publication(&current_data_path);
-        let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<Result<bool>> {
-            match std::fs::symlink_metadata(&transaction_path) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => return Ok(Err(DiskError::FileCorrupt)),
-                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Ok(false)),
-                Err(err) => return Ok(Err(to_file_error(err).into())),
-            }
+        let res = match os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<Result<bool>> {
+            let inner_res: std::io::Result<Result<bool>> = (|| {
+                match check_part_txn_dir_in_parent_fd(
+                    txn_parent_fd.as_deref(),
+                    transaction_path.file_name().and_then(|n| n.to_str()),
+                    &transaction_path,
+                )? {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Ok(false)),
+                    Err(err) => return Ok(Err(err)),
+                }
 
-            if let Some(admission) = admission
-                && let Err(err) = admission.validate()
-            {
-                return Ok(Err(to_file_error(err).into()));
-            }
-            if action == PartTransactionAction::Rollback {
-                if let Err(err) = std::fs::write(transaction_path.join(PART_TRANSACTION_ROLLBACK), []) {
-                    return Ok(Err(to_file_error(err).into()));
+                if let Some(admission) = admission {
+                    match admission.validate_part_settlement(&transaction_path) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(Ok(false)),
+                        Err(err) => return Ok(Err(to_file_error(err).into())),
+                    }
                 }
-                if durability.syncs_commit_metadata()
-                    && let Err(err) = os::fsync_dir_std(&transaction_path)
+                if action == PartTransactionAction::Rollback {
+                    if let Err(err) = std::fs::write(transaction_path.join(PART_TRANSACTION_ROLLBACK), []) {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                    if durability.syncs_recovery_protocol_state()
+                        && let Err(err) = os::fsync_directory_handle_std(&transaction_path, txn_dir_fd.as_deref())
+                    {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                    if let Err(err) = restore_part_transaction_file(
+                        &current_data_path,
+                        &transaction_path.join(PART_TRANSACTION_OLD_DATA),
+                        &transaction_path.join(PART_TRANSACTION_OLD_DATA_ABSENT),
+                        &transaction_path.join("restore.data"),
+                    ) {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                    if let Err(err) = restore_part_transaction_file(
+                        &current_meta_path,
+                        &transaction_path.join(PART_TRANSACTION_OLD_META),
+                        &transaction_path.join(PART_TRANSACTION_OLD_META_ABSENT),
+                        &transaction_path.join("restore.meta"),
+                    ) {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                    if durability.syncs_recovery_protocol_state()
+                        && let Some(parent) = current_data_path.parent()
+                        && let Err(err) = os::fsync_directory_handle_std(parent, txn_parent_fd.as_deref())
+                    {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                }
+
+                let Some(parent) = transaction_path.parent() else {
+                    return Ok(Err(DiskError::InvalidPath));
+                };
+                // Delete only the generation made obsolete by this settled switch.
+                // Check the published metadata before removing either proof, so a
+                // repeated or interrupted settlement cannot remove a live index.
+                let (retained_name, obsolete_name) = match action {
+                    PartTransactionAction::Commit => (PART_TRANSACTION_NEW_META, PART_TRANSACTION_OLD_META),
+                    PartTransactionAction::Rollback => (PART_TRANSACTION_OLD_META, PART_TRANSACTION_NEW_META),
+                };
+                if !(action == PartTransactionAction::Commit && skip_obsolete_read_on_commit && !cfg!(test))
+                    && let Ok(obsolete) = std::fs::read(transaction_path.join(obsolete_name))
+                    && let Ok(obsolete) = ObjectPartInfo::unmarshal(&obsolete)
+                    && let Some(integrity) = obsolete.integrity
+                    && integrity.validate().is_ok()
+                    && usize::try_from(integrity.number).ok() == Some(obsolete.number)
+                    && current_data_path.file_name().and_then(|name| name.to_str())
+                        == Some(format!("part.{}", obsolete.number).as_str())
+                    && let (Ok(current), Ok(retained)) =
+                        (std::fs::read(&current_meta_path), std::fs::read(transaction_path.join(retained_name)))
+                    && current == retained
+                    && ObjectPartInfo::unmarshal(&retained)
+                        .ok()
+                        .and_then(|part| part.integrity)
+                        .as_ref()
+                        != Some(&integrity)
                 {
-                    return Ok(Err(to_file_error(err).into()));
+                    let obsolete_path = parent.join(integrity.file_name());
+                    match unlink_in_dir_fd(txn_parent_fd.as_deref(), &integrity.file_name(), &obsolete_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
+                        Err(error) => return Ok(Err(to_file_error(error).into())),
+                    }
                 }
-                if let Err(err) = restore_part_transaction_file(
-                    &current_data_path,
-                    &transaction_path.join(PART_TRANSACTION_OLD_DATA),
-                    &transaction_path.join(PART_TRANSACTION_OLD_DATA_ABSENT),
-                    &transaction_path.join("restore.data"),
+                let cleanup_name = format!(".part-txn-settled-{}", Uuid::new_v4());
+                let cleanup_path = parent.join(&cleanup_name);
+                if let Err(err) = rename_in_same_dir_fd(
+                    txn_parent_fd.as_deref(),
+                    transaction_path.file_name().and_then(|n| n.to_str()),
+                    &transaction_path,
+                    Some(&cleanup_name),
+                    &cleanup_path,
                 ) {
                     return Ok(Err(to_file_error(err).into()));
                 }
-                if let Err(err) = restore_part_transaction_file(
-                    &current_meta_path,
-                    &transaction_path.join(PART_TRANSACTION_OLD_META),
-                    &transaction_path.join(PART_TRANSACTION_OLD_META_ABSENT),
-                    &transaction_path.join("restore.meta"),
-                ) {
-                    return Ok(Err(to_file_error(err).into()));
-                }
-                if durability.syncs_commit_metadata()
-                    && let Some(parent) = current_data_path.parent()
-                    && let Err(err) = os::fsync_dir_std(parent)
+                if durability.syncs_recovery_protocol_state()
+                    && let Err(err) = os::fsync_directory_handle_std(parent, txn_parent_fd.as_deref())
                 {
                     return Ok(Err(to_file_error(err).into()));
                 }
-            }
-
-            let Some(parent) = transaction_path.parent() else {
-                return Ok(Err(DiskError::InvalidPath));
-            };
-            // Delete only the generation made obsolete by this settled switch.
-            // Check the published metadata before removing either proof, so a
-            // repeated or interrupted settlement cannot remove a live index.
-            let (retained_name, obsolete_name) = match action {
-                PartTransactionAction::Commit => (PART_TRANSACTION_NEW_META, PART_TRANSACTION_OLD_META),
-                PartTransactionAction::Rollback => (PART_TRANSACTION_OLD_META, PART_TRANSACTION_NEW_META),
-            };
-            if !(action == PartTransactionAction::Commit && skip_obsolete_read_on_commit && !cfg!(test))
-                && let Ok(obsolete) = std::fs::read(transaction_path.join(obsolete_name))
-                && let Ok(obsolete) = ObjectPartInfo::unmarshal(&obsolete)
-                && let Some(integrity) = obsolete.integrity
-                && integrity.validate().is_ok()
-                && usize::try_from(integrity.number).ok() == Some(obsolete.number)
-                && current_data_path.file_name().and_then(|name| name.to_str())
-                    == Some(format!("part.{}", obsolete.number).as_str())
-                && let (Ok(current), Ok(retained)) =
-                    (std::fs::read(&current_meta_path), std::fs::read(transaction_path.join(retained_name)))
-                && current == retained
-                && ObjectPartInfo::unmarshal(&retained)
-                    .ok()
-                    .and_then(|part| part.integrity)
-                    .as_ref()
-                    != Some(&integrity)
-            {
-                let obsolete_path = parent.join(integrity.file_name());
-                match std::fs::remove_file(&obsolete_path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(error) => return Ok(Err(to_file_error(error).into())),
-                }
-            }
-            let cleanup_path = parent.join(format!(".part-txn-settled-{}", Uuid::new_v4()));
-            if let Err(err) = std::fs::rename(&transaction_path, &cleanup_path) {
-                return Ok(Err(to_file_error(err).into()));
-            }
-            if durability.syncs_commit_metadata()
-                && let Err(err) = os::fsync_dir_std(parent)
-            {
-                return Ok(Err(to_file_error(err).into()));
-            }
-            if let Some((had_old_data, had_old_meta)) = cached_old_flags.filter(|_| action == PartTransactionAction::Commit) {
-                let old_data_name = if had_old_data {
-                    PART_TRANSACTION_OLD_DATA
+                if let Some((had_old_data, had_old_meta)) = cached_old_flags.filter(|_| action == PartTransactionAction::Commit) {
+                    let old_data_name = if had_old_data {
+                        PART_TRANSACTION_OLD_DATA
+                    } else {
+                        PART_TRANSACTION_OLD_DATA_ABSENT
+                    };
+                    let old_meta_name = if had_old_meta {
+                        PART_TRANSACTION_OLD_META
+                    } else {
+                        PART_TRANSACTION_OLD_META_ABSENT
+                    };
+                    for name in [PART_TRANSACTION_NEW_META, old_data_name, old_meta_name] {
+                        let _ = unlink_in_dir_fd(txn_dir_fd.as_deref(), name, &cleanup_path.join(name));
+                    }
+                    drop(txn_dir_fd.take());
+                    let rmdir_res = rmdir_in_dir_fd(txn_parent_fd.as_deref(), &cleanup_name, &cleanup_path);
+                    drop(txn_parent_fd.take());
+                    if rmdir_res.is_err()
+                        && let Err(err) = remove_dir_all_if_exists(&cleanup_path)
+                    {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
                 } else {
-                    PART_TRANSACTION_OLD_DATA_ABSENT
-                };
-                let old_meta_name = if had_old_meta {
-                    PART_TRANSACTION_OLD_META
-                } else {
-                    PART_TRANSACTION_OLD_META_ABSENT
-                };
-                for name in [PART_TRANSACTION_NEW_META, old_data_name, old_meta_name] {
-                    let _ = std::fs::remove_file(cleanup_path.join(name));
+                    drop(txn_dir_fd.take());
+                    drop(txn_parent_fd.take());
+                    if let Err(err) = remove_dir_all_if_exists(&cleanup_path) {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
                 }
-                if std::fs::remove_dir(&cleanup_path).is_err()
-                    && let Err(err) = remove_dir_all_if_exists(&cleanup_path)
-                {
-                    return Ok(Err(to_file_error(err).into()));
-                }
-            } else if let Err(err) = remove_dir_all_if_exists(&cleanup_path) {
-                return Ok(Err(to_file_error(err).into()));
+                Ok(Ok(true))
+            })();
+            if let Some(ref source) = admission_source {
+                let retired_existing_txn = matches!(inner_res, Ok(Ok(true)));
+                let committed = matches!(inner_res, Ok(Ok(_))) && action == PartTransactionAction::Commit;
+                multipart_source_state::finish_active_multipart_part_transaction(
+                    source,
+                    part_number,
+                    committed,
+                    retired_existing_txn,
+                );
             }
-            Ok(Ok(true))
+            inner_res
         })
         .await
-        .map_err(to_file_error)?;
-
-        if let Some(ref source) = admission_source {
-            let retired_existing_txn = matches!(res, Ok(true));
-            multipart_source_state::finish_active_multipart_part_transaction(
-                source,
-                part_number,
-                res.is_ok() && action == PartTransactionAction::Commit,
-                retired_existing_txn,
-            );
-        }
+        {
+            Ok(inner) => inner,
+            Err(err) => {
+                if let Some(ref source) = admission_source_for_err {
+                    multipart_source_state::invalidate_active_multipart_source_head(source);
+                }
+                return Err(to_file_error(err).into());
+            }
+        };
         res?;
 
         self.io_backend.invalidate_cached_fd(volume, path).await;
@@ -15111,14 +16833,32 @@ impl DiskAPI for LocalDisk {
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), src_volume, src_path)?;
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), dst_volume, dst_path)?;
         multipart_staging::reject_noncanonical_scope(&self.root, self.io_root(), src_volume, src_path)?;
-        let source_owner = self.multipart_source_owner(dst_volume, dst_path, true, false, None).await?;
-        multipart_staging::reject_reserved_anchor(dst_path)?;
-        let admission = self.multipart_source_admission(dst_volume, dst_path, true, false)?;
-        let admission_source = admission.as_ref().map(|a| a.source().to_path_buf());
-        pool_meta_native::reject_raw_path(&self.root, src_volume, src_path)?;
-        pool_meta_native::reject_raw_path(&self.root, dst_volume, dst_path)?;
+        let usage_owner = self.usage_watch_binding.owner(src_volume, None);
+        let usage_owner = if src_volume == dst_volume {
+            usage_owner
+        } else {
+            self.usage_watch_binding.owner(dst_volume, usage_owner)
+        };
         let src_is_dir = has_suffix(src_path, SLASH_SEPARATOR);
         let dst_is_dir = has_suffix(dst_path, SLASH_SEPARATOR);
+        let txn_open_path = (!src_is_dir)
+            .then(|| {
+                let txn_rel = crate::disk::part_transaction_path(dst_path);
+                self.io_get_object_open_path(dst_volume, &txn_rel).ok()
+            })
+            .flatten();
+        let cached_upload_lock = txn_open_path
+            .as_deref()
+            .and_then(|txn_open| PREPARED_PART_TXN_RECEIPTS.with_get(txn_open, |entry| entry.upload_lock.clone()));
+        // Lock ordering: usage_owner -> UploadEntry.lock -> NamespaceMutationLock.
+        let upload_lock = match cached_upload_lock {
+            Some(lock) => lock,
+            None => self.lookup_multipart_upload_lock(dst_volume, dst_path, true)?,
+        };
+        let source_owner = Self::acquire_multipart_source_owner_with_handle(upload_lock.as_ref(), false, usage_owner).await;
+        multipart_staging::reject_reserved_anchor(dst_path)?;
+        pool_meta_native::reject_raw_path(&self.root, src_volume, src_path)?;
+        pool_meta_native::reject_raw_path(&self.root, dst_volume, dst_path)?;
 
         if !src_is_dir && dst_is_dir || src_is_dir && !dst_is_dir {
             warn!(
@@ -15133,20 +16873,15 @@ impl DiskAPI for LocalDisk {
             return Err(DiskError::FileAccessDenied);
         }
 
-        let cached_prepared = if !src_is_dir {
-            let txn_rel = crate::disk::part_transaction_path(dst_path);
-            self.io_get_object_open_path(dst_volume, &txn_rel)
-                .ok()
-                .and_then(|txn_open| take_prepared_part_txn_receipt(&txn_open))
-                .filter(|entry| {
-                    entry.meta == meta
-                        && self
-                            .io_get_object_open_path(src_volume, src_path)
-                            .is_ok_and(|src_open| src_open == entry.src_file_path)
-                })
-        } else {
-            None
-        };
+        let cached_prepared = txn_open_path
+            .as_deref()
+            .and_then(take_prepared_part_txn_receipt)
+            .filter(|entry| {
+                entry.meta == meta
+                    && self
+                        .io_get_object_open_path(src_volume, src_path)
+                        .is_ok_and(|src_open| src_open == entry.src_file_path)
+            });
 
         let (
             src_volume_dir,
@@ -15156,6 +16891,12 @@ impl DiskAPI for LocalDisk {
             dst_meta_path,
             transaction_path,
             preverified_meta_and_old_flags,
+            admission,
+            cached_part_info,
+            cached_txn_namespace_lock,
+            mut src_parent_fd,
+            txn_dir_fd,
+            txn_parent_fd,
         ) = match cached_prepared {
             Some(entry) => (
                 entry.src_volume_dir,
@@ -15165,8 +16906,15 @@ impl DiskAPI for LocalDisk {
                 Some(entry.dst_meta_path),
                 Some(entry.transaction_path),
                 Some((entry.had_old_data, entry.had_old_meta)),
+                entry.admission,
+                Some(entry.part_info),
+                Some(entry.txn_namespace_lock),
+                entry.src_parent_fd,
+                entry.txn_dir_fd,
+                entry.txn_parent_fd,
             ),
             None => {
+                let admission = self.multipart_source_admission(dst_volume, dst_path, true, false)?;
                 let (src_volume_dir, src_file_path) = self.io_get_bucket_and_object_path(src_volume, src_path)?;
                 let (dst_volume_dir, dst_file_path) = self.io_get_bucket_and_object_path(dst_volume, dst_path)?;
                 if !skip_access_checks(src_volume) {
@@ -15199,23 +16947,42 @@ impl DiskAPI for LocalDisk {
                     dst_meta_path,
                     transaction_path,
                     None,
+                    admission,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
             }
         };
+        let admission_source = admission.as_ref().map(|a| a.source().to_path_buf());
 
         // UploadPart is acknowledged once this rename lands, so the part data and
         // its directory entry must be durable before we return. Relaxed keeps the
         // part payload fdatasync but leaves the directory entry to the page cache.
         let durability = effective_durability(dst_volume);
-        let sync = (durability.syncs_data_shards() && !src_is_dir) || durability.syncs_commit_metadata();
+        let sync = (durability.syncs_data_shards() && !src_is_dir)
+            || durability.syncs_metadata_files()
+            || durability.syncs_commit_directories();
         let publication_root = self.publication_root.clone();
         let src_file_for_cleanup = src_file_path.clone();
         let src_volume_for_cleanup = src_volume_dir.clone();
         let meta_for_legacy = meta.clone();
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&dst_file_path, source_owner.clone()).await;
+        let lease = os::acquire_namespace_mutation_lease_with_queue(
+            &dst_file_path,
+            Arc::clone(&self.blocking_queue),
+            source_owner.clone(),
+        )
+        .await;
 
+        type RenamePartOutcome = (
+            bool,
+            Option<multipart_source_state::FileStamp>,
+            Option<(PathBuf, PublishedPartTxnReceipt)>,
+        );
         let published_transaction_meta =
-            os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<bool> {
+            os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<RenamePartOutcome> {
                 if let Some(check) = &admission {
                     check.validate().map_err(to_file_error)?;
                 }
@@ -15243,8 +17010,18 @@ impl DiskAPI for LocalDisk {
                         return Err(to_file_error(e));
                     }
                 } else {
-                    let meta_op = lstat_std(&src_file_path).map_err(to_file_error)?;
-                    if meta_op.is_dir() {
+                    #[cfg(unix)]
+                    let is_dir = if let (Some(src_p_fd), Some(src_name)) = (src_parent_fd.as_deref(), src_file_path.file_name()) {
+                        use rustix::fs::{AtFlags, FileType, statat};
+                        let stat = statat(src_p_fd, src_name, AtFlags::SYMLINK_NOFOLLOW)
+                            .map_err(|e| to_file_error(std::io::Error::from(e)))?;
+                        FileType::from_raw_mode(stat.st_mode).is_dir()
+                    } else {
+                        lstat_std(&src_file_path).map_err(to_file_error)?.is_dir()
+                    };
+                    #[cfg(not(unix))]
+                    let is_dir = lstat_std(&src_file_path).map_err(to_file_error)?.is_dir();
+                    if is_dir {
                         warn!(
                             event = EVENT_DISK_LOCAL_RENAME_REJECTED,
                             component = LOG_COMPONENT_ECSTORE,
@@ -15257,14 +17034,20 @@ impl DiskAPI for LocalDisk {
                     }
                 }
 
+                let mut precomputed_publish_stamp = None;
                 let transaction_publish_meta = if let Some(transaction_path) = transaction_path.as_ref() {
                     let transaction_meta_path = transaction_path.join(PART_TRANSACTION_NEW_META);
                     let publish_meta_path = transaction_path.join(PART_TRANSACTION_PUBLISH_META);
                     if !cfg!(test)
                         && preverified_meta_and_old_flags.is_some()
-                        && publish_meta_path.is_file()
-                        && std::fs::metadata(&transaction_meta_path).is_ok_and(|m| m.is_file() && m.len() == meta.len() as u64)
+                        && let Some(stamp) = part_txn_files_ready_with_stamp(
+                            txn_dir_fd.as_deref(),
+                            &publish_meta_path,
+                            &transaction_meta_path,
+                            meta.len() as u64,
+                        )
                     {
+                        precomputed_publish_stamp = stamp;
                         Some(publish_meta_path)
                     } else {
                         match std::fs::File::open(&transaction_meta_path) {
@@ -15313,15 +17096,62 @@ impl DiskAPI for LocalDisk {
                     .then(|| admission.as_ref().map(|check| check.precondition()))
                     .flatten();
 
-                os::rename_all_with_precondition_and_parent_sync_std(
-                    &src_file_path,
-                    &dst_file_path,
-                    &dst_volume_dir,
-                    &publication_root,
-                    precondition.as_deref(),
-                    durability.syncs_commit_metadata() && transaction_publish_meta.is_none(),
-                )
-                .map_err(to_file_error)?;
+                #[cfg(unix)]
+                if !has_hooks && !src_is_dir && src_parent_fd.is_none() {
+                    src_parent_fd = src_file_path
+                        .parent()
+                        .and_then(|src_parent_path| open_part_dir_fd(&publication_root, src_parent_path).ok())
+                        .map(Arc::new);
+                }
+
+                #[cfg(unix)]
+                let fast_data_renamed = if !has_hooks
+                    && !src_is_dir
+                    && let (Some(parent_fd), Some(src_p_fd), Some(src_name), Some(dst_name)) = (
+                        txn_parent_fd.as_deref(),
+                        src_parent_fd.as_deref(),
+                        src_file_path.file_name(),
+                        dst_file_path.file_name(),
+                    ) {
+                    #[cfg(test)]
+                    os::multipart_source_syscall_failures::check(
+                        os::multipart_source_syscall_failures::Stage::Rename,
+                        &dst_file_path,
+                    )
+                    .map_err(to_file_error)?;
+                    os::record_native_publication(&dst_file_path);
+                    let rename_started = rustfs_io_metrics::put_stage_timer();
+                    let rename_res = rustix::fs::renameat(src_p_fd, src_name, parent_fd, dst_name).map_err(std::io::Error::from);
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_RENAME_SYSCALL,
+                        rename_started,
+                    );
+                    rename_res.map_err(to_file_error)?;
+                    if durability.syncs_commit_directories() && transaction_publish_meta.is_none() {
+                        let parent = dst_file_path
+                            .parent()
+                            .ok_or_else(|| std::io::Error::other("source metadata parent is missing"))
+                            .map_err(to_file_error)?;
+                        os::fsync_directory_handle_std(parent, Some(parent_fd)).map_err(to_file_error)?;
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(unix))]
+                let fast_data_renamed = false;
+
+                if !fast_data_renamed {
+                    os::rename_all_with_precondition_and_parent_sync_std(
+                        &src_file_path,
+                        &dst_file_path,
+                        &dst_volume_dir,
+                        &publication_root,
+                        precondition.as_deref(),
+                        durability.syncs_commit_directories() && transaction_publish_meta.is_none(),
+                    )
+                    .map_err(to_file_error)?;
+                }
 
                 if cfg!(test) || src_is_dir {
                     let dst_meta = lstat_std(&dst_file_path).map_err(to_file_error)?;
@@ -15340,16 +17170,54 @@ impl DiskAPI for LocalDisk {
 
                 if let Some(transaction_publish_meta) = transaction_publish_meta {
                     let dst_meta_path = dst_meta_path.as_ref().ok_or(DiskError::InvalidPath)?;
-                    os::rename_all_with_precondition_and_parent_sync_std(
-                        &transaction_publish_meta,
-                        dst_meta_path,
-                        &dst_volume_dir,
-                        &publication_root,
-                        precondition.as_deref(),
-                        durability.syncs_commit_metadata(),
-                    )
-                    .map_err(to_file_error)?;
+                    #[cfg(unix)]
+                    let fast_meta_renamed = if !has_hooks
+                        && let (Some(dir_fd), Some(parent_fd), Some(dst_meta_name)) =
+                            (txn_dir_fd.as_deref(), txn_parent_fd.as_deref(), dst_meta_path.file_name())
+                    {
+                        #[cfg(test)]
+                        os::multipart_source_syscall_failures::check(
+                            os::multipart_source_syscall_failures::Stage::Rename,
+                            dst_meta_path,
+                        )
+                        .map_err(to_file_error)?;
+                        os::record_native_publication(dst_meta_path);
+                        let rename_started = rustfs_io_metrics::put_stage_timer();
+                        let rename_res = rustix::fs::renameat(dir_fd, PART_TRANSACTION_PUBLISH_META, parent_fd, dst_meta_name)
+                            .map_err(std::io::Error::from);
+                        rustfs_io_metrics::record_put_object_stage_duration_from(
+                            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_RENAME_SYSCALL,
+                            rename_started,
+                        );
+                        rename_res.map_err(to_file_error)?;
+                        if durability.syncs_commit_directories() {
+                            let parent = dst_meta_path
+                                .parent()
+                                .ok_or_else(|| std::io::Error::other("source metadata parent is missing"))
+                                .map_err(to_file_error)?;
+                            os::fsync_directory_handle_std(parent, Some(parent_fd)).map_err(to_file_error)?;
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(unix))]
+                    let fast_meta_renamed = false;
 
+                    if !fast_meta_renamed {
+                        precomputed_publish_stamp = None;
+                        os::rename_all_with_precondition_and_parent_sync_std(
+                            &transaction_publish_meta,
+                            dst_meta_path,
+                            &dst_volume_dir,
+                            &publication_root,
+                            precondition.as_deref(),
+                            durability.syncs_commit_directories(),
+                        )
+                        .map_err(to_file_error)?;
+                    }
+
+                    drop(src_parent_fd.take());
                     for dir in src_file_path.ancestors().skip(1) {
                         if dir == src_volume_dir.as_path() || !dir.starts_with(&src_volume_dir) || is_root_path(dir) {
                             break;
@@ -15366,29 +17234,43 @@ impl DiskAPI for LocalDisk {
                             }
                         }
                     }
-                    if let (Some((had_old_data, had_old_meta)), Some(txn_path), Some(meta_path)) =
-                        (preverified_meta_and_old_flags, transaction_path.as_ref(), dst_meta_path.as_path().into())
+                    let published_entry = if let (Some((had_old_data, had_old_meta)), Some(txn_path), Some(meta_path)) =
+                        (preverified_meta_and_old_flags, transaction_path, dst_meta_path.as_path().into())
                     {
-                        put_published_part_txn_receipt(
-                            txn_path,
+                        let txn_namespace_lock =
+                            cached_txn_namespace_lock.unwrap_or_else(|| os::lookup_namespace_mutation_lock(&txn_path));
+                        Some((
+                            txn_path.clone(),
                             PublishedPartTxnReceipt {
                                 current_data_path: dst_file_path,
                                 current_meta_path: meta_path.to_path_buf(),
-                                transaction_path: txn_path.clone(),
+                                transaction_path: txn_path,
                                 had_old_data,
                                 had_old_meta,
+                                admission,
+                                upload_lock,
+                                txn_namespace_lock,
+                                txn_dir_fd,
+                                txn_parent_fd,
                             },
-                        );
-                    }
-                    Ok(true)
+                        ))
+                    } else {
+                        None
+                    };
+                    Ok((true, precomputed_publish_stamp, published_entry))
                 } else {
-                    Ok(false)
+                    Ok((false, None, None))
                 }
             })
             .await
             .map_err(DiskError::from);
-        let published_transaction_meta = match published_transaction_meta {
-            Ok(published) => published,
+        let (published_transaction_meta, precomputed_publish_stamp) = match published_transaction_meta {
+            Ok((published, stamp, maybe_entry)) => {
+                if let Some((txn_path, entry)) = maybe_entry {
+                    put_published_part_txn_receipt(&txn_path, entry);
+                }
+                (published, stamp)
+            }
             Err(err) => {
                 if let Some(ref source) = admission_source {
                     multipart_source_state::invalidate_active_multipart_source_head(source);
@@ -15415,9 +17297,13 @@ impl DiskAPI for LocalDisk {
         }
         if !src_is_dir
             && let Some(ref source) = admission_source
-            && let Ok(part_info) = ObjectPartInfo::unmarshal(&meta_for_legacy)
+            && let Some(part_info) = cached_part_info.or_else(|| ObjectPartInfo::unmarshal(&meta_for_legacy).ok())
         {
-            multipart_source_state::record_active_multipart_part_committed(source, part_info);
+            multipart_source_state::record_active_multipart_part_committed(
+                source,
+                part_info,
+                published_transaction_meta.then_some(precomputed_publish_stamp).flatten(),
+            );
         }
 
         if src_is_dir {
@@ -15432,8 +17318,15 @@ impl DiskAPI for LocalDisk {
         }
 
         if !published_transaction_meta && let Some(parent) = src_file_for_cleanup.parent() {
-            self.delete_file(&src_volume_for_cleanup, &parent.to_path_buf(), false, false)
-                .await?;
+            self.delete_file_with_namespace_owner(
+                &src_volume_for_cleanup,
+                &parent.to_path_buf(),
+                false,
+                false,
+                source_owner,
+                None,
+            )
+            .await?;
         }
 
         Ok(())
@@ -15441,6 +17334,12 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()> {
+        let usage_owner = self.usage_watch_binding.owner(src_volume, None);
+        let usage_owner = if src_volume == dst_volume {
+            usage_owner
+        } else {
+            self.usage_watch_binding.owner(dst_volume, usage_owner)
+        };
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), src_volume, src_path)?;
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), dst_volume, dst_path)?;
         if src_volume == RUSTFS_META_MULTIPART_BUCKET || dst_volume == RUSTFS_META_MULTIPART_BUCKET {
@@ -15498,14 +17397,21 @@ impl DiskAPI for LocalDisk {
             // destination is the normal case when renaming a directory to a new
             // location, so tolerate NotFound instead of aborting the whole rename
             // (MinIO's RenameFile ignores osIsNotExist here).
-            if let Err(e) = remove(&dst_file_path).await
+            if let Err(e) = os::remove_with_owner(&dst_file_path, usage_owner.clone()).await
                 && e.kind() != ErrorKind::NotFound
             {
                 return Err(to_file_error(e).into());
             }
         }
 
-        rename_all(&src_file_path, &dst_file_path, &dst_volume_dir, &self.publication_root).await?;
+        os::rename_all_with_owner(
+            &src_file_path,
+            &dst_file_path,
+            &dst_volume_dir,
+            &self.publication_root,
+            usage_owner.clone(),
+        )
+        .await?;
 
         // Both ends changed identity: the source path no longer exists and the
         // destination now resolves to a different inode (backlog#1145).
@@ -15518,7 +17424,9 @@ impl DiskAPI for LocalDisk {
         }
 
         if let Some(parent) = src_file_path.parent() {
-            let _ = self.delete_file(&src_volume_dir, &parent.to_path_buf(), false, false).await;
+            let _ = self
+                .delete_file_with_namespace_owner(&src_volume_dir, &parent.to_path_buf(), false, false, usage_owner, None)
+                .await;
         }
 
         Ok(())
@@ -15526,6 +17434,10 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn create_file(&self, origvolume: &str, volume: &str, path: &str, _file_size: i64) -> Result<FileWriter> {
+        // Normal PUT streams into the internal staging volume and is covered
+        // by rename_data. A raw stream into a live user volume has no retained
+        // physical completion owner, so it revokes the watch capability.
+        self.usage_watch_binding.mark_uncovered_user_stream(volume);
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
         multipart_staging::reject_reserved_anchor(path)?;
         multipart_staging::reject_noncanonical_scope(&self.root, self.io_root(), volume, path)?;
@@ -15554,13 +17466,15 @@ impl DiskAPI for LocalDisk {
         let probe_active = false;
         let sync_on_close = cfg!(target_os = "linux")
             && !origvolume.is_empty()
-            && origvolume != RUSTFS_META_MULTIPART_BUCKET
             && is_tmp_part_or_proof
             && effective_durability(origvolume).syncs_data_shards()
             && !os::file_fdatasync_group_commit_enabled()
             && !probe_active;
         let mode = if sync_on_close {
-            WriteMode::TruncateSync { size_hint: _file_size }
+            WriteMode::TruncateSync {
+                size_hint: _file_size,
+                sync_parent_dir: origvolume != RUSTFS_META_MULTIPART_BUCKET,
+            }
         } else {
             WriteMode::Truncate { size_hint: _file_size }
         };
@@ -15568,6 +17482,19 @@ impl DiskAPI for LocalDisk {
     }
 
     async fn rename_file_durable(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()> {
+        if src_volume == RUSTFS_META_BUCKET
+            && dst_volume == RUSTFS_META_BUCKET
+            && src_path == super::FORMAT_BOOTSTRAP_FILE
+            && dst_path == super::FORMAT_BOOTSTRAP_DONE_FILE
+        {
+            return self.retire_format_bootstrap().await;
+        }
+        let usage_owner = self.usage_watch_binding.owner(src_volume, None);
+        let usage_owner = if src_volume == dst_volume {
+            usage_owner
+        } else {
+            self.usage_watch_binding.owner(dst_volume, usage_owner)
+        };
         let source = self.io_get_object_path(src_volume, src_path)?;
         let destination = self.io_get_object_path(dst_volume, dst_path)?;
         check_path_length(source.to_string_lossy().as_ref())?;
@@ -15578,9 +17505,11 @@ impl DiskAPI for LocalDisk {
             return Err(DiskError::FileAccessDenied);
         }
         if durability.syncs_data_shards() {
+            let sync_owner = usage_owner.clone();
             #[cfg(target_os = "linux")]
             let mount_lease = self.mount_lease.clone();
             spawn_blocking_with_disk_io_permit(None, move || {
+                let _usage_owner = sync_owner;
                 #[cfg(target_os = "linux")]
                 let _mount_lease = mount_lease;
                 os::sync_file(&source)
@@ -15590,8 +17519,8 @@ impl DiskAPI for LocalDisk {
             .map_err(to_file_error)?;
         }
         self.rename_file(src_volume, src_path, dst_volume, dst_path).await?;
-        if durability.syncs_commit_metadata() {
-            os::fsync_dir(destination.parent().ok_or(DiskError::InvalidPath)?)
+        if durability.syncs_commit_directories() {
+            os::fsync_dir_with_owner(destination.parent().ok_or(DiskError::InvalidPath)?, usage_owner.clone())
                 .await
                 .map_err(to_file_error)?;
         }
@@ -15601,6 +17530,7 @@ impl DiskAPI for LocalDisk {
     #[tracing::instrument(level = "trace", skip_all)]
     // async fn append_file(&self, volume: &str, path: &str, mut r: DuplexStream) -> Result<File> {
     async fn append_file(&self, volume: &str, path: &str) -> Result<FileWriter> {
+        self.usage_watch_binding.mark_uncovered_user_stream(volume);
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
         multipart_staging::reject_reserved_anchor(path)?;
         multipart_staging::reject_noncanonical_scope(&self.root, self.io_root(), volume, path)?;
@@ -15614,12 +17544,18 @@ impl DiskAPI for LocalDisk {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_file(&self, volume: &str, path: &str) -> Result<FileReader> {
         crate::hp_guard!("LocalDisk::read_file");
+        if volume == RUSTFS_META_BUCKET && path == super::FORMAT_BOOTSTRAP_FILE {
+            return self.open_format_bootstrap_reader(0, 0).await;
+        }
         self.io_backend.open_full_read(volume, path).await
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_file_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<FileReader> {
         crate::hp_guard!("LocalDisk::read_file_stream");
+        if volume == RUSTFS_META_BUCKET && path == super::FORMAT_BOOTSTRAP_FILE {
+            return self.open_format_bootstrap_reader(offset, length).await;
+        }
         self.io_backend.open_read_stream(volume, path, offset, length).await
     }
 
@@ -15643,7 +17579,14 @@ impl DiskAPI for LocalDisk {
         length: usize,
         metrics: Option<MmapCopyStageMetrics>,
     ) -> Result<Bytes> {
-        self.io_backend.pread_bytes(volume, path, offset, length, metrics).await
+        if offset.checked_add(length).is_none() {
+            return self.io_backend.pread_bytes(volume, path, offset, length, metrics).await;
+        }
+        let in_flight_permit = crate::set_disk::read_budget::global_in_flight_read_budget()
+            .try_reserve(length)
+            .ok_or_else(crate::set_disk::read_budget::in_flight_read_budget_exhausted_error)?;
+        let bytes = self.io_backend.pread_bytes(volume, path, offset, length, metrics).await?;
+        Ok(in_flight_permit.wrap_bytes(bytes))
     }
 
     /// List a single directory. `count < 0` enumerates the *whole* directory in
@@ -15965,6 +17908,7 @@ impl DiskAPI for LocalDisk {
             } else {
                 self.multipart_source_owner(volume, path, true, true, None).await?
             };
+            let owner = self.usage_watch_binding.owner(volume, owner);
             self.move_to_trash_with_namespace_owner(&file_path, false, false, owner)
                 .await?;
 
@@ -16120,6 +18064,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn update_metadata(&self, volume: &str, path: &str, fi: FileInfo, opts: &UpdateMetadataOpts) -> Result<()> {
+        let status_only = super::usage_watch::status_only_metadata_update(&fi, opts);
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
@@ -16132,13 +18077,18 @@ impl DiskAPI for LocalDisk {
                     condition,
                 )
                 .await?;
-            let owner: Option<Arc<dyn Send + Sync>> = Some(authority.clone());
+            let owner = self.usage_watch_binding.owner(volume, Some(authority.clone()));
             let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&object_path, owner).await);
             return self
                 .reconcile_transition_state_metadata(volume, path, fi.version_id, condition, owner, authority)
                 .await;
         }
         let source_owner = self.multipart_source_owner(volume, path, false, true, None).await?;
+        let source_owner = if status_only {
+            source_owner
+        } else {
+            self.usage_watch_binding.owner(volume, source_owner)
+        };
         let namespace_owner: Option<Arc<dyn Send + Sync>> =
             Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await);
         if !fi.metadata.is_empty() {
@@ -16160,48 +18110,55 @@ impl DiskAPI for LocalDisk {
                 let xl_file_path = self.io_get_object_path(volume, &xl_rel_path)?;
                 check_path_length(xl_file_path.to_string_lossy().as_ref())?;
                 let tmp_file_path = self.io_get_object_path(RUSTFS_META_TMP_BUCKET, Uuid::new_v4().to_string().as_str())?;
-                let sync = !opts.no_persistence && effective_durability(volume).syncs_commit_metadata();
+                let durability = effective_durability(volume);
+                let sync_file = !opts.no_persistence && durability.syncs_metadata_files();
+                let sync_directory = !opts.no_persistence && durability.syncs_commit_directories();
+                let uses_sync_lane = sync_file || sync_directory;
                 let replace_user_metadata = opts.replace_user_metadata;
                 let has_version_id = fi.version_id.is_some();
                 let publication_root = self.publication_root.clone();
                 let lease = os::acquire_namespace_mutation_lease_with_owner(&xl_file_path, namespace_owner).await;
-                return os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<Result<()>> {
-                    let buf = match std::fs::read(&xl_file_path) {
-                        Ok(buf) => buf,
-                        Err(err) if err.kind() == ErrorKind::NotFound && has_version_id => {
+                return os::run_blocking_namespace_operation_with_sync(
+                    lease,
+                    uses_sync_lane,
+                    move || -> std::io::Result<Result<()>> {
+                        let buf = match std::fs::read(&xl_file_path) {
+                            Ok(buf) => buf,
+                            Err(err) if err.kind() == ErrorKind::NotFound && has_version_id => {
+                                return Ok(Err(DiskError::FileVersionNotFound));
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        if !FileMeta::is_xl2_v1_format(&buf) {
                             return Ok(Err(DiskError::FileVersionNotFound));
                         }
-                        Err(err) => return Err(err),
-                    };
-                    if !FileMeta::is_xl2_v1_format(&buf) {
-                        return Ok(Err(DiskError::FileVersionNotFound));
-                    }
-                    let wbuf = match FileMeta::load(&buf).and_then(|mut xl_meta| {
-                        xl_meta.update_object_version_with_opts(fi, replace_user_metadata)?;
-                        xl_meta.marshal_msg()
-                    }) {
-                        Ok(wbuf) => wbuf,
-                        Err(err) => return Ok(Err(err.into())),
-                    };
-                    if let Some(parent) = tmp_file_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut tmp_file = std::fs::File::create(&tmp_file_path)?;
-                    std::io::Write::write_all(&mut tmp_file, &wbuf)?;
-                    if sync && !wbuf.is_empty() {
-                        tmp_file.sync_data()?;
-                    }
-                    drop(tmp_file);
-                    os::rename_all_with_precondition_and_parent_sync_std(
-                        &tmp_file_path,
-                        &xl_file_path,
-                        &volume_dir,
-                        &publication_root,
-                        None,
-                        sync,
-                    )?;
-                    Ok(Ok(()))
-                })
+                        let wbuf = match FileMeta::load(&buf).and_then(|mut xl_meta| {
+                            xl_meta.update_object_version_with_opts(fi, replace_user_metadata)?;
+                            xl_meta.marshal_msg()
+                        }) {
+                            Ok(wbuf) => wbuf,
+                            Err(err) => return Ok(Err(err.into())),
+                        };
+                        if let Some(parent) = tmp_file_path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        let mut tmp_file = std::fs::File::create(&tmp_file_path)?;
+                        std::io::Write::write_all(&mut tmp_file, &wbuf)?;
+                        if sync_file && !wbuf.is_empty() {
+                            tmp_file.sync_data()?;
+                        }
+                        drop(tmp_file);
+                        os::rename_all_with_precondition_and_parent_sync_std(
+                            &tmp_file_path,
+                            &xl_file_path,
+                            &volume_dir,
+                            &publication_root,
+                            None,
+                            sync_directory,
+                        )?;
+                        Ok(Ok(()))
+                    },
+                )
                 .await
                 .map_err(to_file_error)?;
             }
@@ -16271,22 +18228,40 @@ impl DiskAPI for LocalDisk {
         } else {
             GET_OBJECT_PATH_LEGACY_DUPLEX
         };
-        if !org_volume.is_empty() {
-            let org_volume_path = self.io_get_bucket_path(org_volume)?;
-            if !skip_access_checks(org_volume) {
-                cached_access(&org_volume_path)
-                    .await
-                    .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
-            }
+        #[cfg(target_os = "linux")]
+        let defer_org_volume_check = !org_volume.is_empty()
+            && org_volume == volume
+            && volume != RUSTFS_META_MULTIPART_BUCKET
+            && is_clean_relative_segment(volume);
+        #[cfg(not(target_os = "linux"))]
+        let defer_org_volume_check = false;
+
+        if !org_volume.is_empty() && !defer_org_volume_check {
+            self.check_deferred_org_volume(org_volume).await?;
         }
 
         let path_resolve_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        let (volume_dir, file_path) = self.io_get_bucket_and_object_open_path(volume, path)?;
+        let resolved_paths = self.io_get_bucket_and_object_open_path(volume, path);
         record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_PATH_RESOLVE, path_resolve_start);
+        let (volume_dir, file_path) = match resolved_paths {
+            Ok(paths) => paths,
+            Err(err) => {
+                if defer_org_volume_check {
+                    self.check_deferred_org_volume(org_volume).await?;
+                }
+                return Err(err);
+            }
+        };
 
         let path_check_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        check_path_length(file_path.to_string_lossy().as_ref())?;
+        let len_check = check_path_length(file_path.to_string_lossy().as_ref());
         record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_PATH_CHECK, path_check_start);
+        if let Err(err) = len_check {
+            if defer_org_volume_check {
+                self.check_deferred_org_volume(org_volume).await?;
+            }
+            return Err(err);
+        }
 
         if volume == RUSTFS_META_MULTIPART_BUCKET
             && !opts.read_data
@@ -16302,13 +18277,19 @@ impl DiskAPI for LocalDisk {
         let xlmeta_read_start = get_stage_timer_if_enabled(stage_metrics_enabled);
         let raw_read_result = self.read_raw(volume, &volume_dir, &file_path, read_data).await;
         record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_XLMETA_READ, xlmeta_read_start);
-        let (data, _) = raw_read_result.map_err(|e| {
-            if e == DiskError::FileNotFound && !version_id.is_empty() {
-                DiskError::FileVersionNotFound
-            } else {
-                e
+        let (data, _) = match raw_read_result {
+            Ok(res) => res,
+            Err(e) => {
+                if defer_org_volume_check {
+                    self.check_deferred_org_volume(org_volume).await?;
+                }
+                return Err(if e == DiskError::FileNotFound && !version_id.is_empty() {
+                    DiskError::FileVersionNotFound
+                } else {
+                    e
+                });
             }
-        })?;
+        };
 
         let decode_start = get_stage_timer_if_enabled(stage_metrics_enabled);
         let file_info_result: Result<FileInfo> = (|| {
@@ -16359,12 +18340,9 @@ impl DiskAPI for LocalDisk {
                 fi.data = None;
             }
 
-            // Keep this compatibility read-ahead decision on the same policy
-            // as PUT's inline admission. In particular, do not use the old
-            // fixed 128 KiB shard limit: a non-inline object in a wider EC
-            // layout can have a smaller shard and would otherwise be copied
-            // out of part.1 during every metadata read. Such objects remain
-            // fully readable through the normal EC reader below.
+            // Keep legacy external prefetch within one block during metadata
+            // fanout. Persisted inline payloads are loaded by their marker and
+            // can contain several frames without reading external part files.
             let storage_class_config = runtime_sources::storage_class_config_snapshot();
             if should_read_legacy_inline_part(&fi, storage_class_config.as_ref()) {
                 let part_path = path_join_buf(&[
@@ -16526,18 +18504,38 @@ impl DiskAPI for LocalDisk {
         // non-recursive rmdir calls. A file that exists during the scan, or
         // appears before its parent is removed, fails closed with
         // VolumeNotEmpty. Only an explicit force delete removes recursively.
-        let res = if force_delete {
-            fs::remove_dir_all(&p).await
-        } else {
-            #[cfg(target_os = "linux")]
-            {
-                remove_empty_directory_tree_under_mount_lease(&self.mount_lease, volume, p.clone()).await
+        let usage_owner = self.usage_watch_binding.owner(volume, None);
+        let physical_path = p.clone();
+        let root_volume_path = self.root.join(volume);
+        let physical_volume = volume.to_owned();
+        let backend = Arc::clone(&self.io_backend);
+        #[cfg(target_os = "linux")]
+        let mount_lease = Arc::clone(&self.mount_lease);
+        let res = tokio::spawn(async move {
+            let _usage_owner = usage_owner;
+            let _volume_mutation_guard = _volume_mutation_guard;
+            let result = if force_delete {
+                fs::remove_dir_all(&physical_path).await
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    remove_empty_directory_tree_under_mount_lease(&mount_lease, &physical_volume, physical_path.clone()).await
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    remove_empty_directory_tree(&physical_path).await
+                }
+            };
+            if result.is_ok() {
+                backend.invalidate_cached_fds_for_volume(&physical_volume);
+                invalidate_bucket_cache(&physical_path);
+                multipart_source_state::invalidate_active_multipart_sources_under(&physical_path);
+                clear_part_txn_receipts_under(&physical_path, &root_volume_path);
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                remove_empty_directory_tree(&p).await
-            }
-        };
+            result
+        })
+        .await
+        .map_err(DiskError::from)?;
 
         if let Err(err) = res {
             let e: DiskError = classify_delete_volume_error(err);
@@ -16552,6 +18550,8 @@ impl DiskAPI for LocalDisk {
         // (rustfs/backlog#1177).
         self.io_backend.invalidate_cached_fds_for_volume(volume);
         invalidate_bucket_cache(&p);
+        multipart_source_state::invalidate_active_multipart_sources_under(&p);
+        clear_part_txn_receipts_under(&p, &self.root.join(volume));
 
         Ok(())
     }
@@ -16620,7 +18620,13 @@ fn should_read_legacy_inline_part(fi: &FileInfo, storage_class_config: &crate::c
     }
 
     let part = &fi.parts[0];
-    let shard_size = fi.shard_file_size(part.actual_size);
+    if part.size > fi.erasure.block_size || !usize::try_from(part.actual_size).is_ok_and(|size| size <= fi.erasure.block_size) {
+        return false;
+    }
+    let Ok(stored_size) = i64::try_from(part.size) else {
+        return false;
+    };
+    let shard_size = fi.shard_file_size(stored_size.max(part.actual_size));
     let versioned = fi.versioned || fi.version_id.is_some_and(|version_id| !version_id.is_nil());
     storage_class_config.should_inline(shard_size, fi.erasure.data_blocks, versioned)
 }
@@ -16716,6 +18722,9 @@ async fn get_disk_info(drive_path: PathBuf) -> Result<(rustfs_utils::os::DiskInf
 
     Ok((disk_info, root_drive))
 }
+
+#[cfg(all(test, not(windows)))]
+mod usage_watch_tests;
 
 #[cfg(test)]
 mod test {
@@ -17339,9 +19348,16 @@ mod test {
     }
 
     #[test]
-    fn legacy_inline_read_ahead_matches_writer_policy_for_ec_layouts() {
+    fn legacy_inline_read_ahead_stays_single_block_for_ec_layouts() {
         let config = crate::config::storageclass::Config::default();
-        let object_sizes = [128 * 1024_i64, 256 * 1024, 512 * 1024, 1024 * 1024, 4 * 1024 * 1024];
+        let object_sizes = [
+            128 * 1024_i64,
+            256 * 1024,
+            512 * 1024,
+            1024 * 1024,
+            1024 * 1024 + 1,
+            4 * 1024 * 1024,
+        ];
 
         for (data_shards, parity_shards) in [(8, 4), (12, 4)] {
             for object_size in object_sizes {
@@ -17354,7 +19370,8 @@ mod test {
                     ..Default::default()
                 }];
 
-                let writer_decision = config.should_inline(fi.shard_file_size(object_size), data_shards, false);
+                let writer_decision = config.should_inline(fi.shard_file_size(object_size), data_shards, false)
+                    && usize::try_from(object_size).expect("test size") <= fi.erasure.block_size;
                 assert_eq!(
                     should_read_legacy_inline_part(&fi, &config),
                     writer_decision,
@@ -17367,14 +19384,16 @@ mod test {
         ec12.data_dir = Some(Uuid::from_u128(1));
         ec12.parts = vec![ObjectPartInfo {
             number: 1,
-            size: 1024 * 1024,
-            actual_size: 1024 * 1024,
+            size: 1024 * 1024 + 1,
+            actual_size: 1024 * 1024 + 1,
             ..Default::default()
         }];
         assert!(
-            ec12.shard_file_size(1024 * 1024) < crate::config::storageclass::DEFAULT_INLINE_BLOCK as i64,
-            "the regression guard must exercise the old fixed 128 KiB read-ahead boundary"
+            ec12.shard_file_size(1024 * 1024 + 1) < 128 * 1024,
+            "a multi-block external object can still fit the per-shard budget"
         );
+        assert!(!should_read_legacy_inline_part(&ec12, &config));
+        ec12.parts[0].actual_size = 1;
         assert!(!should_read_legacy_inline_part(&ec12, &config));
     }
 
@@ -19156,6 +21175,572 @@ mod test {
     }
 
     #[tokio::test]
+    async fn bootstrap_control_read_preserves_regular_payload_and_missing_error() {
+        let directory = tempfile::tempdir().expect("bootstrap control fixture");
+        let endpoint =
+            Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("bootstrap control endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("bootstrap control disk");
+        let path = "format.json.bootstrap";
+        assert!(matches!(disk.read_file(RUSTFS_META_BUCKET, path).await, Err(DiskError::FileNotFound)));
+
+        disk.write_all(RUSTFS_META_BUCKET, path, Bytes::from_static(b"bootstrap-plan"))
+            .await
+            .expect("write regular bootstrap control");
+        let mut reader = disk.read_file(RUSTFS_META_BUCKET, path).await.expect("open regular control");
+        let mut payload = Vec::new();
+        reader.read_to_end(&mut payload).await.expect("read regular control");
+        assert_eq!(payload, b"bootstrap-plan");
+        for (offset, length, expected) in [
+            (0, 0, b"bootstrap-plan".as_slice()),
+            (1, 2, b"oo".as_slice()),
+            (1, 0, b"ootstrap-plan".as_slice()),
+        ] {
+            let mut stream = disk
+                .read_file_stream(RUSTFS_META_BUCKET, path, offset, length)
+                .await
+                .expect("open regular control stream");
+            let mut payload = Vec::new();
+            stream.read_to_end(&mut payload).await.expect("read control range");
+            assert_eq!(payload, expected);
+        }
+        assert!(matches!(
+            disk.read_file_stream(RUSTFS_META_BUCKET, path, 0, 100).await,
+            Err(DiskError::FileCorrupt)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bootstrap_control_read_rejects_nonregular_entries_without_blocking() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().expect("nonregular bootstrap control fixture");
+        let endpoint =
+            Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("bootstrap control endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("bootstrap control disk");
+        let meta = directory.path().join(RUSTFS_META_BUCKET);
+        fs::create_dir_all(&meta).await.expect("bootstrap metadata directory");
+        let path = meta.join("format.json.bootstrap");
+        let target = directory.path().join("outside-control");
+        fs::write(&target, b"foreign-bootstrap-plan").await.expect("symlink target");
+
+        for entry in ["directory", "symlink", "fifo"] {
+            match entry {
+                "directory" => std::fs::create_dir(&path).expect("directory control entry"),
+                "symlink" => std::os::unix::fs::symlink(&target, &path).expect("symlink control entry"),
+                "fifo" => assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&path)
+                        .status()
+                        .expect("create POSIX FIFO control entry")
+                        .success()
+                ),
+                _ => unreachable!("fixture entries are enumerated"),
+            }
+            for stream in [false, true] {
+                let mut pending = Box::pin(async {
+                    if stream {
+                        disk.read_file_stream(RUSTFS_META_BUCKET, "format.json.bootstrap", 0, 0).await
+                    } else {
+                        disk.read_file(RUSTFS_META_BUCKET, "format.json.bootstrap").await
+                    }
+                });
+                let result = match timeout(Duration::from_secs(2), &mut pending).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        // Release a regressed blocking FIFO open before failing.
+                        let _release = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .custom_flags(libc::O_NONBLOCK)
+                            .open(&path)
+                            .expect("release blocked control reader");
+                        let _ = pending.await;
+                        panic!("{entry} bootstrap control must fail without blocking");
+                    }
+                };
+                assert!(result.is_err(), "{entry} must never supply bootstrap authority");
+            }
+            if entry == "directory" {
+                std::fs::remove_dir(&path).expect("remove directory entry");
+            } else {
+                std::fs::remove_file(&path).expect("remove nonregular entry");
+            }
+        }
+        assert_eq!(fs::read(&target).await.expect("unchanged symlink target"), b"foreign-bootstrap-plan");
+    }
+
+    fn format_control_test_plan() -> (FormatV3, Bytes) {
+        let mut plan = FormatV3::new(1, 1);
+        plan.erasure.this = plan.erasure.sets[0][0];
+        let bytes = Bytes::from(plan.to_json().expect("valid control plan JSON"));
+        (plan, bytes)
+    }
+
+    #[tokio::test]
+    async fn format_control_publication_rejects_foreign_and_retired_plans() {
+        let directory = tempfile::tempdir().expect("monotonic control fixture");
+        let endpoint =
+            Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("monotonic control endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("monotonic control disk");
+        let (_, accepted) = format_control_test_plan();
+        let (_, foreign) = format_control_test_plan();
+        disk.write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, accepted.clone())
+            .await
+            .expect("accept the first durable plan");
+        disk.write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, foreign.clone())
+            .await
+            .expect_err("a pending plan is immutable");
+        disk.write_format_control(super::super::FORMAT_CONFIG_FILE, foreign.clone())
+            .await
+            .expect_err("format publication must agree with the accepted pending plan");
+        disk.write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, accepted.clone())
+            .await
+            .expect("an equivalent pending retry is idempotent");
+        disk.write_format_control(super::super::FORMAT_CONFIG_FILE, accepted.clone())
+            .await
+            .expect("publish only the accepted format");
+        disk.rename_file_durable(
+            RUSTFS_META_BUCKET,
+            super::super::FORMAT_BOOTSTRAP_FILE,
+            RUSTFS_META_BUCKET,
+            super::super::FORMAT_BOOTSTRAP_DONE_FILE,
+        )
+        .await
+        .expect("retire accepted authority");
+        for late in [accepted.clone(), foreign.clone()] {
+            disk.write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, late)
+                .await
+                .expect_err("retirement rejects even an equivalent delayed bootstrap write");
+        }
+        disk.write_format_control(super::super::FORMAT_CONFIG_FILE, foreign)
+            .await
+            .expect_err("a delayed foreign format cannot replace the established identity");
+        assert_eq!(
+            disk.read_all(RUSTFS_META_BUCKET, super::super::FORMAT_CONFIG_FILE)
+                .await
+                .expect("accepted format survives late publications"),
+            accepted
+        );
+        assert!(matches!(
+            disk.read_file(RUSTFS_META_BUCKET, super::super::FORMAT_BOOTSTRAP_FILE).await,
+            Err(DiskError::FileNotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn format_control_publication_rejects_corrupt_record_evidence() {
+        for record in [
+            super::super::FORMAT_CONFIG_FILE,
+            super::super::FORMAT_BOOTSTRAP_FILE,
+            super::super::FORMAT_BOOTSTRAP_DONE_FILE,
+        ] {
+            let directory = tempfile::tempdir().expect("corrupt control fixture");
+            let endpoint =
+                Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("corrupt control endpoint");
+            let disk = LocalDisk::new(&endpoint, false).await.expect("corrupt control disk");
+            let evidence = directory.path().join(RUSTFS_META_BUCKET).join(record);
+            fs::write(&evidence, b"corrupt-control")
+                .await
+                .expect("corrupt persisted evidence");
+            let (_, incoming) = format_control_test_plan();
+            disk.write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, incoming)
+                .await
+                .expect_err("corrupt evidence cannot be interpreted as absence");
+            assert_eq!(fs::read(&evidence).await.expect("retained corrupt evidence"), b"corrupt-control");
+        }
+    }
+
+    #[tokio::test]
+    async fn format_control_publication_preserves_previous_bytes_before_commit() {
+        use os::multipart_source_syscall_failures::{Stage, fail_once};
+
+        let directory = tempfile::tempdir().expect("atomic format fixture");
+        let endpoint =
+            Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("atomic format endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("atomic format disk");
+        let (_, previous) = format_control_test_plan();
+        let successor = Bytes::from(format!("{}\n", std::str::from_utf8(&previous).expect("JSON is UTF-8")));
+        for path in [super::super::FORMAT_CONFIG_FILE, super::super::FORMAT_BOOTSTRAP_FILE] {
+            disk.write_format_control(path, previous.clone())
+                .await
+                .expect("initial atomic control");
+            let native = disk
+                .io_get_object_open_path(RUSTFS_META_BUCKET, path)
+                .expect("control I/O path");
+            for stage in [Stage::Create, Stage::Write, Stage::FileSync, Stage::Rename] {
+                let fault = fail_once(stage, &native, ErrorKind::Other);
+                disk.write_format_control(path, successor.clone())
+                    .await
+                    .expect_err("failed preparation preserves existing control");
+                assert!(fault.was_triggered(), "{stage:?} must exercise the real native publication");
+                assert_eq!(
+                    fs::read(directory.path().join(RUSTFS_META_BUCKET).join(path))
+                        .await
+                        .expect("physical control"),
+                    previous
+                );
+                assert_eq!(disk.read_all(RUSTFS_META_BUCKET, path).await.expect("current control cache"), previous);
+            }
+        }
+        assert!(matches!(
+            disk.write_format_control("pool.bin", Bytes::new()).await,
+            Err(DiskError::MethodNotAllowed)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_control_publication_failure_after_rename_invalidates_format_cache() {
+        let directory = tempfile::tempdir().expect("atomic format cache fixture");
+        let endpoint =
+            Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("atomic format endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("atomic format disk");
+        let (_, previous) = format_control_test_plan();
+        let successor = Bytes::from(format!("{}\n", std::str::from_utf8(&previous).expect("JSON is UTF-8")));
+        disk.write_all(RUSTFS_META_BUCKET, super::super::FORMAT_CONFIG_FILE, previous)
+            .await
+            .expect("seed previous cached format");
+        os::fsync_dir_recorder::set_failure(&directory.path().join(RUSTFS_META_BUCKET), ErrorKind::Other);
+        disk.write_format_control(super::super::FORMAT_CONFIG_FILE, successor.clone())
+            .await
+            .expect_err("a failed directory barrier cannot acknowledge publication");
+        assert_eq!(
+            disk.read_all(RUSTFS_META_BUCKET, super::super::FORMAT_CONFIG_FILE)
+                .await
+                .expect("reload visible successor after ambiguous publication"),
+            successor
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_control_cancelled_caller_cannot_retain_old_format_caches() {
+        use os::prepared_publication_test_hooks::{Stage, install_at};
+
+        let directory = tempfile::tempdir().expect("cancelled format publication fixture");
+        let mut endpoint =
+            Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("format cancellation endpoint");
+        endpoint.set_idx = 0;
+        endpoint.disk_idx = 0;
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("format cancellation disk"));
+        let mut previous = FormatV3::new(1, 1);
+        previous.erasure.this = previous.erasure.sets[0][0];
+        let previous_bytes = Bytes::from(previous.to_json().expect("previous format JSON"));
+        disk.write_format_control(super::super::FORMAT_CONFIG_FILE, previous_bytes.clone())
+            .await
+            .expect("publish previous format");
+        assert_eq!(disk.get_disk_id().await.expect("cache previous disk id"), Some(previous.erasure.this));
+
+        let successor = previous.clone();
+        let successor_bytes = Bytes::from(format!("{}\n", previous.to_json().expect("successor format JSON")));
+        let native = disk
+            .io_get_object_open_path(RUSTFS_META_BUCKET, super::super::FORMAT_CONFIG_FILE)
+            .expect("native format path");
+        let parent = native.parent().expect("native format parent");
+        let (before_rename_tx, before_rename_rx) = tokio::sync::oneshot::channel();
+        let (rename_release_tx, rename_release_rx) = std::sync::mpsc::channel();
+        let _rename = install_at(Stage::PreparedRename, &native, move || {
+            let _ = before_rename_tx.send(());
+            let _ = rename_release_rx.recv();
+        });
+        let (before_sync_tx, before_sync_rx) = tokio::sync::oneshot::channel();
+        let (sync_release_tx, sync_release_rx) = std::sync::mpsc::channel();
+        let _sync = install_at(Stage::DirFsync, parent, move || {
+            let _ = before_sync_tx.send(());
+            let _ = sync_release_rx.recv();
+        });
+        let caller = tokio::spawn({
+            let disk = Arc::clone(&disk);
+            let bytes = successor_bytes.clone();
+            async move { disk.write_format_control(super::super::FORMAT_CONFIG_FILE, bytes).await }
+        });
+        timeout(Duration::from_secs(5), before_rename_rx)
+            .await
+            .expect("native publication reaches rename")
+            .expect("rename barrier reports arrival");
+        // A real reader can repopulate old caches while publication is staged.
+        assert_eq!(
+            disk.get_disk_id().await.expect("read previous disk while staging"),
+            Some(previous.erasure.this)
+        );
+        assert_eq!(
+            disk.read_file_mmap_copy(RUSTFS_META_BUCKET, super::super::FORMAT_CONFIG_FILE, 0, previous_bytes.len())
+                .await
+                .expect("cache previous file descriptor"),
+            previous_bytes
+        );
+        rename_release_tx.send(()).expect("release physical rename");
+        timeout(Duration::from_secs(5), before_sync_rx)
+            .await
+            .expect("native publication reaches post-rename sync")
+            .expect("sync barrier reports arrival");
+        caller.abort();
+        assert!(caller.await.expect_err("caller is cancelled at the barrier").is_cancelled());
+        sync_release_tx
+            .send(())
+            .expect("allow detached native publication to complete");
+        timeout(Duration::from_secs(5), async {
+            while !disk.format_info.read().await.data.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("native owner invalidates caches after cancelled caller");
+        assert_eq!(
+            disk.read_all(RUSTFS_META_BUCKET, super::super::FORMAT_CONFIG_FILE)
+                .await
+                .expect("read current published format"),
+            successor_bytes
+        );
+        assert_eq!(disk.get_disk_id().await.expect("reload committed disk id"), Some(successor.erasure.this));
+        assert_eq!(
+            disk.read_file_mmap_copy(RUSTFS_META_BUCKET, super::super::FORMAT_CONFIG_FILE, 0, successor_bytes.len())
+                .await
+                .expect("read successor through descriptor path"),
+            successor_bytes
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_control_cancelled_publication_serializes_reopened_writer_and_retirement() {
+        use os::prepared_publication_test_hooks::{Stage, install_at};
+
+        let directory = tempfile::tempdir().expect("serialized format fixture");
+        let mut endpoint =
+            Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("serialized format endpoint");
+        endpoint.pool_idx = 0;
+        endpoint.set_idx = 0;
+        endpoint.disk_idx = 0;
+        let first = Arc::new(LocalDisk::new(&endpoint, false).await.expect("first format handle"));
+        let mut old_plan = FormatV3::new(1, 1);
+        old_plan.erasure.this = old_plan.erasure.sets[0][0];
+        let intent = first
+            .io_get_object_open_path(RUSTFS_META_BUCKET, super::super::FORMAT_BOOTSTRAP_FILE)
+            .expect("native intent path");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let _hook = install_at(Stage::PreparedRename, &intent, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let old_writer = tokio::spawn({
+            let disk = Arc::clone(&first);
+            let bytes = Bytes::from(old_plan.to_json().expect("old intent JSON"));
+            async move { disk.write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, bytes).await }
+        });
+        timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("old physical publisher reaches rename")
+            .expect("old publisher reports entry");
+        old_writer.abort();
+        assert!(old_writer.await.expect_err("cancel old caller").is_cancelled());
+
+        let reopened = LocalDisk::new(&endpoint, false).await.expect("reopen same physical root");
+        assert_eq!(first.format_control_key, reopened.format_control_key);
+        assert!(
+            futures::FutureExt::now_or_never(
+                os::acquire_namespace_mutation_lease_with_owner(&reopened.format_control_key, None,)
+            )
+            .is_none(),
+            "the cancelled publisher retains the shared physical owner"
+        );
+        let new_plan = old_plan.clone();
+        let new_bytes = Bytes::from(format!("{}\n", new_plan.to_json().expect("accepted intent JSON")));
+        let mut replacement = std::pin::pin!(async {
+            reopened
+                .write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, new_bytes.clone())
+                .await?;
+            reopened
+                .write_format_control(super::super::FORMAT_CONFIG_FILE, new_bytes.clone())
+                .await?;
+            reopened
+                .rename_file_durable(
+                    RUSTFS_META_BUCKET,
+                    super::super::FORMAT_BOOTSTRAP_FILE,
+                    RUSTFS_META_BUCKET,
+                    super::super::FORMAT_BOOTSTRAP_DONE_FILE,
+                )
+                .await
+        });
+        assert!(futures::FutureExt::now_or_never(&mut replacement).is_none());
+        assert!(
+            !directory
+                .path()
+                .join(RUSTFS_META_BUCKET)
+                .join(super::super::FORMAT_BOOTSTRAP_DONE_FILE)
+                .exists()
+        );
+        release_tx.send(()).expect("release old owned publication");
+        timeout(Duration::from_secs(5), &mut replacement)
+            .await
+            .expect("replacement progresses after old native owner exits")
+            .expect("replacement and retirement commit");
+        assert_eq!(
+            fs::read(
+                directory
+                    .path()
+                    .join(RUSTFS_META_BUCKET)
+                    .join(super::super::FORMAT_BOOTSTRAP_DONE_FILE)
+            )
+            .await
+            .expect("retired winning plan"),
+            new_bytes
+        );
+        let restarted = crate::disk::new_disk(
+            &endpoint,
+            &crate::disk::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("restart physical drive");
+        let mut disks = vec![Some(restarted)];
+        let loaded = crate::store::init_format::connect_load_init_formats_with_instance_ctx(
+            &Arc::new(crate::runtime::instance::InstanceContext::new()),
+            true,
+            &mut disks,
+            1,
+            1,
+            None,
+        )
+        .await
+        .expect("restart loads the winning format without stale intent resurrection");
+        assert_eq!(loaded.format.shared_identity(), new_plan.shared_identity());
+        assert_eq!(loaded.pool_meta_bootstrap_authority, crate::core::pools::PoolMetaBootstrapAuthority::None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_control_owners_separate_replacement_roots_at_the_same_endpoint() {
+        let directory = tempfile::tempdir().expect("replacement root fixture");
+        let root = directory.path().join("drive");
+        fs::create_dir(&root).await.expect("initial drive root");
+        let endpoint = Endpoint::try_from(root.to_str().expect("fixture path is UTF-8")).expect("drive endpoint");
+        let original = LocalDisk::new(&endpoint, false).await.expect("original drive");
+        let owner = os::acquire_namespace_mutation_lease_with_owner(&original.format_control_key, None).await;
+        fs::rename(&root, directory.path().join("retired-drive"))
+            .await
+            .expect("retain original physical root at another name");
+        fs::create_dir(&root).await.expect("replacement drive root");
+        let replacement = LocalDisk::new(&endpoint, false).await.expect("replacement drive");
+        assert_ne!(original.format_control_key, replacement.format_control_key);
+        let (_, plan) = format_control_test_plan();
+        timeout(
+            Duration::from_secs(5),
+            replacement.write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, plan),
+        )
+        .await
+        .expect("an old physical owner cannot block a replacement drive")
+        .expect("replacement publication");
+        drop(owner);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_control_retirement_retries_directory_sync_after_source_disappears() {
+        let directory = tempfile::tempdir().expect("format retirement fixture");
+        let endpoint =
+            Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("format retirement endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("format retirement disk");
+        let (_, plan) = format_control_test_plan();
+        disk.write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, plan.clone())
+            .await
+            .expect("durable bootstrap intent");
+        let parent = directory.path().join(RUSTFS_META_BUCKET);
+        for _ in 0..2 {
+            os::fsync_dir_recorder::set_failure(&parent, ErrorKind::Other);
+            disk.rename_file_durable(
+                RUSTFS_META_BUCKET,
+                super::super::FORMAT_BOOTSTRAP_FILE,
+                RUSTFS_META_BUCKET,
+                super::super::FORMAT_BOOTSTRAP_DONE_FILE,
+            )
+            .await
+            .expect_err("retirement and already-absent retry must both synchronize the parent");
+            assert!(!parent.join(super::super::FORMAT_BOOTSTRAP_FILE).exists());
+        }
+        disk.rename_file_durable(
+            RUSTFS_META_BUCKET,
+            super::super::FORMAT_BOOTSTRAP_FILE,
+            RUSTFS_META_BUCKET,
+            super::super::FORMAT_BOOTSTRAP_DONE_FILE,
+        )
+        .await
+        .expect("a later successful barrier completes retirement");
+        assert_eq!(
+            fs::read(parent.join(super::super::FORMAT_BOOTSTRAP_DONE_FILE))
+                .await
+                .expect("retired intent"),
+            plan
+        );
+    }
+
+    #[tokio::test]
+    async fn format_control_publication_keeps_metadata_reads_on_foreground_lane() {
+        let directory = tempfile::tempdir().expect("format lane fixture");
+        let endpoint =
+            Endpoint::try_from(directory.path().to_str().expect("fixture path is UTF-8")).expect("format lane endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("format lane disk");
+        let metadata = directory.path().join("existing-metadata");
+        fs::write(&metadata, b"readable").await.expect("foreground metadata");
+        let mut releases = Vec::new();
+        let mut blockers = Vec::new();
+        for _ in 0..os::MAX_FSYNC_WORKERS_PER_DISK {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let queue = Arc::clone(&disk.blocking_queue);
+            blockers.push(tokio::spawn(async move {
+                queue
+                    .run_fsync_cancellable(move |_| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.blocking_recv();
+                        Ok(())
+                    })
+                    .await
+            }));
+            started_rx.await.expect("fsync worker reached barrier");
+            releases.push(release_tx);
+        }
+        let (_, plan) = format_control_test_plan();
+        let mut publication = std::pin::pin!(disk.write_format_control(super::super::FORMAT_BOOTSTRAP_FILE, plan));
+        let queued = futures::FutureExt::now_or_never(&mut publication).is_none();
+        let read = timeout(
+            Duration::from_secs(5),
+            disk.run_metadata_read(None, metadata, |opened| {
+                let mut file = opened?;
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            }),
+        )
+        .await;
+        let published_while_blocked = directory
+            .path()
+            .join(RUSTFS_META_BUCKET)
+            .join(super::super::FORMAT_BOOTSTRAP_FILE)
+            .exists();
+        for release in releases {
+            release.send(()).expect("release fsync worker");
+        }
+        for blocker in blockers {
+            blocker.await.expect("join fsync blocker").expect("fsync blocker result");
+        }
+        publication
+            .await
+            .expect("atomic publication completes after fsync lane release");
+        assert!(queued && !published_while_blocked, "format publication must use the fsync lane");
+        assert_eq!(
+            read.expect("foreground read progresses while fsync workers wait")
+                .expect("metadata executor")
+                .expect("metadata bytes"),
+            b"readable"
+        );
+    }
+
+    #[tokio::test]
     async fn write_metadata_rejects_default_like_delete_marker() {
         use tempfile::tempdir;
 
@@ -19727,6 +22312,108 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_part_transaction_rolls_back_first_time_part_via_absent_markers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf8 path")).expect("endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+        ensure_test_volume(&disk, "tmp").await;
+        ensure_test_volume(&disk, "bucket").await;
+
+        let payload = Bytes::from_static(b"new data");
+        let meta = Bytes::from(
+            ObjectPartInfo {
+                number: 1,
+                size: payload.len(),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("part metadata"),
+        );
+        disk.write_all("tmp", "upload/part.1", payload)
+            .await
+            .expect("new part should be staged");
+
+        disk.prepare_part_transaction("tmp", "upload/part.1", "bucket", "object/part.1", meta.clone())
+            .await
+            .expect("part transaction should be prepared");
+
+        let txn_rel = crate::disk::part_transaction_path("object/part.1");
+        let txn_dir = disk.io_get_object_open_path("bucket", &txn_rel).expect("txn path");
+        let new_meta_file = txn_dir.join(PART_TRANSACTION_NEW_META);
+        let old_data_absent_file = txn_dir.join(PART_TRANSACTION_OLD_DATA_ABSENT);
+        let old_meta_absent_file = txn_dir.join(PART_TRANSACTION_OLD_META_ABSENT);
+        assert!(new_meta_file.is_file());
+        assert!(old_data_absent_file.is_file());
+        assert!(old_meta_absent_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let probe_src = dir.path().join("hardlink-probe.src");
+            let probe_dst = dir.path().join("hardlink-probe.dst");
+            std::fs::write(&probe_src, b"probe").expect("write hardlink probe");
+            let hardlink_supported = std::fs::hard_link(&probe_src, &probe_dst).is_ok();
+            let _ = std::fs::remove_file(&probe_dst);
+            let _ = std::fs::remove_file(&probe_src);
+            let new_stat = std::fs::symlink_metadata(&new_meta_file).expect("new.meta stat");
+            let data_absent_stat = std::fs::symlink_metadata(&old_data_absent_file).expect("old.data.absent stat");
+            let meta_absent_stat = std::fs::symlink_metadata(&old_meta_absent_file).expect("old.meta.absent stat");
+            if hardlink_supported {
+                assert_eq!((data_absent_stat.dev(), data_absent_stat.ino()), (new_stat.dev(), new_stat.ino()));
+                assert_eq!((meta_absent_stat.dev(), meta_absent_stat.ino()), (new_stat.dev(), new_stat.ino()));
+                assert_eq!(data_absent_stat.len(), meta.len() as u64);
+                assert_eq!(meta_absent_stat.len(), meta.len() as u64);
+            } else {
+                assert_eq!(data_absent_stat.len(), 0);
+                assert_eq!(meta_absent_stat.len(), 0);
+            }
+        }
+        assert!(
+            disk.read_all("bucket", &format!("{txn_rel}/{PART_TRANSACTION_OLD_META_ABSENT}"))
+                .await
+                .is_ok(),
+            "coordinator recovery reads old.meta.absent to detect first-time part transaction"
+        );
+
+        disk.rename_part("tmp", "upload/part.1", "bucket", "object/part.1", meta.clone())
+            .await
+            .expect("part publication should succeed");
+        disk.settle_part_transaction("bucket", "object/part.1", PartTransactionAction::Rollback)
+            .await
+            .expect("part transaction should roll back");
+
+        assert!(matches!(disk.read_all("bucket", "object/part.1").await, Err(DiskError::FileNotFound)));
+        assert!(matches!(
+            disk.read_all("bucket", "object/part.1.meta").await,
+            Err(DiskError::FileNotFound)
+        ));
+        assert!(!txn_dir.exists());
+
+        // Asymmetric state: old data exists without old metadata.
+        disk.write_all("tmp", "upload/part.1", Bytes::from_static(b"new data 2"))
+            .await
+            .expect("stage replacement part");
+        disk.write_all("bucket", "object/part.1", Bytes::from_static(b"orphan old data"))
+            .await
+            .expect("stage orphan old data");
+        disk.prepare_part_transaction("tmp", "upload/part.1", "bucket", "object/part.1", meta)
+            .await
+            .expect("prepare with old data only");
+        assert!(txn_dir.join(PART_TRANSACTION_OLD_DATA).is_file());
+        assert!(txn_dir.join(PART_TRANSACTION_OLD_META_ABSENT).is_file());
+        disk.settle_part_transaction("bucket", "object/part.1", PartTransactionAction::Rollback)
+            .await
+            .expect("rollback asymmetric part transaction");
+        assert_eq!(
+            disk.read_all("bucket", "object/part.1").await.expect("old data restored"),
+            Bytes::from_static(b"orphan old data")
+        );
+        assert!(matches!(
+            disk.read_all("bucket", "object/part.1.meta").await,
+            Err(DiskError::FileNotFound)
+        ));
+    }
+
+    #[tokio::test]
     async fn shard_integrity_part_transaction_keeps_only_the_settled_generation() {
         use crate::io_support::shard_integrity::IntegrityBuilder;
         use rustfs_filemeta::shard_integrity::IntegrityLayout;
@@ -19793,6 +22480,63 @@ mod test {
                     .await
                     .is_ok();
                 assert_eq!(exists, index == retained, "obsolete proof is reclaimed after settlement");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shard_integrity_part_transaction_validates_presynced_index() {
+        use crate::io_support::shard_integrity::IntegrityBuilder;
+        use rustfs_filemeta::shard_integrity::IntegrityLayout;
+
+        for damage in ["valid", "length", "header"] {
+            let dir = tempfile::tempdir().expect("fixture");
+            let endpoint = Endpoint::try_from(dir.path().to_str().expect("path")).expect("endpoint");
+            let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+            ensure_test_volume(&disk, "tmp").await;
+            ensure_test_volume(&disk, "bucket").await;
+            let mut builder = IntegrityBuilder::new(IntegrityLayout::new(2, 2, 8, false).expect("layout"), 1).expect("builder");
+            builder.push([b"data".as_slice(); 4].into_iter()).await.expect("stripe");
+            let prepared = builder.finish(8).await.expect("index");
+            let mut index = prepared.inline_bytes().expect("index bytes").to_vec();
+            match damage {
+                "length" => index.truncate(index.len() - 1),
+                "header" => index[0] ^= 1,
+                _ => {}
+            }
+            let index_name = prepared.part.file_name();
+            let index_path = format!("upload/{index_name}");
+            disk.write_all("tmp", &index_path, Bytes::from(index))
+                .await
+                .expect("staged index");
+            disk.write_all("tmp", "upload/part.1", Bytes::from_static(b"data"))
+                .await
+                .expect("staged payload");
+            let source_index = disk.get_object_path_for_io("tmp", &index_path).expect("index path");
+            // A sync receipt establishes durability, independently of the index's contents.
+            mark_presynced_tmp_file(&source_index);
+            let metadata = Bytes::from(
+                ObjectPartInfo {
+                    number: 1,
+                    size: 8,
+                    integrity: Some(prepared.part),
+                    ..Default::default()
+                }
+                .marshal_msg()
+                .expect("metadata"),
+            );
+            let result = disk
+                .prepare_part_transaction("tmp", "upload/part.1", "bucket", "object/part.1", metadata)
+                .await;
+            if damage == "valid" {
+                result.expect("a valid presynced index can be prepared");
+            } else {
+                assert_eq!(result.expect_err(damage), DiskError::FileCorrupt, "{damage}");
+                assert!(source_index.exists(), "a rejected index must stay in staging");
+                assert!(
+                    disk.read_all("bucket", &format!("object/{index_name}")).await.is_err(),
+                    "a corrupt index must never be published"
+                );
             }
         }
     }
@@ -20390,6 +23134,33 @@ mod test {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
+    async fn shutdown_receipt_is_durable_with_legacy_sync_disabled() {
+        let _mode = durability_mode_override::set(DurabilityMode::LegacyOff);
+        let dir = tempfile::tempdir().expect("shutdown marker disk");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("disk path")).expect("local endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+        ensure_test_volume(&disk, RUSTFS_META_BUCKET).await;
+        disk.write_all(
+            RUSTFS_META_BUCKET,
+            crate::disk::UNCLEAN_SHUTDOWN_MARKER_PATH,
+            Bytes::from_static(b"running"),
+        )
+        .await
+        .expect("consume shutdown receipt");
+        let parent = disk
+            .get_object_path(RUSTFS_META_BUCKET, crate::disk::UNCLEAN_SHUTDOWN_MARKER_PATH)
+            .expect("marker path")
+            .parent()
+            .expect("marker parent")
+            .to_path_buf();
+        assert!(
+            os::fsync_dir_recorder::was_fsynced(&parent),
+            "a stale clean receipt must not reappear after a crash"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_write_all_public_still_fsyncs_parent_dir() {
         use tempfile::tempdir;
 
@@ -20566,6 +23337,22 @@ mod test {
             .expect("new tmp data should be written");
         let dst_meta_parent = dir.path().join(bucket).join(object);
         os::fsync_dir_recorder::set_grouped_failure(&dst_meta_parent, io::ErrorKind::PermissionDenied);
+        let disk_permits = Arc::clone(&disk.file_sync_permits);
+        let initial_permits = disk_permits.available_permits();
+        let (permit_probe_tx, mut permit_probe_rx) = tokio::sync::oneshot::channel();
+        let canonical_parent = dir
+            .path()
+            .canonicalize()
+            .expect("canonical fixture directory")
+            .join(bucket)
+            .join(object);
+        let _probe = os::prepared_publication_test_hooks::install_at(
+            os::prepared_publication_test_hooks::Stage::DirFsync,
+            &canonical_parent,
+            move || {
+                let _ = permit_probe_tx.send(disk_permits.available_permits());
+            },
+        );
 
         let new_fi = test_file_info(object, version_id, Some(new_data_dir), None);
         let err = disk
@@ -20574,6 +23361,8 @@ mod test {
             .expect_err("grouped dst dir fsync failure must fail the fresh PUT");
 
         assert_eq!(err, DiskError::FileAccessDenied);
+        assert_eq!(permit_probe_rx.try_recv().expect("observe the grouped syscall"), initial_permits - 1);
+        assert_eq!(disk.file_sync_permits.available_permits(), initial_permits);
         assert!(
             !dst_meta_parent.join(STORAGE_FORMAT_FILE).exists(),
             "fresh PUT rollback must remove the committed xl.meta after grouped dst dir fsync failure"
@@ -20926,6 +23715,218 @@ mod test {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_data_fresh_inline_sync_budget() {
+        const CHILD: &str = "RUSTFS_TEST_INLINE_SYNC_BUDGET_CHILD";
+        const TEST: &str = "disk::local::test::rename_data_fresh_inline_sync_budget";
+
+        // Process-wide hooks can select a different commit implementation.
+        // Grouping selects the fallback path even for a fresh Linux object.
+        if std::env::var_os(CHILD).is_none() {
+            for grouping in ["false", "true"] {
+                let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                    .env(CHILD, grouping)
+                    .env("RUSTFS_DURABILITY_MODE", "strict")
+                    .env("RUSTFS_EXPERIMENTAL_DST_DIR_FSYNC_GROUP_COMMIT_ENABLE", grouping)
+                    .env("RUSTFS_EXPERIMENTAL_FILE_FDATASYNC_GROUP_COMMIT_ENABLE", "false")
+                    .output()
+                    .expect("inline sync budget subprocess");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "grouping={grouping}: {stdout}{stderr}");
+                assert!(stdout.contains("INLINE_SYNC_BUDGET_OK"), "budget test must execute every case: {stdout}");
+            }
+            return;
+        }
+
+        let force_fallback = std::env::var(CHILD).expect("child mode") == "true";
+        assert_eq!(os::dst_dir_fsync_group_commit_enabled(), force_fallback);
+        assert!(!os::file_fdatasync_group_commit_enabled());
+        for mode in [DurabilityMode::Strict, DurabilityMode::FileSync] {
+            for object in ["object", "prefix/nested/object"] {
+                let dir = tempfile::tempdir().expect("disk directory");
+                let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+                let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+                let bucket = "inline-sync-budget";
+                ensure_test_volume(&disk, bucket).await;
+                ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+                bucket_durability::set(bucket, Some(mode));
+
+                let bucket_dir = disk.io_root().join(bucket);
+                let tmp_dir = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
+                let object_dir = bucket_dir.join(object);
+                let metadata_path = object_dir.join(STORAGE_FORMAT_FILE);
+                let bucket_syncs = os::fsync_dir_recorder::count_under(&bucket_dir);
+                let tmp_syncs = os::fsync_dir_recorder::count_under(&tmp_dir);
+                let submitted_jobs = disk.blocking_queue.submitted_jobs_for_test();
+                let payload = Bytes::from_static(b"inline payload");
+                let mut info = test_file_info(object, Uuid::nil(), Some(Uuid::new_v4()), Some(payload.clone()));
+                info.set_inline_data();
+                disk.rename_data(RUSTFS_META_TMP_BUCKET, "fresh-inline-stage", info, bucket, object)
+                    .await
+                    .expect("fresh inline commit");
+
+                if force_fallback && mode == DurabilityMode::FileSync {
+                    assert_eq!(
+                        disk.blocking_queue.submitted_jobs_for_test() - submitted_jobs,
+                        1 + usize::from(cfg!(target_os = "linux")),
+                        "file-sync must publish within preparation when directory grouping has no work"
+                    );
+                }
+                assert_eq!(
+                    os::take_prepared_metadata_sync_count(&metadata_path),
+                    1,
+                    "{mode:?}, fallback={force_fallback}: metadata must be synchronized once"
+                );
+                let expected_directory_syncs = if mode == DurabilityMode::Strict {
+                    object.split('/').count() + 1
+                } else {
+                    0
+                };
+                assert_eq!(
+                    os::fsync_dir_recorder::count_under(&bucket_dir) - bucket_syncs,
+                    expected_directory_syncs,
+                    "{mode:?}, {object}, fallback={force_fallback}: fresh commit directory budget"
+                );
+                assert_eq!(
+                    os::fsync_dir_recorder::count_under(&tmp_dir),
+                    tmp_syncs,
+                    "staging directories need no sync"
+                );
+                assert_eq!(
+                    std::fs::read_dir(&object_dir).expect("committed object entries").count(),
+                    1,
+                    "a fresh inline object must contain only xl.meta"
+                );
+                assert!(
+                    !tmp_dir.join("fresh-inline-stage").exists(),
+                    "staging directory must be absent after commit"
+                );
+
+                let ordinary_syncs = os::fsync_dir_recorder::count_at(&object_dir);
+                let bucket_syncs = os::fsync_dir_recorder::count_under(&bucket_dir);
+                let replacement_payload = Bytes::from_static(b"replacement inline payload");
+                let mut replacement =
+                    test_file_info(object, Uuid::nil(), Some(Uuid::new_v4()), Some(replacement_payload.clone()));
+                replacement.set_inline_data();
+                let response = disk
+                    .rename_data(RUSTFS_META_TMP_BUCKET, "overwrite-inline-stage", replacement, bucket, object)
+                    .await
+                    .expect("inline overwrite");
+                let rollback_dir = object_dir.join(response.rollback_data_dir.expect("overwrite rollback owner").to_string());
+                assert_eq!(
+                    os::take_prepared_metadata_sync_count(&metadata_path),
+                    1,
+                    "overwrite metadata must be synchronized once"
+                );
+                assert_eq!(
+                    os::fsync_dir_recorder::count_at(&rollback_dir),
+                    1,
+                    "rollback directory must stay synchronized"
+                );
+                assert_eq!(
+                    os::fsync_dir_recorder::count_at(&object_dir) - ordinary_syncs,
+                    1,
+                    "{mode:?}, fallback={force_fallback}: the rollback directory entry must stay durable"
+                );
+                assert_eq!(
+                    os::fsync_dir_recorder::count_under(&bucket_dir) - bucket_syncs,
+                    2,
+                    "overwrite synchronizes the rollback directory and its entry in the object directory"
+                );
+                assert_eq!(
+                    os::fsync_dir_recorder::count_under(&tmp_dir),
+                    tmp_syncs,
+                    "overwrite staging directories need no sync"
+                );
+                let stored = disk
+                    .read_version(
+                        "",
+                        bucket,
+                        object,
+                        "",
+                        &ReadOptions {
+                            read_data: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("read committed inline object");
+                assert_eq!(stored.data, Some(replacement_payload), "overwrite must publish the replacement payload");
+
+                std::fs::remove_dir_all(&rollback_dir).expect("finalize the preceding inline overwrite");
+                let predecessor = std::fs::read(&metadata_path).expect("inline predecessor metadata");
+                let external_data_dir = Uuid::new_v4();
+                let external_payload = b"external replacement payload";
+                let staged_data = tmp_dir.join("external-stage").join(external_data_dir.to_string());
+                std::fs::create_dir_all(&staged_data).expect("external staging directory");
+                std::fs::write(staged_data.join("part.1"), external_payload).expect("staged external payload");
+                let mut external = test_file_info(object, Uuid::nil(), Some(external_data_dir), None);
+                let external_size = i64::try_from(external_payload.len()).expect("fixture size fits i64");
+                external.size = external_size;
+                external.parts[0].size = external_payload.len();
+                external.parts[0].actual_size = external_size;
+                if mode == DurabilityMode::FileSync {
+                    if force_fallback {
+                        os::fsync_dir_recorder::set_grouped_failure(&object_dir, ErrorKind::PermissionDenied);
+                    } else {
+                        os::fsync_dir_recorder::set_failure(&object_dir, ErrorKind::PermissionDenied);
+                    }
+                    let error = disk
+                        .rename_data(RUSTFS_META_TMP_BUCKET, "external-stage", external.clone(), bucket, object)
+                        .await
+                        .expect_err("failed recovery publication barrier must reject the overwrite");
+                    assert_eq!(error, DiskError::FileAccessDenied);
+                    assert_eq!(std::fs::read(&metadata_path).expect("restored predecessor metadata"), predecessor);
+                    assert!(
+                        !object_dir.join(external_data_dir.to_string()).exists(),
+                        "failed publication must remove the new external data directory"
+                    );
+                    std::fs::create_dir_all(&staged_data).expect("retry staging directory");
+                    std::fs::write(staged_data.join("part.1"), external_payload).expect("retry payload");
+                }
+                let object_syncs = os::fsync_dir_recorder::count_at(&object_dir);
+                let recovery_syncs = os::fsync_dir_recorder::count_under(&bucket_dir);
+                let response = disk
+                    .rename_data(RUSTFS_META_TMP_BUCKET, "external-stage", external, bucket, object)
+                    .await
+                    .expect("inline to external overwrite");
+                let rollback_dir = object_dir.join(response.rollback_data_dir.expect("external rollback owner").to_string());
+                assert_eq!(
+                    os::fsync_dir_recorder::count_at(&object_dir) - object_syncs,
+                    1,
+                    "{mode:?}, fallback={force_fallback}: external overwrite must publish its recovery directory durably"
+                );
+                assert_eq!(
+                    os::fsync_dir_recorder::count_under(&bucket_dir) - recovery_syncs,
+                    2,
+                    "external overwrite must synchronize its backup and its entry in the object directory"
+                );
+                assert_eq!(
+                    std::fs::read(rollback_dir.join(STORAGE_FORMAT_FILE_BACKUP)).expect("external rollback metadata"),
+                    predecessor,
+                    "external overwrite must preserve its inline predecessor"
+                );
+                assert_eq!(
+                    std::fs::read(object_dir.join(external_data_dir.to_string()).join("part.1"))
+                        .expect("committed external payload"),
+                    external_payload
+                );
+                // Linux reuses procfs disk handles across fixtures. Consume
+                // every attempt before releasing this disk's path identity.
+                assert_eq!(
+                    os::take_prepared_metadata_sync_count(&metadata_path),
+                    if mode == DurabilityMode::FileSync { 2 } else { 1 },
+                    "each external attempt must synchronize its metadata exactly once"
+                );
+                bucket_durability::set(bucket, None);
+            }
+        }
+        println!("INLINE_SYNC_BUDGET_OK");
+    }
+
     #[tokio::test]
     async fn test_rename_data_new_object_fsyncs_new_ancestor_dirs() {
         // A first PUT under a new prefix must fsync every newly created ancestor
@@ -20957,6 +23958,23 @@ mod test {
         assert!(
             !os::fsync_dir_recorder::was_fsynced(&bucket_dir),
             "relaxed durability must not fsync the bucket dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rename_data_file_sync_new_object_skips_ancestor_fsync() {
+        let bucket = "new-object-bucket-file-sync";
+        let (disk, _dir) = commit_new_object(DurabilityMode::FileSync, bucket, "prefix/new-object").await;
+
+        let bucket_dir = disk.get_bucket_path(bucket).expect("bucket path should resolve");
+        let prefix_dir = disk.get_object_path(bucket, "prefix").expect("prefix path should resolve");
+        assert!(
+            !os::fsync_dir_recorder::was_fsynced(&prefix_dir),
+            "file-sync must omit the ordinary prefix-directory barrier"
+        );
+        assert!(
+            !os::fsync_dir_recorder::was_fsynced(&bucket_dir),
+            "file-sync must omit the ordinary bucket-directory barrier"
         );
     }
 
@@ -22668,6 +25686,7 @@ mod test {
         assert_eq!(resolve_durability_mode(None, false), DurabilityMode::LegacyOff);
         // Explicit mode wins over the legacy switch.
         assert_eq!(resolve_durability_mode(Some("strict".into()), false), DurabilityMode::Strict);
+        assert_eq!(resolve_durability_mode(Some("file-sync".into()), false), DurabilityMode::FileSync);
         assert_eq!(resolve_durability_mode(Some("relaxed".into()), true), DurabilityMode::Relaxed);
         assert_eq!(resolve_durability_mode(Some("none".into()), true), DurabilityMode::None);
         // Case- and whitespace-tolerant.
@@ -22682,15 +25701,62 @@ mod test {
     fn test_durability_mode_sync_gates() {
         // Strict = current main behavior: every commit point synced.
         assert!(DurabilityMode::Strict.syncs_data_shards());
-        assert!(DurabilityMode::Strict.syncs_commit_metadata());
+        assert!(DurabilityMode::Strict.syncs_metadata_files());
+        assert!(DurabilityMode::Strict.syncs_commit_directories());
+        assert!(DurabilityMode::Strict.syncs_metadata_commit_directory(false));
+        assert!(DurabilityMode::Strict.syncs_metadata_commit_directory(true));
+        assert!(DurabilityMode::Strict.fully_syncs_commit_target());
+        assert!(DurabilityMode::Strict.syncs_recovery_protocol_state());
+        assert_eq!(DurabilityMode::Strict.metadata_sync_mode(), SyncMode::FileAndDir);
+        assert_eq!(DurabilityMode::Strict.recovery_sync_mode(), SyncMode::FileAndDir);
+        // FileSync matches MinIO's file-content boundary while preserving
+        // strict recovery-state ordering.
+        assert!(DurabilityMode::FileSync.syncs_data_shards());
+        assert!(DurabilityMode::FileSync.syncs_metadata_files());
+        assert!(!DurabilityMode::FileSync.syncs_commit_directories());
+        assert!(!DurabilityMode::FileSync.syncs_metadata_commit_directory(false));
+        assert!(DurabilityMode::FileSync.syncs_metadata_commit_directory(true));
+        assert!(!DurabilityMode::FileSync.fully_syncs_commit_target());
+        assert!(DurabilityMode::FileSync.syncs_recovery_protocol_state());
+        assert_eq!(DurabilityMode::FileSync.metadata_sync_mode(), SyncMode::FileOnly);
+        assert_eq!(DurabilityMode::FileSync.recovery_sync_mode(), SyncMode::FileAndDir);
         // Relaxed keeps payload durability, drops metadata-commit fsyncs.
         assert!(DurabilityMode::Relaxed.syncs_data_shards());
-        assert!(!DurabilityMode::Relaxed.syncs_commit_metadata());
+        assert!(!DurabilityMode::Relaxed.syncs_metadata_files());
+        assert!(!DurabilityMode::Relaxed.syncs_commit_directories());
+        assert!(!DurabilityMode::Relaxed.syncs_metadata_commit_directory(false));
+        assert!(!DurabilityMode::Relaxed.syncs_metadata_commit_directory(true));
+        assert!(!DurabilityMode::Relaxed.fully_syncs_commit_target());
+        assert!(!DurabilityMode::Relaxed.syncs_recovery_protocol_state());
+        assert_eq!(DurabilityMode::Relaxed.metadata_sync_mode(), SyncMode::None);
+        assert_eq!(DurabilityMode::Relaxed.recovery_sync_mode(), SyncMode::None);
         // None and the legacy full-off switch sync nothing on the data path.
         assert!(!DurabilityMode::None.syncs_data_shards());
-        assert!(!DurabilityMode::None.syncs_commit_metadata());
+        assert!(!DurabilityMode::None.syncs_metadata_files());
+        assert!(!DurabilityMode::None.syncs_commit_directories());
+        assert!(!DurabilityMode::None.syncs_metadata_commit_directory(false));
+        assert!(!DurabilityMode::None.syncs_metadata_commit_directory(true));
+        assert!(!DurabilityMode::None.syncs_recovery_protocol_state());
         assert!(!DurabilityMode::LegacyOff.syncs_data_shards());
-        assert!(!DurabilityMode::LegacyOff.syncs_commit_metadata());
+        assert!(!DurabilityMode::LegacyOff.syncs_metadata_files());
+        assert!(!DurabilityMode::LegacyOff.syncs_commit_directories());
+        assert!(!DurabilityMode::LegacyOff.syncs_metadata_commit_directory(false));
+        assert!(!DurabilityMode::LegacyOff.syncs_metadata_commit_directory(true));
+        assert!(!DurabilityMode::LegacyOff.syncs_recovery_protocol_state());
+    }
+
+    #[test]
+    #[serial_test::serial(file_fdatasync_group_commit)]
+    fn test_file_fdatasync_grouping_only_blocks_non_inline_fused_commit() {
+        let _grouping = os::set_file_fdatasync_group_commit_for_test(true);
+        assert!(
+            !commit::file_fdatasync_grouping_requires_async_shard_sync(false),
+            "inline metadata has no shard directory and must keep the fused path"
+        );
+        assert!(
+            commit::file_fdatasync_grouping_requires_async_shard_sync(true),
+            "non-inline shard sync must remain on the grouping-aware async path"
+        );
     }
 
     #[test]
@@ -22711,6 +25777,11 @@ mod test {
 
     #[test]
     fn test_effective_durability_pins_system_volumes() {
+        {
+            let _mode = durability_mode_override::set(DurabilityMode::FileSync);
+            assert_eq!(effective_durability("user-bucket"), DurabilityMode::FileSync);
+            assert_eq!(effective_durability(RUSTFS_META_BUCKET), DurabilityMode::Strict);
+        }
         {
             let _mode = durability_mode_override::set(DurabilityMode::Relaxed);
             assert_eq!(effective_durability("user-bucket"), DurabilityMode::Relaxed);
@@ -22751,6 +25822,14 @@ mod test {
 
     #[test]
     fn test_effective_durability_bucket_override() {
+        // The file-sync bucket tier can lower ordinary namespace durability
+        // without changing the process-wide strict default.
+        {
+            let _mode = durability_mode_override::set(DurabilityMode::Strict);
+            let _guard = BucketOverrideGuard::set("hp5b-override-file-sync", DurabilityMode::FileSync);
+            assert_eq!(effective_durability("hp5b-override-file-sync"), DurabilityMode::FileSync);
+            assert_eq!(effective_durability("hp5b-other-bucket"), DurabilityMode::Strict);
+        }
         // Global strict + per-bucket relaxed: only the named bucket drops.
         {
             let _mode = durability_mode_override::set(DurabilityMode::Strict);
@@ -22907,6 +25986,33 @@ mod test {
         assert!(
             !os::fsync_dir_recorder::was_fsynced(&dst_parent),
             "relaxed mode must skip the metadata-commit dir fsync on user volumes"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_write_all_meta_file_sync_writes_file_but_skips_dst_parent() {
+        use tempfile::tempdir;
+
+        let _mode = durability_mode_override::set(DurabilityMode::FileSync);
+        let dir = tempdir().expect("temp dir should be created");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+        let bucket = "file-sync-meta-bucket";
+        ensure_test_volume(&disk, bucket).await;
+        ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+
+        let meta_path = format!("dir/object/{STORAGE_FORMAT_FILE}");
+        let dst_file_path = disk.get_object_path(bucket, &meta_path).expect("dst path should resolve");
+        let dst_parent = dst_file_path.parent().expect("dst file should have a parent").to_path_buf();
+        disk.write_all_meta(bucket, &meta_path, b"payload", true)
+            .await
+            .expect("file-sync metadata write should succeed");
+
+        assert_eq!(tokio::fs::read(&dst_file_path).await.expect("xl.meta should exist"), b"payload");
+        assert!(
+            !os::fsync_dir_recorder::was_fsynced(&dst_parent),
+            "file-sync must omit the ordinary destination-parent barrier"
         );
     }
 
@@ -23151,6 +26257,73 @@ mod test {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(dst_dir_fsync_group_commit, file_fdatasync_group_commit, file_sync_probe)]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_presynced_multipart_and_coalesced_integrity_sync() {
+        let _group_commit = os::set_dst_dir_fsync_group_commit_for_test(false);
+        let _file_group_commit = os::set_file_fdatasync_group_commit_for_test(false);
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+        ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+        ensure_test_volume(&disk, RUSTFS_META_MULTIPART_BUCKET).await;
+
+        let layout = rustfs_filemeta::shard_integrity::IntegrityLayout::new(4, 2, 1024, false).expect("layout");
+        let mut part_integrity = rustfs_filemeta::shard_integrity::PartIntegrity::new(layout, 1).expect("part integrity");
+        part_integrity.stripes = 1;
+        part_integrity.size = 8;
+
+        let tmp_part = format!("mp-stage-{}", Uuid::new_v4());
+        let shard_rel = format!("{tmp_part}/part.1");
+        let idx_name = part_integrity.file_name();
+        let idx_rel = format!("{tmp_part}/{idx_name}");
+        let idx_bytes = Bytes::from(part_integrity.index_header().to_vec());
+
+        let mut writer = disk
+            .create_file(RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, &shard_rel, 40)
+            .await
+            .expect("open multipart shard writer");
+        let local_writer = super::super::as_lazy_local_file_writer_mut(&mut *writer).expect("lazy local writer");
+        let (written, digest) = local_writer
+            .write_bitrot_shard(
+                Bytes::from_static(b"partdata"),
+                rustfs_utils::HashAlgorithm::HighwayHash256S,
+                Some((part_integrity.clone(), 0, 0)),
+            )
+            .await
+            .expect("write bitrot shard");
+        assert_eq!(written, 8);
+        assert!(digest.is_some());
+        assert!(
+            local_writer.set_pending_integrity_index(&idx_name, idx_bytes.clone()),
+            "protected shard writer should stay open for coalesced integrity index write"
+        );
+        writer.shutdown().await.expect("coalesced shutdown");
+
+        let staged_dir = disk
+            .get_object_path_for_io(RUSTFS_META_TMP_BUCKET, &tmp_part)
+            .expect("staged dir path");
+        let staged_part = disk
+            .get_object_path_for_io(RUSTFS_META_TMP_BUCKET, &shard_rel)
+            .expect("staged part path");
+        let staged_idx = disk
+            .get_object_path_for_io(RUSTFS_META_TMP_BUCKET, &idx_rel)
+            .expect("staged idx path");
+        assert!(
+            PRESYNCED_TMP_DATA_DIRS.with_get(&staged_dir, |()| ()).is_none(),
+            "multipart staging dir must not be registered as a presynced object data dir"
+        );
+        assert!(take_presynced_tmp_file(&staged_part), "multipart shard must be registered as presynced");
+        assert!(
+            take_presynced_tmp_file(&staged_idx),
+            "coalesced integrity index must be registered as presynced"
+        );
+        assert_eq!(fs::read(&staged_idx).await.expect("read coalesced idx"), idx_bytes.as_ref());
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn test_rename_data_legacy_off_skips_all_fsyncs() {
@@ -23226,11 +26399,11 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
-    async fn test_rename_data_writes_old_metadata_backup_for_inline_overwrite() {
+    async fn test_rename_data_file_sync_keeps_recovery_backup_barrier() {
         use std::sync::mpsc;
         use tempfile::tempdir;
 
-        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let _mode = durability_mode_override::set(DurabilityMode::FileSync);
         let dir = tempdir().expect("temp dir should be created");
         let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
         let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk should be created"));
@@ -23293,7 +26466,7 @@ mod test {
         assert!(backup_path.exists());
         assert!(
             os::fsync_dir_recorder::was_fsynced(backup_path.parent().expect("backup must have a parent")),
-            "strict inline overwrite must persist the rollback backup directory entry"
+            "file-sync inline overwrite must persist the rollback backup directory entry"
         );
         assert_eq!(
             os::fsync_dir_recorder::was_limited(backup_path.parent().expect("backup must have a parent")),
@@ -23302,12 +26475,12 @@ mod test {
         );
         assert!(
             os::fsync_dir_recorder::was_fsynced(&dst_object_dir),
-            "strict inline overwrite must persist the committed xl.meta directory entry"
+            "file-sync overwrite must retain the recovery backup publication barrier"
         );
         assert_eq!(
             os::fsync_dir_recorder::was_limited(&dst_object_dir),
             cfg!(unix),
-            "only Unix inline commit fsyncs should use the disk file-sync limit"
+            "only Unix recovery backup fsyncs should use the disk file-sync limit"
         );
         // The rollback backup must contain the previous metadata bytes verbatim so
         // that undo_write can restore the prior committed object; guards the inline
@@ -23418,6 +26591,111 @@ mod test {
                 .join(STORAGE_FORMAT_FILE_BACKUP)
                 .is_file()
         );
+        use std::os::unix::fs::MetadataExt;
+        let v3_meta_bytes = fs::read(dst_object_dir.join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("read v3 xl.meta");
+        let v3_meta_ino = std::fs::metadata(dst_object_dir.join(STORAGE_FORMAT_FILE))
+            .expect("stat v3 xl.meta")
+            .ino();
+        let synthetic_rollback = inline_metadata_rollback_dir(version_id, &FileMeta::new());
+        let synthetic_backup_parent = dst_object_dir.join(synthetic_rollback.to_string());
+        let synthetic_backup_path = synthetic_backup_parent.join(STORAGE_FORMAT_FILE_BACKUP);
+        fs::create_dir_all(&synthetic_backup_parent)
+            .await
+            .expect("create stale synthetic dir");
+        fs::write(&synthetic_backup_path, b"stale-bkp")
+            .await
+            .expect("write stale xl.meta.bkp");
+
+        let fi_v4 = test_file_info(object, version_id, None, Some(Bytes::from_static(b"v4-inline")));
+        let resp4 = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "tmp-v4", fi_v4, bucket, object)
+            .await
+            .expect("fused inline overwrite v4 over inline v3");
+        assert_eq!(
+            (resp4.old_data_dir, resp4.rollback_data_dir, resp4.cleanup_data_dir),
+            (None, Some(synthetic_rollback), None)
+        );
+        assert_eq!(fs::read(&synthetic_backup_path).await.expect("read v3 synthetic backup"), v3_meta_bytes);
+        assert_eq!(
+            std::fs::metadata(&synthetic_backup_path).expect("stat v3 backup").ino(),
+            v3_meta_ino,
+            "linkat path must hardlink the previous xl.meta inode"
+        );
+        assert!(os::fsync_dir_recorder::was_fsynced(&synthetic_backup_parent));
+        assert!(os::fsync_dir_recorder::was_limited(&synthetic_backup_parent));
+        disk.delete(
+            bucket,
+            &format!("{object}/{synthetic_rollback}/{STORAGE_FORMAT_FILE_BACKUP}"),
+            DeleteOptions::default(),
+        )
+        .await
+        .expect("reclaim synthetic inline rollback backup");
+        assert!(!synthetic_backup_parent.exists(), "empty synthetic rollback dir must be pruned");
+        assert!(dst_object_dir.join(STORAGE_FORMAT_FILE).is_file());
+
+        let open_dst_meta = disk
+            .io_get_object_open_path(bucket, &format!("{object}/{STORAGE_FORMAT_FILE}"))
+            .expect("open dst meta path");
+        let v4_meta_bytes = fs::read(dst_object_dir.join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("read v4 xl.meta");
+        let v4_meta_ino = std::fs::metadata(dst_object_dir.join(STORAGE_FORMAT_FILE))
+            .expect("stat v4 xl.meta")
+            .ino();
+        set_local_inline_rollback_hardlink_failure(&open_dst_meta);
+        fs::create_dir_all(&synthetic_backup_parent)
+            .await
+            .expect("create synthetic dir with child");
+        fs::write(synthetic_backup_parent.join("child-marker"), b"keep")
+            .await
+            .expect("write child marker");
+        let fi_v5 = test_file_info(object, version_id, None, Some(Bytes::from_static(b"v5-inline")));
+        let resp5 = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "tmp-v5", fi_v5, bucket, object)
+            .await
+            .expect("fused inline overwrite v5 copy fallback");
+        assert_eq!(resp5.rollback_data_dir, Some(synthetic_rollback));
+        assert_eq!(
+            fs::read(&synthetic_backup_path).await.expect("read v4 copy-fallback backup"),
+            v4_meta_bytes
+        );
+        assert_ne!(
+            std::fs::metadata(&synthetic_backup_path).expect("stat v4 backup").ino(),
+            v4_meta_ino,
+            "copy-fallback path must allocate a new backup inode"
+        );
+        disk.delete(
+            bucket,
+            &format!("{object}/{synthetic_rollback}/{STORAGE_FORMAT_FILE_BACKUP}"),
+            DeleteOptions::default(),
+        )
+        .await
+        .expect("reclaim synthetic backup while child exists");
+        assert!(!synthetic_backup_path.exists());
+        assert!(
+            synthetic_backup_parent.join("child-marker").is_file(),
+            "non-empty synthetic rollback dir must preserve child entries"
+        );
+        fs::remove_file(synthetic_backup_parent.join("child-marker"))
+            .await
+            .expect("remove child marker");
+        fs::remove_dir(&synthetic_backup_parent)
+            .await
+            .expect("remove empty synthetic dir");
+
+        let legacy_key = "parent/xl.meta.bkp";
+        let legacy_fi = test_file_info(legacy_key, version_id, None, Some(Bytes::from_static(b"legacy-inline")));
+        let legacy_dir = disk.io_get_object_path(bucket, legacy_key).expect("legacy object dir");
+        fs::create_dir_all(&legacy_dir).await.expect("create legacy dir");
+        fs::write(legacy_dir.join(STORAGE_FORMAT_FILE), test_meta(legacy_fi.clone()))
+            .await
+            .expect("write legacy xl.meta");
+        disk.delete_version(bucket, legacy_key, legacy_fi, false, DeleteOptions::default())
+            .await
+            .expect("delete legacy key named xl.meta.bkp");
+        assert!(!disk.io_get_object_path(bucket, "parent").expect("parent path").exists());
 
         let dst_meta_path = dst_object_dir.join(STORAGE_FORMAT_FILE);
         let dst_vol_dir = disk.io_get_bucket_path(bucket).expect("bucket path");
@@ -23426,6 +26704,113 @@ mod test {
             commit::lock_rename_commit_directories(&dst_object_dir, &dst_object_dir, &dst_vol_dir, &disk.publication_root, lease)
                 .await
                 .expect("lock commit guard");
+        let v5_read_file = os::read_destination_file_handle_with_commit_guard(&dst_meta_path, &guard)
+            .expect("read v5 handle")
+            .expect("v5 handle present");
+        let v5_meta_bytes = v5_read_file.bytes.to_vec();
+        fs::create_dir_all(synthetic_backup_path.join("nested-child"))
+            .await
+            .expect("create conflicting directory at xl.meta.bkp");
+        assert!(
+            os::stage_inline_rollback_backup_with_commit_guard_std(
+                &dst_meta_path,
+                &synthetic_backup_parent,
+                &synthetic_backup_path,
+                &v5_read_file,
+                true,
+                true,
+                &guard,
+            )
+            .is_err(),
+            "directory at xl.meta.bkp must fail staging without removing child"
+        );
+        assert!(synthetic_backup_path.join("nested-child").is_dir());
+        fs::remove_dir_all(&synthetic_backup_parent)
+            .await
+            .expect("remove conflicting synthetic dir");
+
+        os::fsync_dir_recorder::set_failure(&synthetic_backup_parent, std::io::ErrorKind::Other);
+        assert!(
+            os::stage_inline_rollback_backup_with_commit_guard_std(
+                &dst_meta_path,
+                &synthetic_backup_parent,
+                &synthetic_backup_path,
+                &v5_read_file,
+                true,
+                true,
+                &guard,
+            )
+            .is_err()
+        );
+        assert!(!synthetic_backup_parent.exists(), "staging fsync failure must clean up created dir");
+
+        os::stage_inline_rollback_backup_with_commit_guard_std(
+            &dst_meta_path,
+            &synthetic_backup_parent,
+            &synthetic_backup_path,
+            &v5_read_file,
+            true,
+            true,
+            &guard,
+        )
+        .expect("stage direct inline rollback backup");
+        assert!(synthetic_backup_path.is_file());
+        let displaced_object_dir = dst_object_dir.with_file_name("fused-object-displaced");
+        fs::rename(&dst_object_dir, &displaced_object_dir)
+            .await
+            .expect("displace dst_object_dir");
+        fs::create_dir_all(&synthetic_backup_parent)
+            .await
+            .expect("create replacement synthetic dir");
+        fs::write(&synthetic_backup_path, b"replacement-bkp")
+            .await
+            .expect("write replacement backup");
+        commit::discard_staged_inline_rollback_backup_std(synthetic_rollback, None, &guard);
+        assert_eq!(
+            fs::read(&synthetic_backup_path)
+                .await
+                .expect("replacement backup must survive"),
+            b"replacement-bkp",
+            "discard must operate on the pinned guard directory, not the replacement path"
+        );
+        assert!(
+            !displaced_object_dir.join(synthetic_rollback.to_string()).exists(),
+            "discard must remove the backup and synthetic dir from the pinned directory"
+        );
+        fs::remove_dir_all(&dst_object_dir)
+            .await
+            .expect("remove replacement object dir");
+        fs::rename(&displaced_object_dir, &dst_object_dir)
+            .await
+            .expect("restore original object dir");
+
+        os::stage_inline_rollback_backup_with_commit_guard_std(
+            &dst_meta_path,
+            &synthetic_backup_parent,
+            &synthetic_backup_path,
+            &v5_read_file,
+            true,
+            true,
+            &guard,
+        )
+        .expect("stage direct inline rollback backup for fsync rollback");
+        let staged_new_meta = dst_object_dir.join("staged-new.xl.meta");
+        fs::write(&staged_new_meta, b"uncommitted-meta")
+            .await
+            .expect("write staged new meta");
+        fs::rename(&staged_new_meta, &dst_meta_path)
+            .await
+            .expect("replace dst_meta_path before fsync failure");
+        os::fsync_dir_recorder::set_failure(&dst_object_dir, std::io::ErrorKind::Other);
+        assert!(
+            commit::fsync_inline_commit_std(&dst_meta_path, &dst_vol_dir, false, Some(synthetic_rollback), None, None, &guard,)
+                .is_err()
+        );
+        assert!(
+            !synthetic_backup_parent.exists(),
+            "fsync rollback must remove consumed synthetic rollback dir"
+        );
+        assert_eq!(fs::read(&dst_meta_path).await.expect("restored v5"), v5_meta_bytes);
         let replacement_dir = dst_object_dir.join(Uuid::new_v4().to_string());
         fs::create_dir_all(&replacement_dir).await.expect("create replacement_dir");
         fs::write(replacement_dir.join("part.1"), b"live").await.expect("write part");
@@ -23460,6 +26845,200 @@ mod test {
         );
         assert!(!replacement_dir.exists());
         assert_eq!(fs::read(&dst_meta_path).await.expect("restored"), v1_meta_bytes);
+
+        // Task 2 verification:
+        // 1. By-FD linkat (/proc/self/fd/<fd>) preserves the read predecessor inode even when
+        //    xl.meta on disk is replaced by another file, a symlink, or unlinked before linkat.
+        let v1_read_file = os::read_destination_file_handle_with_commit_guard(&dst_meta_path, &guard)
+            .expect("read restored v1 handle")
+            .expect("v1 handle present");
+        let v1_ino = v1_read_file.file.metadata().expect("stat v1 fd").ino();
+        fs::write(&staged_new_meta, b"impostor-regular-file")
+            .await
+            .expect("write impostor");
+        fs::rename(&staged_new_meta, &dst_meta_path)
+            .await
+            .expect("replace xl.meta with impostor inode while v1_read_file is open");
+        os::stage_inline_rollback_backup_with_commit_guard_std(
+            &dst_meta_path,
+            &synthetic_backup_parent,
+            &synthetic_backup_path,
+            &v1_read_file,
+            true,
+            true,
+            &guard,
+        )
+        .expect("by-FD linkat must stage the held v1_read_file when i_nlink == 0 via copy fallback");
+        assert_eq!(
+            fs::read(&synthetic_backup_path).await.expect("read fallback backup"),
+            v1_meta_bytes,
+            "unlinked old fd must fall back to writing captured v1_meta_bytes, never impostor bytes"
+        );
+        commit::discard_staged_inline_rollback_backup_std(synthetic_rollback, None, &guard);
+
+        // Keep a second hardlink to v1 so i_nlink >= 1 when xl.meta is replaced by a symlink.
+        fs::write(&dst_meta_path, &v1_meta_bytes).await.expect("restore v1 xl.meta");
+        let pinned_v1_read = os::read_destination_file_handle_with_commit_guard(&dst_meta_path, &guard)
+            .expect("read pinned v1")
+            .expect("pinned v1 present");
+        let pinned_v1_ino = pinned_v1_read.file.metadata().expect("stat pinned v1").ino();
+        let extra_link = dst_object_dir.join("extra-v1.link");
+        std::fs::hard_link(&dst_meta_path, &extra_link).expect("hardlink v1 so i_nlink stays > 0");
+        fs::remove_file(&dst_meta_path).await.expect("unlink xl.meta");
+        std::os::unix::fs::symlink(&extra_link, &dst_meta_path).expect("replace xl.meta with symlink");
+        os::stage_inline_rollback_backup_with_commit_guard_std(
+            &dst_meta_path,
+            &synthetic_backup_parent,
+            &synthetic_backup_path,
+            &pinned_v1_read,
+            true,
+            true,
+            &guard,
+        )
+        .expect("by-FD linkat must link the held regular file, never the symlink at dst_meta_path");
+        let bkp_symlink_meta = std::fs::symlink_metadata(&synthetic_backup_path).expect("lstat staged backup");
+        assert!(bkp_symlink_meta.is_file(), "staged backup must be a regular file, not a symlink");
+        assert_eq!(bkp_symlink_meta.ino(), pinned_v1_ino);
+        commit::discard_staged_inline_rollback_backup_std(synthetic_rollback, None, &guard);
+        fs::remove_file(&dst_meta_path).await.expect("remove symlink at xl.meta");
+        fs::rename(&extra_link, &dst_meta_path)
+            .await
+            .expect("restore regular xl.meta");
+        let _ = v1_ino;
+
+        // 2. Non-Windows write_file_for_path_access must unlink before create so a pre-existing
+        //    hardlinked .bkp is never truncated through its link.
+        fs::create_dir_all(&synthetic_backup_parent)
+            .await
+            .expect("create synthetic dir for legacy writer test");
+        let victim_path = dst_object_dir.join("victim-live-file");
+        fs::write(&victim_path, b"do-not-truncate").await.expect("write victim");
+        std::fs::hard_link(&victim_path, &synthetic_backup_path).expect("hardlink victim to .bkp");
+        let path_guard = guard
+            .create_destination_directory_for_path_access(&synthetic_backup_parent)
+            .expect("destination path guard");
+        path_guard
+            .write_file_for_path_access(&synthetic_backup_path, b"new-bkp-bytes", true, true)
+            .expect("legacy write_file_for_path_access");
+        assert_eq!(
+            fs::read(&victim_path).await.expect("read victim"),
+            b"do-not-truncate",
+            "write_file_for_path_access must unlink before create so hardlinked victim is untouched"
+        );
+        assert_eq!(fs::read(&synthetic_backup_path).await.expect("read new bkp"), b"new-bkp-bytes");
+        fs::remove_file(&victim_path).await.expect("remove victim");
+        commit::discard_staged_inline_rollback_backup_std(synthetic_rollback, None, &guard);
+
+        // 3. Deferred preflight error-classification and preflight_rejection parity on flat_inline_tmp:
+        let inline_probe_fi = test_file_info("probe-obj", version_id, None, Some(Bytes::from_static(b"probe")));
+        let missing_vol_obs = disk
+            .rename_data_observed(
+                RUSTFS_META_TMP_BUCKET,
+                "tmp-missing-vol",
+                &inline_probe_fi,
+                "missing-volume",
+                "probe-obj",
+                None,
+            )
+            .await;
+        assert!(matches!(missing_vol_obs.result, Err(DiskError::VolumeNotFound)));
+        assert!(
+            missing_vol_obs.rejected_before_publication(),
+            "missing destination volume on flat_inline_tmp must carry preflight_rejection proof"
+        );
+
+        let symlink_vol = dir.path().join("symlink-bucket");
+        std::os::unix::fs::symlink(dir.path().join(bucket), &symlink_vol).expect("live symlink bucket");
+        let symlink_obs = disk
+            .rename_data_observed(
+                RUSTFS_META_TMP_BUCKET,
+                "tmp-symlink-vol",
+                &inline_probe_fi,
+                "symlink-bucket",
+                "probe-obj",
+                None,
+            )
+            .await;
+        assert!(matches!(symlink_obs.result, Err(DiskError::InvalidPath)));
+        assert!(!symlink_obs.rejected_before_publication());
+
+        let dangling_vol = dir.path().join("dangling-bucket");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), &dangling_vol).expect("dangling symlink bucket");
+        let dangling_obs = disk
+            .rename_data_observed(
+                RUSTFS_META_TMP_BUCKET,
+                "tmp-dangling-vol",
+                &inline_probe_fi,
+                "dangling-bucket",
+                "probe-obj",
+                None,
+            )
+            .await;
+        assert!(matches!(dangling_obs.result, Err(DiskError::InvalidPath)));
+        assert!(!dangling_obs.rejected_before_publication());
+
+        let file_vol = dir.path().join("file-bucket");
+        fs::write(&file_vol, b"not-a-dir").await.expect("regular file at bucket path");
+        let file_vol_obs = disk
+            .rename_data_observed(RUSTFS_META_TMP_BUCKET, "tmp-file-vol", &inline_probe_fi, "file-bucket", "probe-obj", None)
+            .await;
+        assert!(matches!(file_vol_obs.result, Err(DiskError::FileAccessDenied)));
+        assert!(!file_vol_obs.rejected_before_publication());
+
+        // 4. validate_existing_local_disk_prefix_at single-openat2 ENOENT shortcut:
+        assert!(
+            disk.io_get_bucket_and_object_path(bucket, "nonexistent-prefix/nonexistent-leaf")
+                .is_ok()
+        );
+        std::os::unix::fs::symlink(dir.path().join("nonexistent-target"), dir.path().join(bucket).join("dangling-prefix"))
+            .expect("dangling object prefix symlink");
+        assert!(matches!(
+            disk.io_get_bucket_and_object_path(bucket, "dangling-prefix/missing-leaf"),
+            Err(DiskError::InvalidPath)
+        ));
+        fs::write(dir.path().join(bucket).join("file-prefix"), b"file")
+            .await
+            .expect("file prefix");
+        assert!(matches!(
+            disk.io_get_bucket_and_object_path(bucket, "file-prefix/missing-leaf"),
+            Err(DiskError::FileAccessDenied)
+        ));
+
+        // 5. Replacing .rustfs.sys/tmp during prepare_destination()'s component-open hook on
+        //    a new-object flat-inline PUT must reject with FileCorrupt without consuming the moved source.
+        let hook_key = "hook-prefix/hook-leaf";
+        let hook_prefix_dir = disk
+            .io_get_object_open_path(bucket, "hook-prefix")
+            .expect("hook prefix io path");
+        let tmp_root_real = dir.path().join(RUSTFS_META_TMP_BUCKET);
+        let tmp_displaced = dir.path().join(".rustfs.sys/tmp-displaced-hook");
+        let tmp_root_for_hook = tmp_root_real.clone();
+        let tmp_displaced_for_hook = tmp_displaced.clone();
+        os::prepare_rename_test_hooks::queue_after_component_opened(&hook_prefix_dir, move || {
+            std::fs::rename(&tmp_root_for_hook, &tmp_displaced_for_hook).expect("displace tmp during prepare_destination");
+            std::fs::create_dir(&tmp_root_for_hook).expect("recreate empty tmp");
+        });
+        let hook_fi = test_file_info(hook_key, version_id, None, Some(Bytes::from_static(b"hook-inline")));
+        let hook_err = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, "tmp-hook-stage", hook_fi, bucket, hook_key)
+            .await
+            .expect_err("tmp replacement during prepare_destination must fail");
+        assert!(
+            matches!(hook_err, DiskError::FileCorrupt),
+            "expected FileCorrupt on mid-prepare tmp replacement, got: {hook_err:?}"
+        );
+        assert!(
+            tmp_displaced.join("tmp-hook-stage.xl.meta").is_file(),
+            "moved source in displaced tmp must not be consumed"
+        );
+        fs::remove_dir_all(&tmp_root_real)
+            .await
+            .expect("remove empty replacement tmp");
+        fs::rename(&tmp_displaced, &tmp_root_real)
+            .await
+            .expect("restore displaced tmp");
+        let _ = fs::remove_file(tmp_root_real.join("tmp-hook-stage.xl.meta")).await;
+
         println!("FUSED_OVERWRITE_OK");
     }
 
@@ -24001,7 +27580,12 @@ mod test {
     #[serial_test::serial(dst_dir_fsync_group_commit)]
     async fn inline_heal_staged_backup_restores_metadata_after_commit_failure() {
         let _group_commit = os::set_dst_dir_fsync_group_commit_for_test(true);
-        for mode in [DurabilityMode::None, DurabilityMode::Relaxed, DurabilityMode::Strict] {
+        for mode in [
+            DurabilityMode::None,
+            DurabilityMode::Relaxed,
+            DurabilityMode::FileSync,
+            DurabilityMode::Strict,
+        ] {
             let _mode = durability_mode_override::set(mode);
             for version in [Uuid::nil(), Uuid::new_v4()] {
                 for old_inline in [true, false] {
@@ -27371,6 +30955,55 @@ mod test {
         assert_eq!(err.kind(), ErrorKind::TimedOut);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn local_read_timeout_reader_renews_deadline_after_progress() {
+        let (mut tx, rx) = tokio::io::duplex(8);
+        let mut reader = StallTimeoutReader::new(rx, Duration::from_secs(10));
+        let producer = async {
+            for byte in b"abc" {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                tx.write_all(&[*byte]).await.expect("write next byte");
+            }
+            tx.shutdown().await.expect("finish stream");
+        };
+        let mut output = Vec::new();
+        let (_, read) = tokio::join!(producer, reader.read_to_end(&mut output));
+        read.expect("each read made progress within the stall timeout");
+        assert_eq!(output, b"abc");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_disk_verify_file_stalled_staged_shard_returns_timeout() {
+        let root = tempfile::tempdir().expect("create disk root");
+        let endpoint = Endpoint::try_from(root.path().to_str().expect("disk path")).expect("disk endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("create local disk");
+        let path = disk
+            .get_object_path(RUSTFS_META_TMP_BUCKET, "stage/part.1")
+            .expect("staged shard path");
+        std::fs::create_dir_all(path.parent().expect("staging directory")).expect("create staging directory");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)
+            .expect("create stalled shard");
+        // A FIFO with an open writer reports length zero but never returns EOF.
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("hold FIFO open");
+        let mut fi = FileInfo::new("object", 1, 0);
+        fi.erasure.index = 1;
+        fi.parts.push(ObjectPartInfo {
+            number: 1,
+            ..Default::default()
+        });
+        let result = temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_DISK_READ_TIMEOUT, Some("1"))], async {
+            timeout(Duration::from_secs(8), disk.verify_file(RUSTFS_META_TMP_BUCKET, "stage", &fi)).await
+        })
+        .await;
+        drop(writer);
+        assert!(matches!(result, Ok(Err(DiskError::Timeout))), "stalled verification returned {result:?}");
+    }
+
     #[tokio::test]
     async fn local_read_timeout_reader_with_zero_timeout_stays_pending() {
         let mut reader = StallTimeoutReader::new(PendingTestReader, Duration::ZERO);
@@ -28330,6 +31963,9 @@ mod test {
         fs::create_dir_all(bucket_dir.join("foo/bar/xyzzy"))
             .await
             .expect("operation should succeed");
+        fs::create_dir_all(bucket_dir.join("foo/baz"))
+            .await
+            .expect("create sibling after the nested object");
         fs::create_dir_all(bucket_dir.join("quux/thud"))
             .await
             .expect("operation should succeed");
@@ -28343,6 +31979,9 @@ mod test {
         fs::write(bucket_dir.join("foo/bar/xyzzy/xl.meta"), b"meta")
             .await
             .expect("operation should succeed");
+        fs::write(bucket_dir.join("foo/baz/xl.meta"), b"meta")
+            .await
+            .expect("write sibling metadata");
         fs::write(bucket_dir.join("quux/thud/xl.meta"), b"meta")
             .await
             .expect("operation should succeed");
@@ -28387,10 +32026,7 @@ mod test {
             .map(|entry| entry.name)
             .collect();
 
-        assert!(names.contains(&"asdf".to_string()));
-        assert!(names.contains(&"foo/bar".to_string()));
-        assert!(names.contains(&"foo/bar/xyzzy".to_string()));
-        assert!(names.contains(&"quux/thud".to_string()));
+        assert_eq!(names, ["asdf", "foo/bar", "foo/bar/xyzzy", "foo/baz", "quux/thud"]);
     }
 
     #[test]
@@ -29012,13 +32648,14 @@ mod test {
             Endpoint::try_from(dir.path().to_str().expect("operation should succeed")).expect("operation should succeed");
         let disk = LocalDisk::new(&endpoint, false).await.expect("operation should succeed");
 
-        async fn scan_names(disk: &LocalDisk, bucket: &str, base_dir: &str, forward_to: &str) -> (Vec<String>, i32) {
+        async fn scan_names(disk: &LocalDisk, bucket: &str, base_dir: &str, forward_to: &str, limit: i32) -> (Vec<String>, i32) {
             let (reader, mut writer) = tokio::io::duplex(4096);
             let mut out = MetacacheWriter::new(&mut writer);
             let opts = WalkDirOptions {
                 bucket: bucket.to_string(),
                 base_dir: base_dir.to_string(),
                 recursive: true,
+                limit,
                 forward_to: Some(forward_to.to_string()),
                 ..Default::default()
             };
@@ -29043,7 +32680,7 @@ mod test {
         }
 
         let (engineering_names, engineering_count) =
-            scan_names(&disk, bucket, "engineering/", "engineering/engineering/engineering/repo-0001").await;
+            scan_names(&disk, bucket, "engineering/", "engineering/engineering/engineering/repo-0001", 0).await;
 
         assert_eq!(
             engineering_names,
@@ -29059,7 +32696,7 @@ mod test {
         assert_eq!(engineering_count as usize, engineering_names.len());
 
         let (different_names, different_count) =
-            scan_names(&disk, bucket, "different/", "different/prefix/prefix/repo-0001").await;
+            scan_names(&disk, bucket, "different/", "different/prefix/prefix/repo-0001", 0).await;
 
         assert_eq!(
             different_names,
@@ -29071,7 +32708,8 @@ mod test {
         );
         assert_eq!(different_count as usize, different_names.len());
 
-        let (double_names, double_count) = scan_names(&disk, bucket, "engineering/", "engineering/engineering/repo-0001").await;
+        let (double_names, double_count) =
+            scan_names(&disk, bucket, "engineering/", "engineering/engineering/repo-0001", 0).await;
 
         assert_eq!(
             double_names,
@@ -29083,6 +32721,13 @@ mod test {
             "forward_to must not skip a child directory whose name repeats the base prefix"
         );
         assert_eq!(double_count as usize, double_names.len());
+
+        fs::write(bucket_dir.join("engineering/engineering").join(STORAGE_FORMAT_FILE), b"meta")
+            .await
+            .expect("write ancestor metadata");
+        let (names, count) = scan_names(&disk, bucket, "engineering/", "engineering/engineering/repo-0001", 2).await;
+        assert_eq!(count, 2);
+        assert!(names.iter().any(|name| name == "engineering/engineering/repo-0002"));
     }
 
     #[tokio::test]
@@ -30833,7 +34478,14 @@ mod test {
             }
             let path = dir.path().join("new-metadata");
             let mut write = std::pin::pin!(disk.write_all_internal(&path, Bytes::from_static(b"new"), sync, dir.path(),));
-            assert!(futures::FutureExt::now_or_never(&mut write).is_none());
+            if sync == SyncMode::None {
+                tokio::time::timeout(Duration::from_secs(5), &mut write)
+                    .await
+                    .expect("relaxed write must progress while fsync is blocked")
+                    .expect("relaxed write completed");
+            } else {
+                assert!(futures::FutureExt::now_or_never(&mut write).is_none());
+            }
             let read = tokio::time::timeout(
                 Duration::from_secs(5),
                 disk.run_metadata_read(None, metadata.clone(), |opened| {
@@ -30851,7 +34503,9 @@ mod test {
             for blocker in blockers {
                 blocker.await.expect("blocker joined").expect("blocker completed");
             }
-            write.await.expect("write completed");
+            if sync != SyncMode::None {
+                write.await.expect("durable write completed");
+            }
             assert_eq!(
                 read.expect("metadata read must progress")
                     .expect("queued read")
@@ -32267,10 +35921,84 @@ mod test {
         writer.shutdown().await.expect("writer should reclaim on shutdown");
 
         let file = File::open(&path).await.expect("reader file should open");
-        let mut reader = FileCacheReclaimReader::new(file, 0, 6, true);
+        let mut reader = FileCacheReclaimReader::new(file, 0, 6, true, 0);
         let mut body = Vec::new();
         reader.read_to_end(&mut body).await.expect("reader should forward reads");
         assert!(body.ends_with(b"abcdef"));
+    }
+
+    #[tokio::test]
+    async fn file_cache_reclaim_wrappers_round_trip_checksum_sized_file_buffers() {
+        use sha2::{Digest, Sha256};
+        use std::io::IoSlice;
+
+        let dir = tempfile::tempdir().expect("create wrapper test directory");
+        for checksum_bytes in [32, 64] {
+            let wire_len = 2 * 1024 * 1024 + checksum_bytes;
+            let content: Vec<_> = (0u8..=250).cycle().take(wire_len).collect();
+            let path = dir.path().join(format!("frame-{checksum_bytes}"));
+            let file = File::create(&path).await.expect("create writer file");
+            let mut writer = FileCacheReclaimWriter::new(file, wire_len, true);
+            let mut bufs = Vec::new();
+            for frame in content.chunks(wire_len / (checksum_bytes / 32)) {
+                bufs.push(IoSlice::new(&frame[..32]));
+                bufs.push(IoSlice::new(&frame[32..]));
+            }
+            let accepted = writer.write_vectored(&bufs).await.expect("accept checksum and data slices");
+            assert_eq!(accepted, wire_len, "checksum overhead must fit alongside 2 MiB of data");
+            let tail = b"short final tail!";
+            writer.write_all(tail).await.expect("write after the accepted frame");
+            writer.flush().await.expect("flush pending writes");
+            writer.shutdown().await.expect("finish writes before cache reclaim");
+            writer.inner.sync_all().await.expect("sync the completed test file");
+
+            let file = File::open(&path).await.expect("reopen completed file");
+            let mut reader = FileCacheReclaimReader::new(file, 0, wire_len + tail.len(), true, 0);
+            let mut actual = vec![0; wire_len];
+            let read = reader
+                .read(&mut actual)
+                .await
+                .expect("read the complete large frame in one request");
+            assert_eq!(read, wire_len, "the file buffer must read checksum overhead alongside 2 MiB of data");
+            assert_eq!(actual, content, "large reads must preserve every accepted byte");
+            assert_eq!(Sha256::digest(&actual), Sha256::digest(&content), "frame digest must survive file I/O");
+            let mut actual_tail = [0; 32];
+            assert_eq!(
+                reader
+                    .read_exact(&mut actual_tail)
+                    .await
+                    .expect_err("short tail must report EOF")
+                    .kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            assert_eq!(&actual_tail[..tail.len()], tail, "short read must preserve the available tail");
+            assert_eq!(reader.read(&mut [0; 1]).await.expect("read at EOF"), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn file_cache_reclaim_writer_propagates_shutdown_error_after_acceptance() {
+        use std::io::IoSlice;
+
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .await
+            .expect("open full device");
+        let payload = vec![31; 2 * 1024 * 1024 + 64];
+        let mut writer = FileCacheReclaimWriter::new(file, payload.len(), true);
+        let accepted = writer
+            .write_vectored(&[IoSlice::new(&payload[..32]), IoSlice::new(&payload[32..])])
+            .await
+            .expect("Tokio may accept bytes before the blocking write fails");
+        assert_eq!(accepted, payload.len(), "the expanded buffer must accept the complete frame");
+        let error = writer
+            .shutdown()
+            .await
+            .expect_err("accepted bytes must not hide a failed blocking write");
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert!(!writer.reclaimed, "failed shutdown must not run successful-write cache reclaim");
     }
 
     #[cfg(target_os = "macos")]
@@ -33773,7 +37501,7 @@ mod test {
                     let (resources, gates) = test_resource_units(1);
                     let result = with_optional_resource_unit(
                         Some(resources.with_memory_budget(memory.clone())),
-                        disk.bitrot_verify(&path, payload.len(), algo.clone(), 8),
+                        disk.bitrot_verify(&path, payload.len(), algo.clone(), 8, Duration::ZERO),
                     )
                     .await;
                     if fits {
@@ -33811,7 +37539,7 @@ mod test {
             writer.shutdown().await.expect("complete bitrot frames");
             let path = dir.path().join("part.1");
             std::fs::write(&path, writer.into_inner().into_inner()).expect("write encoded shard");
-            disk.bitrot_verify(&path, payload.len(), algo.clone(), shard_size)
+            disk.bitrot_verify(&path, payload.len(), algo.clone(), shard_size, Duration::ZERO)
                 .await
                 .expect("fixture verifies before cancellation");
             let mut observations = Vec::new();
@@ -33820,7 +37548,7 @@ mod test {
                     let (resources, gates) = test_resource_units(count);
                     let mut future = Some(Box::pin(with_optional_resource_unit(
                         Some(resources),
-                        disk.bitrot_verify(&path, payload.len(), algo.clone(), shard_size),
+                        disk.bitrot_verify(&path, payload.len(), algo.clone(), shard_size, Duration::ZERO),
                     )));
                     for step in 0..=resume_step {
                         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -33844,7 +37572,7 @@ mod test {
                     assert!(gates.iter().all(|gate| gate.snapshot().active == 0));
                 }
             }
-            disk.bitrot_verify(&path, payload.len(), algo, shard_size)
+            disk.bitrot_verify(&path, payload.len(), algo, shard_size, Duration::ZERO)
                 .await
                 .expect("cancellation preserves the encoded shard");
             for (count, step, held) in observations {
@@ -34325,7 +38053,10 @@ mod test {
                 match operation {
                     "full" => disk.read_file("test-volume", "shard").await.map(drop),
                     "range" => disk.read_file_stream("test-volume", "shard", 3, 1021).await.map(drop),
-                    "bitrot" => disk.bitrot_verify(&path, 992, HashAlgorithm::HighwayHash256S, 992).await,
+                    "bitrot" => {
+                        disk.bitrot_verify(&path, 992, HashAlgorithm::HighwayHash256S, 992, Duration::ZERO)
+                            .await
+                    }
                     _ => unreachable!("fixed operation list"),
                 }
             }));
@@ -35252,6 +38983,29 @@ mod test {
         eprintln!("SKIP {name}: io_uring unavailable (restricted environment)");
     }
 
+    /// Waits until native reads have retired and `memory` reports exactly
+    /// `used` bytes, returning whether that happened within the deadline.
+    ///
+    /// The driver thread counts a read out of `in_flight` before it drops the
+    /// completed entry, and that entry's owner still holds the read's memory
+    /// receipt. `in_flight == 0` therefore does not mean the receipt has been
+    /// refunded yet. Callers assert the exact figure afterwards, so a timeout
+    /// reports the retained bytes instead of a bare deadline.
+    #[cfg(target_os = "linux")]
+    async fn uring_memory_settled(
+        backend: &UringBackend,
+        memory: &crate::disk::io_admission::BackgroundMemoryBudget,
+        used: u64,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.driver.stats().in_flight != 0 || memory.snapshot().used != used {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn uring_open_job_retains_resources_after_cancellation() {
@@ -35568,22 +39322,23 @@ mod test {
                 } else {
                     8192
                 };
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while backend.driver.stats().in_flight != 0 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("native completion retired");
                 let expected = u64::try_from(expected).expect("test capacity");
+                // Chunked reads: the last chunk's owner may still hold its
+                // receipt on top of the assembled result.
+                let retired = uring_memory_settled(&backend, &memory, expected).await;
                 assert_eq!(memory.snapshot().used, expected, "padding remains in the returned allocation");
+                assert!(retired, "native completion retired");
                 let slice = bytes.slice(3..7);
                 drop(bytes);
                 memory.set_sampled_limit(0, Duration::ZERO);
                 assert_eq!(slice.as_ref(), &content[20..24]);
                 assert_eq!(memory.snapshot().used, expected);
                 drop(slice);
+                // Single-operation reads: the owner shares the returned
+                // allocation's receipt, so it is refunded when both are gone.
+                let retired = uring_memory_settled(&backend, &memory, 0).await;
                 assert_eq!(memory.snapshot().used, 0);
+                assert!(retired, "native owner retired");
 
                 // The descriptor cache still reports the original length, so
                 // this failure reaches the native read and returns short data.
@@ -35597,12 +39352,12 @@ mod test {
                     .expect("truncate behind cached descriptor");
                 assert!(read().await.is_err(), "native short data must not be accepted");
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    while backend.driver.stats().in_flight != 0 {
+                    while backend.driver.stats().in_flight != 0 || memory.snapshot().used != 0 {
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
-                .expect("failed native read retired");
+                .expect("failed native read retired and released its memory");
                 assert!(backend.driver.stats().submitted > submitted, "short read must reach the native driver");
                 assert_eq!(memory.snapshot().used, 0, "errors free native and assembled storage");
                 std::fs::write(dir.path().join("bucket/part.1"), &content).expect("restore fixture");
@@ -35686,14 +39441,9 @@ mod test {
             assert_eq!(bytes.as_ref(), &[41; 8192]);
             assert_eq!(backend.driver.stats().submitted, submitted + 2);
             drop(bytes);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while backend.driver.stats().in_flight != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("native completion retired");
+            let retired = uring_memory_settled(&backend, &memory, 0).await;
             assert_eq!(memory.snapshot().used, 0);
+            assert!(retired, "native completion retired");
             println!("URING_MEMORY_DENIAL_OK");
         });
     }
@@ -37598,6 +41348,46 @@ mod test {
 
     #[cfg(unix)]
     #[test]
+    fn local_batch_reads_large_windows_per_shard_and_coalesces_small_windows() {
+        use crate::test_metrics::CapturingRecorder;
+
+        let dir = tempfile::tempdir().expect("dispatch shape directory");
+        let large = LOCAL_BATCH_PARALLEL_MIN_SHARD_BYTES;
+        let paths: Vec<_> = (0..2)
+            .map(|index| {
+                let path = dir.path().join(format!("shard-{index}"));
+                std::fs::write(&path, vec![u8::try_from(index).expect("small shard index"); large + 64])
+                    .expect("write dispatch shape shard");
+                path
+            })
+            .collect();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("dispatch shape runtime");
+        let previous = rustfs_io_metrics::get_stage_metrics_enabled();
+        rustfs_io_metrics::set_get_stage_metrics_enabled(true);
+        let dispatches = |length: usize| {
+            let recorder = CapturingRecorder::default();
+            let requests = paths.iter().map(|path| (path.clone(), 64, length)).collect();
+            let results = metrics::with_local_recorder(&recorder, || runtime.block_on(batch_shard_pread(requests)));
+            for (index, result) in results.iter().enumerate() {
+                let bytes = result.as_ref().expect("window inside the shard");
+                assert_eq!(bytes.len(), length);
+                assert!(bytes.iter().all(|byte| usize::from(*byte) == index), "results keep request order");
+            }
+            recorder.histogram_values("rustfs_io_get_object_local_batch_shards", &[])
+        };
+        let large_shape = dispatches(large);
+        let small_shape = dispatches(large - 1);
+        rustfs_io_metrics::set_get_stage_metrics_enabled(previous);
+
+        assert_eq!(large_shape, vec![1.0, 1.0], "copy-bound windows must not serialize in one worker");
+        assert_eq!(small_shape, vec![2.0], "small windows must share one blocking dispatch");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn local_batch_read_metrics_survive_caller_cancellation() {
         use crate::test_metrics::CapturingRecorder;
 
@@ -37709,6 +41499,81 @@ mod test {
         assert!(results[1].as_ref().expect("empty range at EOF").is_empty());
         for result in &results[2..] {
             assert!(matches!(result, Err(DiskError::FileCorrupt)), "invalid range: {result:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_batch_shard_pread_returns_exact_multi_page_windows() {
+        let dir = tempfile::tempdir().expect("multi-page window fixture");
+        let path = dir.path().join("shard");
+        let window = 1024 * 1024 + 32;
+        let content: Vec<u8> = (0..3 * window).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &content).expect("write multi-page shard");
+        let unaligned = 2 * window + 7;
+        // Windows of one and two q frames, at zero and nonzero offsets.
+        let windows = [
+            (0, window),
+            (window, window),
+            (unaligned, content.len() - unaligned),
+            (0, 2 * window),
+            (window - 5, 2 * window),
+        ];
+        let results = batch_shard_pread(
+            windows
+                .iter()
+                .map(|&(offset, length)| (path.clone(), offset, length))
+                .collect(),
+        )
+        .await;
+        for (result, (offset, length)) in results.iter().zip(windows) {
+            let bytes = result.as_ref().expect("window inside the shard");
+            assert_eq!(bytes.len(), length, "window at {offset} must not over-read");
+            assert_eq!(bytes.as_ref(), &content[offset..offset + length], "window at {offset}");
+        }
+    }
+
+    /// A cold batch read must bring in only its window. Without an exact hint,
+    /// kernel readahead sizes the first request from the read size, so a 16 KiB
+    /// window at offset 0 caches several times its pages and a 2 MiB window
+    /// almost twice its pages.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_batch_shard_pread_cold_read_caches_only_its_window() {
+        use rustix::fs::{Advice, fadvise};
+
+        let dir = tempfile::tempdir().expect("cold window fixture");
+        let path = dir.path().join("shard");
+        std::fs::write(&path, vec![5u8; 8 << 20]).expect("write cold window shard");
+        std::fs::File::open(&path)
+            .expect("open shard for sync")
+            .sync_all()
+            .expect("clean pages before eviction");
+        let page = mmap_page_size().expect("page size should be available") as usize;
+        let evict = || {
+            let file = std::fs::File::open(&path).expect("open shard for eviction");
+            fadvise(&file, 0, None, Advice::DontNeed).expect("evict shard pages");
+        };
+        evict();
+        assert_eq!(
+            resident_pages(&path),
+            0,
+            "the temporary filesystem must be able to drop page cache, otherwise residency is unobservable"
+        );
+        for length in [16 * 1024 + 32, 2 * 1024 * 1024 + 64] {
+            evict();
+            let results = batch_shard_pread(vec![(path.clone(), 0, length)]).await;
+            assert_eq!(results[0].as_ref().expect("cold window read").len(), length);
+            let window_pages = length.div_ceil(page);
+            let resident = resident_pages(&path);
+            assert!(
+                resident >= window_pages,
+                "the window itself must be resident: {resident} < {window_pages}"
+            );
+            assert!(
+                resident <= window_pages + window_pages / 8 + 4,
+                "a {length}-byte cold read cached {resident} pages for a {window_pages}-page window"
+            );
         }
     }
 
@@ -38320,10 +42185,18 @@ mod test {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn mountinfo_fallback_uses_the_exact_escaped_mountpoint() {
-        let mountinfo = "101 1 0:30 / / rw - rootfs rootfs rw\n202 101 0:42 / /mnt/replacement\\040disk rw - tmpfs tmpfs rw\n";
-        assert_eq!(mount_id_from_mountinfo_contents(mountinfo, Path::new("/mnt/replacement disk")), Some(202));
-        assert_eq!(mount_id_from_mountinfo_contents(mountinfo, Path::new("/mnt/replacement")), None);
+    fn mount_id_fdinfo_can_identify_a_directory_below_a_mount() {
+        let temp = tempfile::tempdir().expect("mount fixture directory");
+        let child_path = temp.path().join("data");
+        std::fs::create_dir(&child_path).expect("create data subdirectory");
+        let parent = std::fs::File::open(temp.path()).expect("open parent directory");
+        let child = std::fs::File::open(&child_path).expect("open data subdirectory");
+        let parent_identity = replacement_mount_identity_from_fdinfo(&parent).expect("read parent identity");
+        let child_identity = replacement_mount_identity_from_fdinfo(&child).expect("read child identity");
+        assert_eq!(child_identity.mount_id, parent_identity.mount_id);
+        assert_ne!(child_identity.inode, parent_identity.inode);
+        assert_eq!(replacement_mount_identity_for_fd(&child), Some(child_identity));
+        assert_eq!(replacement_mount_identity_for_path(&child_path), Some(child_identity));
     }
 
     #[cfg(not(windows))]
@@ -38603,5 +42476,801 @@ mod test {
         let expected_hash = algo.hash_encode(&payload);
         assert_eq!(&on_disk[..expected_hash.as_ref().len()], expected_hash.as_ref());
         assert_eq!(&on_disk[expected_hash.as_ref().len()..], payload.as_ref());
+    }
+
+    #[tokio::test]
+    async fn part_txn_files_ready_and_receipt_cache_eviction_on_close_and_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf8 path")).expect("endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+        ensure_test_volume(&disk, "tmp").await;
+        ensure_test_volume(&disk, "bucket").await;
+
+        let payload = Bytes::from_static(b"part payload");
+        let meta = Bytes::from(
+            ObjectPartInfo {
+                number: 1,
+                size: payload.len(),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("part metadata"),
+        );
+        disk.write_all("tmp", "upload/part.1", payload.clone())
+            .await
+            .expect("stage part");
+        disk.prepare_part_transaction("tmp", "upload/part.1", "bucket", "object/part.1", meta.clone())
+            .await
+            .expect("prepare part transaction");
+
+        let txn_rel = crate::disk::part_transaction_path("object/part.1");
+        let txn_open = disk
+            .io_get_object_open_path("bucket", &txn_rel)
+            .expect("transaction open path");
+        let publish_meta = txn_open.join(PART_TRANSACTION_PUBLISH_META);
+        let new_meta = txn_open.join(PART_TRANSACTION_NEW_META);
+        let entry_fd = PREPARED_PART_TXN_RECEIPTS
+            .with_get(&txn_open, |entry| entry.txn_dir_fd.clone())
+            .expect("prepared receipt should be cached");
+        assert!(part_txn_files_ready(entry_fd.as_deref(), &publish_meta, &new_meta, meta.len() as u64,));
+        assert!(!part_txn_files_ready(
+            entry_fd.as_deref(),
+            &publish_meta,
+            &new_meta,
+            (meta.len() + 1) as u64,
+        ));
+        drop(entry_fd);
+
+        disk.close().await.expect("close disk");
+        assert!(
+            take_prepared_part_txn_receipt(&txn_open).is_none(),
+            "LocalDisk::close must purge cached part transaction receipts"
+        );
+
+        let meta2 = Bytes::from(
+            ObjectPartInfo {
+                number: 2,
+                size: payload.len(),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("part 2 metadata"),
+        );
+        disk.write_all("tmp", "upload2/part.2", payload)
+            .await
+            .expect("stage second part");
+        disk.prepare_part_transaction("tmp", "upload2/part.2", "bucket", "object/part.2", meta2)
+            .await
+            .expect("prepare second part transaction");
+        let txn2_rel = crate::disk::part_transaction_path("object/part.2");
+        let txn2_open = disk
+            .io_get_object_open_path("bucket", &txn2_rel)
+            .expect("second transaction open path");
+        assert!(
+            PREPARED_PART_TXN_RECEIPTS.with_get(&txn2_open, |_| ()).is_some(),
+            "second prepared receipt should be cached before drop"
+        );
+        drop(disk);
+        assert!(
+            take_prepared_part_txn_receipt(&txn2_open).is_none(),
+            "Drop for LocalDisk must purge cached part transaction receipts"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hotpath_non_inline_delete_and_multipart_budgets() {
+        const CHILD: &str = "RUSTFS_TEST_HOTPATH_BUDGET_CHILD";
+        const TEST: &str = "disk::local::test::hotpath_non_inline_delete_and_multipart_budgets";
+
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("RUSTFS_DURABILITY_MODE", "strict")
+                .env("RUSTFS_EXPERIMENTAL_DST_DIR_FSYNC_GROUP_COMMIT_ENABLE", "false")
+                .env("RUSTFS_EXPERIMENTAL_FILE_FDATASYNC_GROUP_COMMIT_ENABLE", "false")
+                .output()
+                .expect("hotpath budget subprocess");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "hotpath budget child failed: {stdout}{stderr}");
+            assert!(
+                stdout.contains("HOTPATH_BUDGET_OK"),
+                "hotpath budget child must execute all assertions: {stdout}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("disk directory");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 disk path")).expect("disk endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+        let bucket = "hotpath-budget";
+        ensure_test_volume(&disk, bucket).await;
+        ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+        ensure_test_volume(&disk, RUSTFS_META_MULTIPART_BUCKET).await;
+        disk.multipart_index.initialize().await;
+        disk.wait_for_startup_cleanup().await;
+        bucket_durability::set(bucket, Some(DurabilityMode::Strict));
+
+        let bucket_dir = disk.io_root().join(bucket);
+        let tmp_dir = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
+
+        // 1. Non-inline rename_data with presynced part.1:
+        //    Must execute in 1 Fsync blocking-queue job (and 1 total queue job) with 2 bucket-tree directory fsyncs
+        //    (<object> and <bucket>), 1 staged data-directory fsync before rename, and 0 prepare_destination jobs.
+        let object = "non-inline-obj";
+        let data_dir = Uuid::new_v4();
+        let stage_id = Uuid::new_v4().to_string();
+        let part_rel = format!("{stage_id}/{data_dir}/part.1");
+        let payload = vec![b'x'; 131_072];
+        let mut writer = disk
+            .create_file(bucket, RUSTFS_META_TMP_BUCKET, &part_rel, payload.len() as i64)
+            .await
+            .expect("create_file for presynced part.1");
+        tokio::io::AsyncWriteExt::write_all(&mut writer, &payload)
+            .await
+            .expect("write payload");
+        tokio::io::AsyncWriteExt::shutdown(&mut writer)
+            .await
+            .expect("shutdown writer");
+        drop(writer);
+
+        let jobs_before_put = disk.blocking_queue.submitted_jobs_for_test();
+        let fsync_jobs_before_put = disk.blocking_queue.submitted_fsync_jobs_for_test();
+        let bucket_syncs_before_put = os::fsync_dir_recorder::count_under(&bucket_dir);
+        let tmp_syncs_before_put = os::fsync_dir_recorder::count_under(&tmp_dir);
+
+        let mut fi = test_file_info(object, Uuid::nil(), Some(data_dir), None);
+        fi.size = payload.len() as i64;
+        fi.parts[0].size = payload.len();
+        fi.parts[0].actual_size = payload.len() as i64;
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, &stage_id, fi.clone(), bucket, object)
+            .await
+            .expect("non-inline rename_data");
+
+        assert_eq!(
+            disk.blocking_queue.submitted_jobs_for_test() - jobs_before_put,
+            1,
+            "non-inline rename_data with presynced shard must submit exactly 1 blocking-queue job (on the Fsync lane)"
+        );
+        assert_eq!(
+            disk.blocking_queue.submitted_fsync_jobs_for_test() - fsync_jobs_before_put,
+            1,
+            "non-inline rename_data must submit exactly 1 job on the Fsync lane"
+        );
+        assert!(
+            (2..=3).contains(&(os::fsync_dir_recorder::count_under(&bucket_dir) - bucket_syncs_before_put)),
+            "fresh non-inline commit must fsync only the object directory and bucket directory"
+        );
+        assert_eq!(
+            os::fsync_dir_recorder::count_under(&tmp_dir) - tmp_syncs_before_put,
+            1,
+            "presynced non-inline commit must fsync the staged data directory once before rename"
+        );
+
+        // 1b. Non-inline overwrite + old data-dir delete_data_dir:
+        //     2-level part.1 must mark only PRESYNCED_TMP_DATA_DIRS (not PRESYNCED_TMP_FILES),
+        //     overwrite rename_data must run in 1 Fsync job, and recursive delete_data_dir
+        //     must skip the parent rmdir job when xl.meta is present.
+        let data_dir2 = Uuid::new_v4();
+        let stage_id2 = Uuid::new_v4().to_string();
+        let part_rel2 = format!("{stage_id2}/{data_dir2}/part.1");
+        let mut writer2 = disk
+            .create_file(bucket, RUSTFS_META_TMP_BUCKET, &part_rel2, payload.len() as i64)
+            .await
+            .expect("create_file for overwrite part.1");
+        tokio::io::AsyncWriteExt::write_all(&mut writer2, &payload)
+            .await
+            .expect("write overwrite payload");
+        tokio::io::AsyncWriteExt::shutdown(&mut writer2)
+            .await
+            .expect("shutdown overwrite writer");
+        drop(writer2);
+        let staged_part2_path = disk
+            .get_object_path_for_io(RUSTFS_META_TMP_BUCKET, &part_rel2)
+            .expect("staged overwrite part path");
+        assert!(
+            !take_presynced_tmp_file(&staged_part2_path),
+            "2-level non-inline PUT part.1 must not insert an unused entry into PRESYNCED_TMP_FILES"
+        );
+
+        let jobs_before_overwrite = disk.blocking_queue.submitted_jobs_for_test();
+        let mut fi2 = test_file_info(object, Uuid::nil(), Some(data_dir2), None);
+        fi2.size = payload.len() as i64;
+        fi2.parts[0].size = payload.len();
+        fi2.parts[0].actual_size = payload.len() as i64;
+        let overwrite_resp = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, &stage_id2, fi2.clone(), bucket, object)
+            .await
+            .expect("non-inline overwrite rename_data");
+        assert_eq!(overwrite_resp.cleanup_data_dir, Some(data_dir));
+        assert_eq!(
+            disk.blocking_queue.submitted_jobs_for_test() - jobs_before_overwrite,
+            1,
+            "non-inline overwrite rename_data must submit 1 blocking-queue job"
+        );
+
+        let jobs_before_old_dir_del = disk.blocking_queue.submitted_jobs_for_test();
+        let old_dir_status = disk
+            .delete_data_dir(
+                bucket,
+                &format!("{object}/{data_dir}"),
+                DeleteOptions {
+                    recursive: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("reclaim overwritten data_dir");
+        assert_eq!(old_dir_status, DataDirDeleteStatus::Deleted);
+        assert_eq!(
+            disk.blocking_queue.submitted_jobs_for_test() - jobs_before_old_dir_del,
+            1,
+            "recursive delete_data_dir on a live object with xl.meta must skip the redundant parent rmdir job"
+        );
+
+        // 1c. Metadata-less recursive delete_data_dir must still prune its emptied parent directory,
+        //     and fused rename_data must reject a forged TMP multipart retirement anchor with PermissionDenied.
+        let metaless_obj = "metaless-obj";
+        let metaless_dd = Uuid::new_v4();
+        disk.write_all(bucket, &format!("{metaless_obj}/{metaless_dd}/part.1"), Bytes::from_static(b"orphan"))
+            .await
+            .expect("stage metadata-less data dir");
+        disk.delete_data_dir(
+            bucket,
+            &format!("{metaless_obj}/{metaless_dd}"),
+            DeleteOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("delete metadata-less data dir");
+        assert!(
+            !bucket_dir.join(metaless_obj).exists(),
+            "recursive delete_data_dir must prune the parent object directory when xl.meta is absent"
+        );
+
+        let forged_stage = Uuid::new_v4().to_string();
+        let forged_dd = Uuid::new_v4();
+        disk.write_all(
+            RUSTFS_META_TMP_BUCKET,
+            &format!("{forged_stage}/{forged_dd}/part.1"),
+            Bytes::from_static(b"payload"),
+        )
+        .await
+        .expect("stage forged data dir");
+        std::fs::write(
+            tmp_dir
+                .join(&forged_stage)
+                .join(forged_dd.to_string())
+                .join(multipart_source_state::RETIREMENT_ANCHOR),
+            b"forged",
+        )
+        .expect("write forged retirement anchor");
+        let mut forged_fi = test_file_info("forged-target", Uuid::nil(), Some(forged_dd), None);
+        forged_fi.size = 7;
+        let forged_err = disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, &forged_stage, forged_fi, bucket, "forged-target")
+            .await
+            .expect_err("forged TMP retirement anchor must be rejected on fused path");
+        assert!(
+            matches!(forged_err, DiskError::Io(ref io_err) if io_err.kind() == ErrorKind::PermissionDenied),
+            "forged TMP retirement anchor must preserve DiskError::Io(PermissionDenied), got: {forged_err:?}"
+        );
+
+        // 2. Fused recoverable DELETE (Stage 1 -> Stage 2 -> Stage 3):
+        //    Must execute in 3 Fsync blocking-queue jobs (plus at most 1 reserve replenish job if reserve was disarmed)
+        //    and 7 directory fsyncs under Strict mode (Stage 1: 4, Stage 2: 1, Stage 3: 2).
+        let reserve_extra = usize::from(!disk.delete_reserve.is_armed());
+        let jobs_before_del = disk.blocking_queue.submitted_jobs_for_test();
+        let fsync_jobs_before_del = disk.blocking_queue.submitted_fsync_jobs_for_test();
+        let bucket_syncs_before_del = os::fsync_dir_recorder::count_under(&bucket_dir);
+        let del_tx = Uuid::new_v4();
+        let del_opts = DeleteOptions {
+            recoverable_delete: true,
+            old_data_dir: Some(del_tx),
+            ..Default::default()
+        };
+        disk.delete_version(bucket, object, fi2, false, del_opts)
+            .await
+            .expect("recoverable delete stage 1");
+        let (journal, sole, satisfied) = disk
+            .try_publish_prepared_delete_local(bucket, object, del_tx, None)
+            .await
+            .expect("publish delete stage 2")
+            .expect("delete stage 2 satisfied");
+        assert!(sole && satisfied);
+        assert!(
+            disk.try_finish_and_finalize_prepared_delete_local(bucket, object, del_tx, &journal, None)
+                .await
+                .expect("finalize delete stage 3")
+        );
+
+        assert_eq!(
+            disk.blocking_queue.submitted_jobs_for_test() - jobs_before_del,
+            3 + reserve_extra,
+            "fused recoverable delete (Stage 1..3) must submit 3 blocking-queue jobs"
+        );
+        assert_eq!(
+            disk.blocking_queue.submitted_fsync_jobs_for_test() - fsync_jobs_before_del,
+            3 + reserve_extra,
+            "fused recoverable delete (Stage 1..3) must run on the Fsync lane"
+        );
+        assert_eq!(
+            os::fsync_dir_recorder::count_under(&bucket_dir) - bucket_syncs_before_del,
+            7,
+            "strict non-inline recoverable delete must execute 7 directory fsyncs across Stages 1..3"
+        );
+
+        // 3. Multipart part transaction on RUSTFS_META_MULTIPART_BUCKET
+        //    (prepare_part_transaction -> rename_part -> settle_part_transaction):
+        //    Must hit PreparedPartTxnReceipt, PublishedPartTxnReceipt, and MultipartSourceAdmission caches
+        //    and submit 3 Fsync blocking-queue jobs.
+        let mp_dst_path = concat!(
+            "6f897928dfe04a87a269ccd9f5a5897d9cbbdf6b55e4d903ef3cbc1125c0cb8f/",
+            "8f897819-2604-4f3d-b843-c32a45d198b2x1786372838834745500/",
+            "58ba822c-06e4-4332-81cc-be2c9d921900/part.1"
+        );
+        let source_root = multipart_staging::upload_scope_root(mp_dst_path, true);
+        let mut upload = FileInfo::new(source_root, 2, 2);
+        upload.erasure.index = 1;
+        upload.data_dir = Some(Uuid::parse_str("58ba822c-06e4-4332-81cc-be2c9d921900").expect("valid part data_dir uuid"));
+        upload.mod_time = Some(time::OffsetDateTime::now_utc());
+        upload.fresh = true;
+        disk.write_metadata("", RUSTFS_META_MULTIPART_BUCKET, source_root, upload)
+            .await
+            .expect("initialize live upload head");
+
+        let part_payload = Bytes::from_static(b"multipart-part-payload");
+        let part_meta = Bytes::from(
+            crate::disk::ObjectPartInfo {
+                number: 1,
+                size: part_payload.len(),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("part metadata"),
+        );
+        disk.write_all(RUSTFS_META_TMP_BUCKET, "mp-stage/part.1", part_payload.clone())
+            .await
+            .expect("stage multipart part");
+
+        let mp_dir = disk.io_root().join(RUSTFS_META_MULTIPART_BUCKET);
+        let mp_txn_open_path = disk
+            .io_get_object_open_path(RUSTFS_META_MULTIPART_BUCKET, &crate::disk::part_transaction_path(mp_dst_path))
+            .expect("multipart txn open path");
+        let expected_upload_lock = disk
+            .lookup_multipart_upload_lock(RUSTFS_META_MULTIPART_BUCKET, mp_dst_path, true)
+            .expect("lookup upload lock")
+            .expect("multipart upload lock present");
+        let expected_txn_ns_lock = os::lookup_namespace_mutation_lock(&mp_txn_open_path);
+        let jobs_before_mp = disk.blocking_queue.submitted_jobs_for_test();
+        let fsync_jobs_before_mp = disk.blocking_queue.submitted_fsync_jobs_for_test();
+        let mp_syncs_before = os::fsync_dir_recorder::count_under(&mp_dir);
+        disk.prepare_part_transaction(
+            RUSTFS_META_TMP_BUCKET,
+            "mp-stage/part.1",
+            RUSTFS_META_MULTIPART_BUCKET,
+            mp_dst_path,
+            part_meta.clone(),
+        )
+        .await
+        .expect("prepare_part_transaction");
+        assert!(
+            PREPARED_PART_TXN_RECEIPTS
+                .with_get(&mp_txn_open_path, |entry| {
+                    entry.part_info.number == 1
+                        && entry
+                            .upload_lock
+                            .as_ref()
+                            .is_some_and(|lock| lock.ptr_eq(&expected_upload_lock))
+                        && entry.txn_namespace_lock.ptr_eq(&expected_txn_ns_lock)
+                })
+                .unwrap_or(false),
+            "PreparedPartTxnReceipt must retain parsed part_info, UploadLockHandle, and NamespaceMutationLockHandle"
+        );
+        disk.rename_part(
+            RUSTFS_META_TMP_BUCKET,
+            "mp-stage/part.1",
+            RUSTFS_META_MULTIPART_BUCKET,
+            mp_dst_path,
+            part_meta,
+        )
+        .await
+        .expect("rename_part");
+        assert!(
+            PUBLISHED_PART_TXN_RECEIPTS
+                .with_get(&mp_txn_open_path, |entry| {
+                    entry
+                        .upload_lock
+                        .as_ref()
+                        .is_some_and(|lock| lock.ptr_eq(&expected_upload_lock))
+                        && entry.txn_namespace_lock.ptr_eq(&expected_txn_ns_lock)
+                })
+                .unwrap_or(false),
+            "PublishedPartTxnReceipt must carry UploadLockHandle and NamespaceMutationLockHandle into settle_part_transaction"
+        );
+        let alias_meta_path = format!("multipart/{mp_dst_path}");
+        assert_eq!(
+            disk.settle_part_transaction(RUSTFS_META_BUCKET, &alias_meta_path, PartTransactionAction::Commit)
+                .await
+                .expect_err("volume/path alias must be rejected before consuming PublishedPartTxnReceipt"),
+            DiskError::ConditionalDeleteConflict
+        );
+        let dot_segment_mp_path = mp_dst_path.replacen('/', "/./", 1);
+        assert_eq!(
+            disk.settle_part_transaction(RUSTFS_META_MULTIPART_BUCKET, &dot_segment_mp_path, PartTransactionAction::Commit)
+                .await
+                .expect_err("dot-segment path must be rejected before consuming PublishedPartTxnReceipt"),
+            DiskError::ConditionalDeleteConflict
+        );
+        assert!(
+            PUBLISHED_PART_TXN_RECEIPTS
+                .with_get(&mp_txn_open_path, |_| true)
+                .unwrap_or(false),
+            "rejected settle_part_transaction calls must not consume warm PublishedPartTxnReceipt"
+        );
+        disk.settle_part_transaction(RUSTFS_META_MULTIPART_BUCKET, mp_dst_path, PartTransactionAction::Commit)
+            .await
+            .expect("settle_part_transaction");
+
+        assert_eq!(
+            disk.blocking_queue.submitted_jobs_for_test() - jobs_before_mp,
+            3,
+            "prepare_part_transaction + rename_part + settle_part_transaction must submit 3 blocking-queue jobs"
+        );
+        assert_eq!(
+            disk.blocking_queue.submitted_fsync_jobs_for_test() - fsync_jobs_before_mp,
+            3,
+            "multipart part transaction stages must run on the Fsync lane"
+        );
+        assert_eq!(
+            os::fsync_dir_recorder::count_under(&mp_dir) - mp_syncs_before,
+            2,
+            "multipart part transaction commit must fsync the upload directory once in rename_part and once in settle_part_transaction"
+        );
+        assert_eq!(
+            disk.read_all(RUSTFS_META_MULTIPART_BUCKET, mp_dst_path)
+                .await
+                .expect("read settled part"),
+            part_payload
+        );
+        let source_open_path = disk
+            .io_get_object_open_path(RUSTFS_META_MULTIPART_BUCKET, source_root)
+            .expect("source open path");
+        assert_eq!(
+            multipart_source_state::get_active_multipart_source_part_with_head(&source_open_path, 1, false)
+                .map(|part| (part.number, part.size)),
+            Some((1, part_payload.len())),
+            "ACTIVE_MULTIPART_SOURCE_HEADS must serve committed part metadata after rename_part + settle_part_transaction"
+        );
+
+        // 3b. Recursive multipart upload cleanup must coalesce trash rename and empty <sha256>
+        //     parent pruning into 1 blocking-queue job, and retry on an already-missing upload
+        //     must still prune an orphaned empty <sha256> parent directory.
+        let sha_parent = "6f897928dfe04a87a269ccd9f5a5897d9cbbdf6b55e4d903ef3cbc1125c0cb8f";
+        let jobs_before_mp_cleanup = disk.blocking_queue.submitted_jobs_for_test();
+        disk.delete(
+            RUSTFS_META_MULTIPART_BUCKET,
+            source_root,
+            DeleteOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("recursive multipart upload cleanup");
+        assert_eq!(
+            disk.blocking_queue.submitted_jobs_for_test() - jobs_before_mp_cleanup,
+            1,
+            "recursive multipart upload cleanup must coalesce trash rename and empty <sha256> rmdir into 1 blocking-queue job"
+        );
+        assert!(
+            !mp_dir.join(sha_parent).exists(),
+            "coalesced multipart upload cleanup must prune the emptied <sha256> parent directory"
+        );
+
+        std::fs::create_dir_all(mp_dir.join(sha_parent)).expect("recreate orphaned empty <sha256> directory");
+        disk.delete(
+            RUSTFS_META_MULTIPART_BUCKET,
+            source_root,
+            DeleteOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("replayed recursive multipart upload cleanup on missing upload");
+        assert!(
+            !mp_dir.join(sha_parent).exists(),
+            "replayed multipart upload cleanup on an already-absent upload must still prune the orphaned empty <sha256> directory"
+        );
+
+        // 4. Deferred org_volume check in read_version must preserve VolumeNotFound precedence
+        //    when org_volume == volume does not exist on disk, and FileVersionNotFound when
+        //    org_volume == volume exists and version_id is non-empty.
+        let missing_bucket = "nonexistent-read-version-bucket";
+        assert_eq!(
+            disk.read_version(missing_bucket, missing_bucket, "missing-obj", "", &ReadOptions::default())
+                .await
+                .expect_err("missing org_volume == volume must fail"),
+            DiskError::VolumeNotFound,
+            "read_version must preserve VolumeNotFound when org_volume == volume does not exist"
+        );
+        assert_eq!(
+            disk.read_version(missing_bucket, missing_bucket, "../escape", "", &ReadOptions::default())
+                .await
+                .expect_err("missing org_volume with invalid path must still report VolumeNotFound first"),
+            DiskError::VolumeNotFound,
+            "read_version must preserve VolumeNotFound precedence over path-resolve errors when org_volume == volume is missing"
+        );
+        assert_eq!(
+            disk.read_version(
+                bucket,
+                bucket,
+                "missing-versioned-obj",
+                "00000000-0000-0000-0000-000000000001",
+                &ReadOptions::default(),
+            )
+            .await
+            .expect_err("existing bucket with missing object and non-empty version_id must return FileVersionNotFound"),
+            DiskError::FileVersionNotFound,
+            "read_version must preserve FileNotFound -> FileVersionNotFound mapping when org_volume == volume exists"
+        );
+
+        println!("HOTPATH_BUDGET_OK");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn part_txn_files_ready_with_stamp_matches_post_rename_file_stamp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let txn_dir = dir.path().join("part.1.part-txn");
+        std::fs::create_dir_all(&txn_dir).expect("create txn dir");
+        let publish_meta = txn_dir.join(PART_TRANSACTION_PUBLISH_META);
+        let new_meta = txn_dir.join(PART_TRANSACTION_NEW_META);
+        let payload = b"serialized-part-meta";
+        std::fs::write(&publish_meta, payload).expect("write publish.meta");
+        std::fs::write(&new_meta, payload).expect("write new.meta");
+        let txn_fd = std::fs::File::open(&txn_dir).expect("open txn_dir_fd");
+
+        let pre_rename_stamp = part_txn_files_ready_with_stamp(Some(&txn_fd), &publish_meta, &new_meta, payload.len() as u64)
+            .expect("part_txn_files_ready_with_stamp must report ready")
+            .expect("unix statat path must return precomputed FileStamp");
+
+        let committed_meta = dir.path().join("part.1.meta");
+        std::fs::rename(&publish_meta, &committed_meta).expect("rename publish.meta to part.1.meta");
+        let post_rename_stamp =
+            multipart_source_state::FileStamp::from_path(&committed_meta).expect("post-rename FileStamp::from_path");
+        assert_eq!(
+            pre_rename_stamp, post_rename_stamp,
+            "FileStamp::from_stat before rename must match FileStamp::from_path after rename"
+        );
+    }
+
+    #[test]
+    fn read_metadata_only_from_reader_handles_short_reads_large_envelopes_and_errors() {
+        struct ScriptedShortReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            max_chunk: usize,
+            inject_interrupted: bool,
+        }
+
+        impl std::io::Read for ScriptedShortReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.inject_interrupted {
+                    self.inject_interrupted = false;
+                    return Err(std::io::Error::new(ErrorKind::Interrupted, "scripted EINTR"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take_len = (self.data.len() - self.pos).min(buf.len()).min(self.max_chunk);
+                buf[..take_len].copy_from_slice(&self.data[self.pos..self.pos + take_len]);
+                self.pos += take_len;
+                self.inject_interrupted = true;
+                Ok(take_len)
+            }
+        }
+
+        // 1. Small (< 4 KiB) envelope with trailing 16 KiB inline payload across 128-byte short reads + EINTR:
+        // must never invoke size_fn (0 fstat) and must match read_xl_meta_no_data_sync byte-for-byte.
+        let mut small_fi = FileInfo::new("small-obj", 1, 1);
+        small_fi.size = 16 * 1024;
+        small_fi.data_dir = Some(Uuid::new_v4());
+        small_fi.mod_time = Some(OffsetDateTime::now_utc());
+        small_fi.data = Some(Bytes::from(vec![0x33; 16 * 1024]));
+        small_fi.set_inline_data();
+        let mut small_meta = FileMeta::default();
+        small_meta.add_version(small_fi).expect("add small version");
+        let small_full = small_meta.marshal_msg().expect("marshal small meta");
+        let expected_small =
+            read_xl_meta_no_data_sync(&mut std::io::Cursor::new(&small_full), small_full.len()).expect("expected small");
+        assert!(expected_small.len() < LISTING_META_INITIAL_READ_BYTES);
+
+        let mut size_fn_called = false;
+        let mut reader = ScriptedShortReader {
+            data: &small_full,
+            pos: 0,
+            max_chunk: 128,
+            inject_interrupted: true,
+        };
+        let actual_small = read_metadata_only_from_reader(&mut reader, |_| {
+            size_fn_called = true;
+            Ok(small_full.len())
+        })
+        .expect("read_metadata_only_from_reader on small meta");
+        assert!(!size_fn_called, "small (<4 KiB) envelope must not call size_fn / fstat");
+        assert_eq!(actual_small, expected_small);
+
+        // 2. Large (> 4 KiB) envelope with 48 versions + trailing 8 KiB inline payload across 512-byte short reads:
+        // must call size_fn once and match read_xl_meta_no_data_sync byte-for-byte.
+        let mut large_meta = FileMeta::default();
+        for idx in 1..=48_u128 {
+            let mut fi = FileInfo::new("large-obj", 2, 2);
+            fi.version_id = Some(Uuid::from_u128(idx));
+            fi.size = 128;
+            fi.mod_time = Some(OffsetDateTime::now_utc());
+            fi.metadata.insert("x-amz-meta-pad".to_string(), "p".repeat(120));
+            if idx == 1 {
+                fi.data = Some(Bytes::from(vec![0x77; 8 * 1024]));
+                fi.set_inline_data();
+            }
+            large_meta.add_version(fi).expect("add large version");
+        }
+        let large_full = large_meta.marshal_msg().expect("marshal large meta");
+        let expected_large =
+            read_xl_meta_no_data_sync(&mut std::io::Cursor::new(&large_full), large_full.len()).expect("expected large");
+        assert!(expected_large.len() > LISTING_META_INITIAL_READ_BYTES);
+
+        let mut large_size_calls = 0usize;
+        let mut large_reader = ScriptedShortReader {
+            data: &large_full,
+            pos: 0,
+            max_chunk: 512,
+            inject_interrupted: true,
+        };
+        let actual_large = read_metadata_only_from_reader(&mut large_reader, |_| {
+            large_size_calls += 1;
+            Ok(large_full.len())
+        })
+        .expect("read_metadata_only_from_reader on large meta");
+        assert_eq!(large_size_calls, 1, "large (>4 KiB) envelope must call size_fn once");
+        assert_eq!(actual_large, expected_large);
+
+        // 3. Truncated / corrupt inputs (< 4 KiB) must fail without calling size_fn.
+        let truncated = &expected_small[..expected_small.len() - 2];
+        let mut trunc_size_called = false;
+        let mut trunc_reader = ScriptedShortReader {
+            data: truncated,
+            pos: 0,
+            max_chunk: 64,
+            inject_interrupted: false,
+        };
+        assert!(
+            read_metadata_only_from_reader(&mut trunc_reader, |_| {
+                trunc_size_called = true;
+                Ok(truncated.len())
+            })
+            .is_err()
+        );
+        assert!(!trunc_size_called);
+
+        // 5. Opening a directory as xl.meta maps EISDIR/IsADirectory to FileNotFound.
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(matches!(
+            read_metadata_only_std(std::fs::File::open(dir.path())),
+            Err(DiskError::FileNotFound)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn std_backend_mount_lease_and_deferred_delete_path_validation_reject_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf8 path")).expect("endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+        ensure_test_volume(&disk, "bucket").await;
+        ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("symlink-bucket")).expect("symlink bucket");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("bucket/symlink-obj")).expect("symlink obj");
+
+        // 1. local_disk_bucket_and_object_path_with_mount_lease rejects symlinked bucket and object.
+        assert!(matches!(
+            local_disk_bucket_and_object_path_with_mount_lease(
+                disk.io_root(),
+                #[cfg(target_os = "linux")]
+                Some(&disk.mount_lease),
+                "symlink-bucket",
+                "obj/part.1",
+            ),
+            Err(DiskError::InvalidPath)
+        ));
+        assert!(matches!(
+            local_disk_bucket_and_object_path_with_mount_lease(
+                disk.io_root(),
+                #[cfg(target_os = "linux")]
+                Some(&disk.mount_lease),
+                "bucket",
+                "symlink-obj/part.1",
+            ),
+            Err(DiskError::InvalidPath)
+        ));
+
+        // 2. Multi-version inline rename_data preserves earlier version payloads and drops overwritten same-version inline payloads.
+        let v1_id = Uuid::new_v4();
+        let v1_payload = bytes::Bytes::from_static(b"inline-version-1-payload");
+        let mut fi_v1 = test_file_info("inline-mv", v1_id, Some(Uuid::new_v4()), Some(v1_payload.clone()));
+        fi_v1.set_inline_data();
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, &Uuid::new_v4().to_string(), fi_v1, "bucket", "inline-mv")
+            .await
+            .expect("commit inline v1");
+
+        let v2_id = Uuid::new_v4();
+        let v2_payload = bytes::Bytes::from_static(b"inline-version-2-payload");
+        let mut fi_v2 = test_file_info("inline-mv", v2_id, Some(Uuid::new_v4()), Some(v2_payload.clone()));
+        fi_v2.set_inline_data();
+        disk.rename_data(RUSTFS_META_TMP_BUCKET, &Uuid::new_v4().to_string(), fi_v2, "bucket", "inline-mv")
+            .await
+            .expect("commit inline v2");
+
+        let read_v1 = disk
+            .read_version(
+                "",
+                "bucket",
+                "inline-mv",
+                &v1_id.to_string(),
+                &ReadOptions {
+                    read_data: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("read v1");
+        assert_eq!(read_v1.data.as_deref(), Some(v1_payload.as_ref()));
+        let read_v2 = disk
+            .read_version(
+                "",
+                "bucket",
+                "inline-mv",
+                &v2_id.to_string(),
+                &ReadOptions {
+                    read_data: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("read v2");
+        assert_eq!(read_v2.data.as_deref(), Some(v2_payload.as_ref()));
+    }
+}
+
+#[cfg(test)]
+mod read_ahead_tests {
+    use super::next_read_ahead_range;
+
+    #[test]
+    fn read_ahead_queues_a_window_then_tops_up_past_the_half_mark() {
+        // A fresh stream queues one full window from the start offset.
+        assert_eq!(next_read_ahead_range(100, 100, 1_000, 200), Some((100, 300)));
+        // More than half the window still queued: nothing to do.
+        assert_eq!(next_read_ahead_range(150, 300, 1_000, 200), None);
+        // At the half mark the next window is queued from where advice stopped.
+        assert_eq!(next_read_ahead_range(200, 300, 1_000, 200), Some((300, 500)));
+        // The last window is clipped to the end of the range and then stops.
+        assert_eq!(next_read_ahead_range(850, 900, 1_000, 200), Some((900, 1_000)));
+        assert_eq!(next_read_ahead_range(950, 1_000, 1_000, 200), None);
+    }
+
+    #[test]
+    fn read_ahead_is_disabled_by_a_zero_window_and_never_lags_the_position() {
+        assert_eq!(next_read_ahead_range(0, 0, 1_000, 0), None);
+        // Advice that fell behind the read position restarts at the position.
+        assert_eq!(next_read_ahead_range(400, 100, 1_000, 200), Some((400, 600)));
     }
 }

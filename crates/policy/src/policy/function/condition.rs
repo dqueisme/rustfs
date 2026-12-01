@@ -60,6 +60,39 @@ pub enum Condition {
 }
 
 impl Condition {
+    pub(crate) fn keys(&self) -> Vec<&super::key::Key> {
+        use Condition::*;
+        match self {
+            StringEquals(s)
+            | StringNotEquals(s)
+            | StringEqualsIgnoreCase(s)
+            | StringNotEqualsIgnoreCase(s)
+            | StringLike(s)
+            | StringNotLike(s)
+            | ArnLike(s)
+            | ArnNotLike(s)
+            | ArnEquals(s)
+            | ArnNotEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            BinaryEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            IpAddress(s) | NotIpAddress(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            Null(s) | Bool(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            NumericEquals(s)
+            | NumericNotEquals(s)
+            | NumericLessThan(s)
+            | NumericLessThanEquals(s)
+            | NumericGreaterThan(s)
+            | NumericGreaterThanIfExists(s)
+            | NumericGreaterThanEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            DateEquals(s)
+            | DateNotEquals(s)
+            | DateLessThan(s)
+            | DateLessThanEquals(s)
+            | DateGreaterThan(s)
+            | DateGreaterThanEquals(s) => s.0.iter().map(|entry| &entry.key).collect(),
+            IfExists(inner) => inner.keys(),
+        }
+    }
+
     pub fn from_deserializer<'a, D: MapAccess<'a>>(key: &str, d: &mut D) -> Result<Self, D::Error> {
         // Two suffixes are retained for existing serialized policies. Bound the
         // chain before parsing so Clone, evaluation and Drop stay bounded too.
@@ -142,6 +175,39 @@ impl Condition {
         match self {
             Condition::IfExists(inner) => format!("{}IfExists", inner.to_key_with_suffix()),
             _ => self.to_key().to_owned(),
+        }
+    }
+
+    pub fn key_names(&self) -> Vec<String> {
+        use Condition::*;
+        match self {
+            StringEquals(s)
+            | StringNotEquals(s)
+            | StringEqualsIgnoreCase(s)
+            | StringNotEqualsIgnoreCase(s)
+            | StringLike(s)
+            | StringNotLike(s)
+            | ArnLike(s)
+            | ArnNotLike(s)
+            | ArnEquals(s)
+            | ArnNotEquals(s) => s.key_names().collect(),
+            BinaryEquals(s) => s.key_names().collect(),
+            IpAddress(s) | NotIpAddress(s) => s.key_names().collect(),
+            Null(s) | Bool(s) => s.key_names().collect(),
+            NumericEquals(s)
+            | NumericNotEquals(s)
+            | NumericLessThan(s)
+            | NumericLessThanEquals(s)
+            | NumericGreaterThan(s)
+            | NumericGreaterThanIfExists(s)
+            | NumericGreaterThanEquals(s) => s.key_names().collect(),
+            DateEquals(s)
+            | DateNotEquals(s)
+            | DateLessThan(s)
+            | DateLessThanEquals(s)
+            | DateGreaterThan(s)
+            | DateGreaterThanEquals(s) => s.key_names().collect(),
+            IfExists(inner) => inner.key_names(),
         }
     }
 
@@ -271,7 +337,7 @@ impl Condition {
                 NumericLessThan(s) => s.evaluate(i64::lt, false, values),
                 NumericLessThanEquals(s) => s.evaluate(i64::le, false, values),
                 NumericGreaterThan(s) => s.evaluate(i64::gt, false, values),
-                NumericGreaterThanIfExists(s) => s.evaluate(i64::ge, true, values),
+                NumericGreaterThanIfExists(s) => s.evaluate(i64::gt, true, values),
                 NumericGreaterThanEquals(s) => s.evaluate(i64::ge, false, values),
                 DateEquals(s) => s.evaluate(OffsetDateTime::eq, false, values),
                 DateNotEquals(s) => s.evaluate(OffsetDateTime::ne, true, values),
@@ -514,6 +580,34 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&document).expect("serialize condition")).expect("parse condition");
             assert_eq!(functions.evaluate(&HashMap::new()).await, absent, "{operator}");
         }
+    }
+
+    #[tokio::test]
+    async fn numeric_greater_than_if_exists_keeps_strict_comparison() {
+        // `NumericGreaterThanIfExists` is `NumericGreaterThan` with IfExists semantics:
+        // the comparison stays strict (`> 30`, not `>= 30`) and only key absence matches.
+        for (operator, value, expected) in [
+            ("NumericGreaterThanIfExists", "31", true),
+            ("NumericGreaterThanIfExists", "30", false),
+            ("NumericGreaterThanIfExists", "29", false),
+            ("NumericGreaterThan", "31", true),
+            ("NumericGreaterThan", "30", false),
+            ("NumericGreaterThanEquals", "30", true),
+        ] {
+            let document = serde_json::json!({operator: {"s3:max-keys": "30"}});
+            let functions: Functions =
+                serde_json::from_slice(&serde_json::to_vec(&document).expect("serialize condition")).expect("parse condition");
+            let values = HashMap::from([("max-keys".to_string(), vec![value.to_string()])]);
+            assert_eq!(functions.evaluate(&values).await, expected, "{operator} with max-keys={value}");
+        }
+
+        let document = serde_json::json!({"NumericGreaterThanIfExists": {"s3:max-keys": "30"}});
+        let functions: Functions =
+            serde_json::from_slice(&serde_json::to_vec(&document).expect("serialize condition")).expect("parse condition");
+        assert!(
+            functions.evaluate(&HashMap::new()).await,
+            "NumericGreaterThanIfExists must match when the key is absent"
+        );
     }
 
     #[test]

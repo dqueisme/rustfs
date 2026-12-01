@@ -21,6 +21,16 @@ pub const APP_NAME: &str = "RustFS";
 /// Cargo package version for this workspace member.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Restart-required configuration for resource-scoped Vector maintenance.
+pub const S3VECTORS_MAINTENANCE_SUB_SYS: &str = "s3vectors_maintenance";
+/// Existing ordinary IAM account selected to execute Vector maintenance.
+pub const S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT: &str = "execution_account";
+
+/// Opt in to scanner checkpoint continuity across verified read-only restarts.
+/// Defaults to false. Enable only after all possible writers support receipt
+/// consumption; disable and restart before rolling back to an older writer.
+pub const ENV_SCANNER_READ_ONLY_HANDOFF: &str = "RUSTFS_SCANNER_READ_ONLY_HANDOFF";
+
 /// Default configuration logger level
 /// Default value: error
 /// Environment variable: RUSTFS_OBS_LOGGER_LEVEL
@@ -250,6 +260,25 @@ pub const ENV_RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY: &str = "RUSTFS_KMS_ENFORCE_SSE_
 /// working; the default flips to on in a later release.
 pub const DEFAULT_KMS_ENFORCE_SSE_KEY_POLICY: bool = false;
 
+/// Write-side switch for opening every encrypted multipart part segment with
+/// an authenticated random segment-nonce frame (`0x03`).
+///
+/// Off by default for rolling-upgrade safety: nodes without `0x03` read support
+/// reject segment-nonce frames, and encrypted ciphertext travels verbatim
+/// through transition, decommission, heal, and SSE-C replication passthrough.
+/// Enable only after every node (and every RustFS warm or replication target
+/// receiving raw ciphertext) runs a release with segment-nonce read support.
+/// Reading `0x03` segments needs no switch; the default flips in a later
+/// release.
+pub const ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE: &str = "RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE";
+
+/// Default write-side switch for multipart segment-nonce frames.
+///
+/// Default value: false
+/// Environment variable: RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE
+// RUSTFS_COMPAT_TODO(backlog-2703-multipart-segment-nonce): keep 0x03 multipart segment-nonce writes off by default during rolling upgrades while older nodes or ciphertext-passthrough targets lack 0x03 read support. Remove after the minimum supported release (and warm/replication passthrough targets) reads 0x03 frames and the default flips to true.
+pub const DEFAULT_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE: bool = false;
+
 /// Environment variable for server KMS backend.
 pub const ENV_RUSTFS_KMS_BACKEND: &str = "RUSTFS_KMS_BACKEND";
 
@@ -421,6 +450,7 @@ mod tests {
             DEFAULT_ADDRESS,
             DEFAULT_CONSOLE_ADDRESS,
             ENV_RUSTFS_BROWSER_REDIRECT_URL,
+            ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE,
         ];
 
         for constant in &string_constants {
@@ -462,5 +492,13 @@ mod tests {
         // Address format consistency
         assert_eq!(DEFAULT_ADDRESS, format!(":{DEFAULT_PORT}"));
         assert_eq!(DEFAULT_CONSOLE_ADDRESS, format!(":{DEFAULT_CONSOLE_PORT}"));
+    }
+
+    #[test]
+    fn test_multipart_segment_nonce_constants() {
+        assert_eq!(ENV_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE, "RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE");
+        const {
+            assert!(!DEFAULT_RUSTFS_ENCRYPTION_MULTIPART_SEGMENT_NONCE);
+        }
     }
 }

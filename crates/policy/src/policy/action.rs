@@ -85,12 +85,25 @@ impl ActionSet {
     /// `NotAction` always uses plain wildcard matching, so `NotAction: "s3:*"`
     /// still excludes force-delete. An Allow grants force-delete only when its
     /// `Action` list names it: an Allow built from `NotAction` alone never does.
+    ///
+    /// An Allow built from `NotAction` stays within the action families named in
+    /// `not_actions`: excluding S3 actions never implies `admin:*`, `sts:*`, or
+    /// `kms:*` grants even when the statement carries a wildcard resource, while
+    /// an explicit admin `NotAction` keeps covering sibling admin actions. A Deny
+    /// keeps its full reach across every action family.
     pub fn statement_covers(&self, not_actions: &ActionSet, action: &Action, deny: bool) -> bool {
         if not_actions.is_match_for_effect(action, true) {
             return false;
         }
         if self.is_empty() {
-            return deny || !action_requires_explicit_grant(action);
+            if not_actions.is_empty() {
+                return false;
+            }
+            if deny {
+                return true;
+            }
+            return !action_requires_explicit_grant(action)
+                && not_actions.iter().any(|excluded| same_action_family(excluded, action));
         }
         self.is_match_for_effect(action, deny)
     }
@@ -170,6 +183,7 @@ impl<'de> Deserialize<'de> for ActionSet {
 pub enum Action {
     All,
     S3Action(S3Action),
+    S3VectorsAction(S3VectorsAction),
     AdminAction(AdminAction),
     StsAction(StsAction),
     KmsAction(KmsAction),
@@ -217,11 +231,23 @@ fn action_requires_explicit_grant(action: &Action) -> bool {
     )
 }
 
+fn same_action_family(left: &Action, right: &Action) -> bool {
+    matches!(
+        (left, right),
+        (Action::S3Action(_), Action::S3Action(_))
+            | (Action::S3VectorsAction(_), Action::S3VectorsAction(_))
+            | (Action::AdminAction(_), Action::AdminAction(_))
+            | (Action::StsAction(_), Action::StsAction(_))
+            | (Action::KmsAction(_), Action::KmsAction(_))
+    )
+}
+
 impl From<&Action> for &str {
     fn from(value: &Action) -> &'static str {
         match value {
             Action::All => "*",
             Action::S3Action(s) => s.into(),
+            Action::S3VectorsAction(s) => s.into(),
             Action::AdminAction(s) => s.into(),
             Action::StsAction(s) => s.into(),
             Action::KmsAction(s) => s.into(),
@@ -232,6 +258,7 @@ impl From<&Action> for &str {
 
 impl Action {
     const S3_PREFIX: &'static str = "s3:";
+    const S3_VECTORS_PREFIX: &'static str = "s3vectors:";
     const ADMIN_PREFIX: &'static str = "admin:";
     const STS_PREFIX: &'static str = "sts:";
     const KMS_PREFIX: &'static str = "kms:";
@@ -246,6 +273,10 @@ impl TryFrom<&str> for Action {
         if value.starts_with(Self::S3_PREFIX) {
             Ok(Self::S3Action(
                 S3Action::try_from(value).map_err(|_| IamError::InvalidAction(value.into()))?,
+            ))
+        } else if value.starts_with(Self::S3_VECTORS_PREFIX) {
+            Ok(Self::S3VectorsAction(
+                S3VectorsAction::try_from(value).map_err(|_| IamError::InvalidAction(value.into()))?,
             ))
         } else if value.starts_with(Self::ADMIN_PREFIX) {
             Ok(Self::AdminAction(
@@ -263,6 +294,56 @@ impl TryFrom<&str> for Action {
             Err(IamError::InvalidAction(value.into()).into())
         }
     }
+}
+
+/// S3 Vectors actions from the fixed 2025-07-15 service model.
+#[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, IntoStaticStr, Debug, Copy, EnumString)]
+#[serde(try_from = "&str", into = "&str")]
+pub enum S3VectorsAction {
+    #[strum(serialize = "s3vectors:*")]
+    AllActions,
+    #[strum(serialize = "s3vectors:CreateIndex")]
+    CreateIndexAction,
+    #[strum(serialize = "s3vectors:CreateVectorBucket")]
+    CreateVectorBucketAction,
+    #[strum(serialize = "s3vectors:DeleteIndex")]
+    DeleteIndexAction,
+    #[strum(serialize = "s3vectors:DeleteVectorBucket")]
+    DeleteVectorBucketAction,
+    #[strum(serialize = "s3vectors:DeleteVectorBucketPolicy")]
+    DeleteVectorBucketPolicyAction,
+    #[strum(serialize = "s3vectors:DeleteVectors")]
+    DeleteVectorsAction,
+    #[strum(serialize = "s3vectors:GetIndex")]
+    GetIndexAction,
+    #[strum(serialize = "s3vectors:GetVectorBucket")]
+    GetVectorBucketAction,
+    #[strum(serialize = "s3vectors:GetVectorBucketPolicy")]
+    GetVectorBucketPolicyAction,
+    #[strum(serialize = "s3vectors:GetVectors")]
+    GetVectorsAction,
+    #[strum(serialize = "s3vectors:ListIndexes")]
+    ListIndexesAction,
+    #[strum(serialize = "s3vectors:ListTagsForResource")]
+    ListTagsForResourceAction,
+    #[strum(serialize = "s3vectors:ListVectorBuckets")]
+    ListVectorBucketsAction,
+    #[strum(serialize = "s3vectors:ListVectors")]
+    ListVectorsAction,
+    #[strum(serialize = "s3vectors:PutVectorBucketDefaultIndexMode")]
+    PutVectorBucketDefaultIndexModeAction,
+    #[strum(serialize = "s3vectors:PutVectorBucketPolicy")]
+    PutVectorBucketPolicyAction,
+    #[strum(serialize = "s3vectors:PutVectors")]
+    PutVectorsAction,
+    #[strum(serialize = "s3vectors:QueryVectors")]
+    QueryVectorsAction,
+    #[strum(serialize = "s3vectors:TagResource")]
+    TagResourceAction,
+    #[strum(serialize = "s3vectors:UntagResource")]
+    UntagResourceAction,
+    #[strum(serialize = "s3vectors:UpdateIndexMode")]
+    UpdateIndexModeAction,
 }
 
 #[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, IntoStaticStr, Debug, Copy, EnumString)]
@@ -332,9 +413,9 @@ pub enum S3Action {
     ListenBucketNotificationAction,
     #[strum(serialize = "s3:ListMultipartUploadParts")]
     ListMultipartUploadPartsAction,
-    #[strum(serialize = "s3:PutBucketLifecycle")]
+    #[strum(to_string = "s3:PutBucketLifecycle", serialize = "s3:PutLifecycleConfiguration")]
     PutBucketLifecycleAction,
-    #[strum(serialize = "s3:GetBucketLifecycle")]
+    #[strum(to_string = "s3:GetBucketLifecycle", serialize = "s3:GetLifecycleConfiguration")]
     GetBucketLifecycleAction,
     #[strum(serialize = "s3:PutBucketLogging")]
     PutBucketLoggingAction,
@@ -465,12 +546,18 @@ pub enum AdminAction {
     ServiceFreezeAdminAction,
     #[strum(serialize = "admin:ConfigUpdate")]
     ConfigUpdateAdminAction,
+    #[strum(serialize = "admin:ManageOpenIDConfig")]
+    ManageOpenIDConfigAdminAction,
     #[strum(serialize = "admin:TLSCertificatePublish")]
     TLSCertificatePublishAdminAction,
     #[strum(serialize = "admin:TLSCertificateStatus")]
     TLSCertificateStatusAdminAction,
     #[strum(serialize = "admin:CreateUser")]
     CreateUserAdminAction,
+    #[strum(serialize = "admin:ChangeOwnPassword")]
+    ChangeOwnPasswordAdminAction,
+    #[strum(serialize = "admin:ManageOwnMFA")]
+    ManageOwnMFAAdminAction,
     #[strum(serialize = "admin:DeleteUser")]
     DeleteUserAdminAction,
     #[strum(serialize = "admin:ListUsers")]
@@ -495,6 +582,8 @@ pub enum AdminAction {
     SiteReplicationOperationAction,
     #[strum(serialize = "admin:CreateServiceAccount")]
     CreateServiceAccountAdminAction,
+    #[strum(serialize = "admin:CreateServiceAccountForUser")]
+    CreateServiceAccountForUserAdminAction,
     #[strum(serialize = "admin:UpdateServiceAccount")]
     UpdateServiceAccountAdminAction,
     #[strum(serialize = "admin:RemoveServiceAccount")]
@@ -637,6 +726,17 @@ pub enum AdminAction {
 }
 
 impl AdminAction {
+    pub(crate) fn is_resource_scoped(&self) -> bool {
+        self.is_table_resource_scoped()
+            || matches!(
+                self,
+                AdminAction::SetBucketQuotaAdminAction
+                    | AdminAction::SetBucketTargetAction
+                    | AdminAction::GetBucketTargetAction
+                    | AdminAction::InspectDataAction
+            )
+    }
+
     pub(crate) fn is_table_resource_scoped(&self) -> bool {
         matches!(
             self,
@@ -690,9 +790,12 @@ impl AdminAction {
                 | AdminAction::ServiceStopAdminAction
                 | AdminAction::ServiceFreezeAdminAction
                 | AdminAction::ConfigUpdateAdminAction
+                | AdminAction::ManageOpenIDConfigAdminAction
                 | AdminAction::TLSCertificatePublishAdminAction
                 | AdminAction::TLSCertificateStatusAdminAction
                 | AdminAction::CreateUserAdminAction
+                | AdminAction::ChangeOwnPasswordAdminAction
+                | AdminAction::ManageOwnMFAAdminAction
                 | AdminAction::DeleteUserAdminAction
                 | AdminAction::ListUsersAdminAction
                 | AdminAction::EnableUserAdminAction
@@ -705,6 +808,7 @@ impl AdminAction {
                 | AdminAction::SiteReplicationInfoAction
                 | AdminAction::SiteReplicationOperationAction
                 | AdminAction::CreateServiceAccountAdminAction
+                | AdminAction::CreateServiceAccountForUserAdminAction
                 | AdminAction::UpdateServiceAccountAdminAction
                 | AdminAction::RemoveServiceAccountAdminAction
                 | AdminAction::ListServiceAccountsAdminAction
@@ -1023,6 +1127,14 @@ mod tests {
         assert!(all_admin.is_match(&Action::AdminAction(set_action)));
         assert!(all_admin.is_match(&Action::AdminAction(get_action)));
         assert!(!Action::AdminAction(get_action).is_match(&Action::AdminAction(set_action)));
+    }
+
+    #[test]
+    fn oidc_config_action_is_separate_from_general_config_writes() {
+        let oidc = Action::try_from("admin:ManageOpenIDConfig").expect("parse OIDC management permission");
+        assert!(!Action::AdminAction(AdminAction::ConfigUpdateAdminAction).is_match(&oidc));
+        assert!(Action::AdminAction(AdminAction::AllAdminActions).is_match(&oidc));
+        assert!(AdminAction::ManageOpenIDConfigAdminAction.is_valid());
     }
 
     #[test]

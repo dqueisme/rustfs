@@ -37,15 +37,12 @@ use rustfs_iam::store::Store;
 use rustfs_iam::sys::IamSys;
 use rustfs_policy::auth::{ACCOUNT_OFF, UserIdentity};
 
+use crate::keystone::KEYSTONE_PRINCIPAL_PREFIX;
 use crate::root::{RootSource, is_usable_secret};
 
 /// The opaque issuer recorded in the [`rustfs_gateway::SessionBinding`] of every RustFS STS
 /// credential.
 pub const STS_SESSION_ISSUER: &str = "rustfs-sts";
-
-/// Access keys with this prefix belong to Keystone token authentication, which never verifies an
-/// AWS signature.
-const KEYSTONE_ACCESS_KEY_PREFIX: &str = "keystone:";
 
 /// The narrow slice of IAM that a credential lookup needs.
 ///
@@ -73,23 +70,27 @@ impl<T: Store> IamKeyLookup for IamSys<T> {
 
 /// A [`CredentialProvider`] over RustFS IAM and the live root credentials.
 ///
-/// Built only by [`crate::IamAdapters::new`], so it always reads the same [`RootSource`] as the
-/// policy source it was assembled with.
+/// A deployment that also installs the policy source builds both through
+/// [`crate::IamAdapters::new`], so the two read the same [`RootSource`]; one that installs no
+/// policy source builds this half alone with [`IamCredentials::new`].
 pub struct IamCredentials {
     iam: Arc<dyn IamKeyLookup>,
     root: Arc<dyn RootSource>,
 }
 
 impl IamCredentials {
-    pub(crate) fn new(iam: Arc<dyn IamKeyLookup>, root: Arc<dyn RootSource>) -> Self {
+    /// The provider over `iam`, with `root` read on every lookup.
+    #[must_use]
+    pub fn new(iam: Arc<dyn IamKeyLookup>, root: Arc<dyn RootSource>) -> Self {
         Self { iam, root }
     }
 
     async fn resolve(&self, access_key: &str) -> Result<CredentialLookup, ProviderError> {
         // Deliberate change from the legacy s3s path (`rustfs/src/auth.rs` `get_secret_key`),
         // which answered a `keystone:` key with an empty secret. Keystone authenticates by token,
-        // so there is no AWS secret to verify a signature against: the key is unknown here.
-        if access_key.starts_with(KEYSTONE_ACCESS_KEY_PREFIX) {
+        // so there is no AWS secret to verify a signature against: the key is unknown here, and
+        // that is decided before the root key and before IAM.
+        if access_key.starts_with(KEYSTONE_PRINCIPAL_PREFIX) {
             return Ok(CredentialLookup::NotFound);
         }
 
@@ -133,15 +134,18 @@ fn classify_iam_error(error: &IamError) -> Result<CredentialLookup, ProviderErro
 }
 
 /// Builds the gateway credential for one IAM identity. No authorization happens here: a
-/// disabled or invalid principal still resolves, marked disabled, and the gateway refuses it
-/// exactly as it refuses an unknown key.
+/// disabled or otherwise invalid principal still resolves, marked disabled, and the gateway
+/// refuses it identically to an unknown key. An expired STS session is the one exception: its
+/// expiry is carried in [`SessionBinding`] without calling `.disable()` so the gateway checks the
+/// signature and session token first and answers `400 ExpiredToken` to its holder.
 fn to_gateway_credentials(access_key: &str, identity: &UserIdentity, valid: bool) -> Result<Credentials, ProviderError> {
     let cred = &identity.credentials;
     let mut credentials = Credentials::new(access_key, cred.secret_key.as_bytes()).map_err(|_| ProviderError::Backend)?;
 
     // A service account carries a claims token internally, but its clients never present it, so
     // it authenticates as a long-term credential (as `check_session_token` treats it in legacy).
-    if !cred.session_token.is_empty() && !cred.is_service_account() {
+    let is_sts_session = !cred.session_token.is_empty() && !cred.is_service_account();
+    if is_sts_session {
         // A temporary credential without an expiry cannot become a gateway session, which always
         // ends. Refusing it as a fault is the fail-closed answer; a never-ending session is not.
         let expiration = cred.expiration.ok_or(ProviderError::Backend)?;
@@ -151,7 +155,16 @@ fn to_gateway_credentials(access_key: &str, identity: &UserIdentity, valid: bool
             .map_err(|_| ProviderError::Backend)?;
     }
 
-    if !valid || cred.status == ACCOUNT_OFF {
+    // Leave STS sessions enabled when expiration is the sole reason `valid` is false so the
+    // gateway evaluates `SessionBinding` against `RequestNow` and returns `400 ExpiredToken`.
+    // Disabled, structurally invalid, or non-expired invalid STS credentials, as well as expired
+    // service accounts and long-term users, remain disabled (`403`).
+    let expired_sts_only = is_sts_session
+        && cred.status != ACCOUNT_OFF
+        && cred.access_key.len() >= 3
+        && cred.secret_key.len() >= 8
+        && cred.is_expired();
+    if (!valid && !expired_sts_only) || cred.status == ACCOUNT_OFF {
         credentials = credentials.disable();
     }
     Ok(credentials)
@@ -294,6 +307,21 @@ mod tests {
         let result = lookup(iam.clone(), "keystone:project-user").await;
         assert!(is_not_found(&result));
         assert_eq!(iam.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Negative — a `keystone:` key resolves to no secret even when it spells the root access
+    /// key, and even while the root credentials are not initialized: the prefix is decided before
+    /// the root key and before IAM, so the answer is a plain `NotFound`.
+    #[tokio::test]
+    async fn credentials_keystone_prefix_is_not_found_even_when_it_spells_the_root_key() {
+        let root =
+            RootCredentials::new("keystone:rootlike", "root-secret-key", "sts-signing-key").expect("valid root credentials");
+        let iam = fake(true, || found(user("on"), true));
+        let with_that_root = IamCredentials::new(iam.clone(), Arc::new(RootCell::new(Some(root))));
+        assert!(is_not_found(&with_that_root.lookup("keystone:rootlike").await));
+
+        let without_root = IamCredentials::new(iam, Arc::new(RootCell::new(None)));
+        assert!(is_not_found(&without_root.lookup("keystone:rootlike").await));
     }
 
     /// Negative — a switched-off or otherwise invalid user resolves, but disabled, and the same
@@ -442,5 +470,114 @@ mod tests {
         assert!(matches!(provider.lookup(ACCESS_KEY).await, Err(ProviderError::Unavailable)));
         assert!(matches!(provider.lookup("rootadmin").await, Err(ProviderError::Unavailable)));
         assert_eq!(iam.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Positive — an expired STS credential keeps its session binding enabled so the gateway can
+    /// verify possession first and answer `400 ExpiredToken` via `SessionBinding`.
+    #[tokio::test]
+    async fn credentials_expired_sts_stays_enabled_for_gateway_expiry_refusal() {
+        let expires_at = (OffsetDateTime::now_utc() - time::Duration::hours(1)).unix_timestamp();
+        let iam = fake(true, move || {
+            let mut cred = user("on");
+            cred.session_token = "expired-sts-token".to_owned();
+            cred.parent_user = "parent".to_owned();
+            cred.expiration = Some(OffsetDateTime::from_unix_timestamp(expires_at).expect("valid timestamp"));
+            found(cred, false)
+        });
+        let credentials = expect_found(lookup(iam, ACCESS_KEY).await);
+        assert!(!credentials.is_disabled());
+        let binding = credentials
+            .session_binding()
+            .expect("expired STS retains its session binding");
+        assert_eq!(binding.expires_at_unix_seconds(), expires_at);
+        let now = RequestNow::from_unix_seconds(expires_at + 1);
+        assert_eq!(
+            credentials.admit(Some(b"expired-sts-token"), now),
+            Err(rustfs_gateway::CredentialRefusal::SessionExpired)
+        );
+        assert_eq!(
+            credentials.admit(Some(b"wrong-token"), now),
+            Err(rustfs_gateway::CredentialRefusal::SessionTokenMismatch)
+        );
+        assert_eq!(
+            credentials.admit(None, now),
+            Err(rustfs_gateway::CredentialRefusal::SessionCredentialWithoutToken)
+        );
+    }
+
+    /// Negative — disabled, structurally invalid, or non-expired invalid STS credentials, and
+    /// expired service accounts, must still be disabled so the gateway answers `403`.
+    #[tokio::test]
+    async fn credentials_non_expiry_invalid_sts_and_expired_service_account_stay_disabled() {
+        let past = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let future = OffsetDateTime::now_utc() + time::Duration::hours(1);
+
+        let disabled_expired_sts = expect_found(
+            lookup(
+                fake(true, move || {
+                    let mut cred = user("off");
+                    cred.session_token = "sts-token".to_owned();
+                    cred.parent_user = "parent".to_owned();
+                    cred.expiration = Some(past);
+                    found(cred, false)
+                }),
+                ACCESS_KEY,
+            )
+            .await,
+        );
+        assert!(disabled_expired_sts.is_disabled());
+        assert_eq!(
+            disabled_expired_sts.admit(Some(b"sts-token"), RequestNow::from_unix_seconds(past.unix_timestamp() + 1)),
+            Err(rustfs_gateway::CredentialRefusal::Disabled)
+        );
+
+        let invalid_unexpired_sts = expect_found(
+            lookup(
+                fake(true, move || {
+                    let mut cred = user("on");
+                    cred.session_token = "sts-token".to_owned();
+                    cred.parent_user = "parent".to_owned();
+                    cred.expiration = Some(future);
+                    found(cred, false)
+                }),
+                ACCESS_KEY,
+            )
+            .await,
+        );
+        assert!(invalid_unexpired_sts.is_disabled());
+
+        let short_key_expired_sts = expect_found(
+            lookup(
+                fake(true, move || {
+                    let mut cred = user("on");
+                    cred.access_key = "ab".to_owned();
+                    cred.session_token = "sts-token".to_owned();
+                    cred.parent_user = "parent".to_owned();
+                    cred.expiration = Some(past);
+                    found(cred, false)
+                }),
+                "ab",
+            )
+            .await,
+        );
+        assert!(short_key_expired_sts.is_disabled());
+
+        let expired_service_account = expect_found(
+            lookup(
+                fake(true, move || {
+                    let mut cred = user("on");
+                    cred.session_token = "service-account-claims-token".to_owned();
+                    cred.parent_user = "parent".to_owned();
+                    cred.expiration = Some(past);
+                    cred.claims =
+                        Some([(rustfs_credentials::IAM_POLICY_CLAIM_NAME_SA.to_owned(), "inherited-policy".into())].into());
+                    found(cred, false)
+                }),
+                ACCESS_KEY,
+            )
+            .await,
+        );
+        assert!(expired_service_account.is_disabled());
+        assert!(expired_service_account.session_binding().is_none());
     }
 }

@@ -297,6 +297,34 @@
       "alert_contract": "scheduled-validation"
     },
     {
+      "workflow": ".github/workflows/rdma-feature-check.yml",
+      "name": "S3-over-RDMA feature check",
+      "roles": [
+        "pr",
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "pull_request",
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "weekly",
+      "timezone": "UTC",
+      "schedule": [
+        "37 5 * * 1"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 192,
+      "result_owner": "rdma-feature-check.yml",
+      "disposition": "compiles the nixl feature and runs rustfs-nixl unit tests on Linux; the feature is off in every other build",
+      "failure_owner": "workflow",
+      "origin": "added",
+      "alert_contract": "scheduled-validation"
+    },
+    {
       "workflow": ".github/workflows/rustfs-validation-sweep.yml",
       "name": "RustFS Validation Sweep",
       "roles": [
@@ -360,14 +388,15 @@
       "cadence": "nightly",
       "timezone": "UTC",
       "schedule": [
-        "13 1 * * *"
+        "13 1 * * *",
+        "17 16 * * 0"
       ],
       "owner": "@overtrue",
       "policy": "active",
       "monitor": "workflow",
       "max_age_hours": 36,
       "result_owner": "build.yml",
-      "disposition": "Builds artifacts only; public release writes belong to release-publish.yml.",
+      "disposition": "Daily cron builds Linux; Sunday 16:17 UTC builds macOS and Windows. Public release writes belong to release-publish.yml.",
       "failure_owner": "workflow",
       "origin": "baseline",
       "alert_contract": "scheduled-validation"
@@ -493,6 +522,30 @@
       "disposition": "retained independent entry",
       "monitor_reason": "Event-driven or operator-requested work has no periodic freshness obligation.",
       "origin": "baseline"
+    },
+    {
+      "workflow": ".github/workflows/agent-v1-protocol-regression.yml",
+      "name": "Agent v1 protocol regression",
+      "roles": [
+        "pr",
+        "push",
+        "manual"
+      ],
+      "events": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "agent-v1-protocol-regression.yml",
+      "disposition": "validates Agent v1 schemas and fixture integrity",
+      "monitor_reason": "Runs on changes to the Agent v1 contract and on request.",
+      "origin": "added"
     },
     {
       "workflow": ".github/workflows/connect-diagnostic-schedule-acceptance.yml",
@@ -765,6 +818,51 @@
       "origin": "baseline"
     },
     {
+      "workflow": ".github/workflows/dual-stack-nightly.yml",
+      "name": "dual-stack-nightly",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "workflow_dispatch",
+        "schedule"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "13 3 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "dual-stack-nightly.yml",
+      "disposition": "nightly run of the two e2e profiles only ci.yml runs, on the gateway stack, with the JUnit reports retained for 30 days",
+      "failure_owner": "watchdog",
+      "origin": "added"
+    },
+    {
+      "workflow": ".github/workflows/e2e-catalog-fault.yml",
+      "name": "e2e-catalog-fault",
+      "roles": [
+        "manual"
+      ],
+      "events": [
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "e2e-catalog-fault.yml",
+      "disposition": "Runs native Catalog fault scenarios with an identified worker and uploads their evidence on manual dispatch.",
+      "monitor_reason": "Operator-requested fault tests have no periodic freshness obligation.",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/e2e-distributed.yml",
       "name": "e2e-distributed",
       "roles": [
@@ -926,12 +1024,12 @@
       "workflow": ".github/workflows/fuzz.yml",
       "name": "Fuzz",
       "roles": [
-        "pr",
+        "reusable",
         "periodic",
         "manual"
       ],
       "events": [
-        "pull_request",
+        "workflow_call",
         "schedule",
         "workflow_dispatch"
       ],
@@ -952,12 +1050,11 @@
       "alert_contract": "scheduled-validation"
     },
     {
-      "workflow": ".github/workflows/gateway-integration-sync.yml",
-      "name": "Gateway Integration Sync",
+      "workflow": ".github/workflows/gateway-acceptance.yml",
+      "name": "Gateway Acceptance",
       "roles": [
         "periodic",
-        "manual",
-        "maintenance"
+        "manual"
       ],
       "events": [
         "schedule",
@@ -966,17 +1063,16 @@
       "cadence": "nightly",
       "timezone": "UTC",
       "schedule": [
-        "0 2 * * 1-5"
+        "29 3 * * *"
       ],
       "owner": "@overtrue",
       "policy": "active",
       "monitor": "workflow",
       "max_age_hours": 36,
-      "result_owner": "gateway-integration-sync.yml",
-      "disposition": "retained independent entry",
-      "failure_owner": "workflow",
-      "origin": "baseline",
-      "alert_contract": "independent"
+      "result_owner": "gateway-acceptance.yml",
+      "disposition": "gateway conformance corpus (rustfs profile) and client matrix against the candidate on both S3 stacks",
+      "failure_owner": "watchdog",
+      "origin": "added"
     },
     {
       "workflow": ".github/workflows/helm-package.yml",
@@ -1023,7 +1119,7 @@
     },
     {
       "workflow": ".github/workflows/manual-main-packages.yml",
-      "name": "Manual main packages",
+      "name": "Manual Linux packages",
       "roles": [
         "manual"
       ],
@@ -1037,7 +1133,7 @@
       "policy": "active",
       "monitor": "none",
       "result_owner": "manual-main-packages.yml",
-      "disposition": "Packages the origin/main tip as workflow artifacts only. No GitHub Release or download-channel writes.",
+      "disposition": "Packages a git tag, or the origin/main tip when the ref input is empty, as workflow artifacts only. No GitHub Release or download-channel writes.",
       "monitor_reason": "Operator-requested packaging has no periodic freshness obligation.",
       "origin": "manual-main-packages"
     },
@@ -1078,17 +1174,17 @@
         "workflow_dispatch",
         "schedule"
       ],
-      "cadence": "weekly",
+      "cadence": "nightly",
       "timezone": "UTC",
       "schedule": [
-        "41 6 * * 0"
+        "41 6 * * *"
       ],
       "owner": "@overtrue",
       "policy": "active",
       "monitor": "workflow",
-      "max_age_hours": 192,
+      "max_age_hours": 36,
       "result_owner": "mint.yml",
-      "disposition": "retained independent entry",
+      "disposition": "nightly dual-stack mint comparison (pinned reference release vs candidate) with fail-closed diff-table gate",
       "failure_owner": "workflow",
       "origin": "baseline",
       "alert_contract": "scheduled-validation"

@@ -32,7 +32,7 @@ const EVENT_STORE_FORMAT_RETRY: &str = "store_format_retry";
 const EVENT_ECSTORE_INIT_STATUS: &str = "ecstore_init_status";
 const EVENT_STORE_RPC_SECRET_PREFLIGHT_FAILED: &str = "store_rpc_secret_preflight_failed";
 
-fn pool_first_endpoint_is_local(pool: &crate::layout::endpoints::PoolEndpoints) -> bool {
+pub(super) fn pool_first_endpoint_is_local(pool: &crate::layout::endpoints::PoolEndpoints) -> bool {
     pool.endpoints.as_ref().first().is_some_and(|endpoint| endpoint.is_local)
 }
 
@@ -40,7 +40,7 @@ fn startup_pool_drive_counts(endpoint_pools: &EndpointServerPools) -> Vec<usize>
     endpoint_pools.as_ref().iter().map(|pool| pool.drives_per_set).collect()
 }
 
-fn resolve_startup_pool_defaults(endpoint_pools: &EndpointServerPools) -> Result<Vec<usize>> {
+pub(super) fn resolve_startup_pool_defaults(endpoint_pools: &EndpointServerPools) -> Result<Vec<usize>> {
     resolve_startup_pool_defaults_with(endpoint_pools, ECStore::validate_startup_storage_class)
 }
 
@@ -57,7 +57,7 @@ fn resolve_startup_pool_defaults_with(
 /// resolves. Every remote format read would otherwise fail client-side with
 /// "No valid auth token" and startup would retry for minutes before dying with
 /// a misleading "erasure read quorum" error (issues #4939, #5153).
-fn preflight_startup_rpc_secret(endpoint_pools: &EndpointServerPools) -> Result<()> {
+pub(super) fn preflight_startup_rpc_secret(endpoint_pools: &EndpointServerPools) -> Result<()> {
     preflight_startup_rpc_secret_with(endpoint_pools, try_get_rpc_token)
 }
 
@@ -101,14 +101,14 @@ const LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY: Duration = Duration::from_sec
 const REBALANCE_INITIAL_RESUME_DELAY: Duration = Duration::from_secs(10);
 const REBALANCE_RESUME_RETRY_DELAY: Duration = Duration::from_secs(10);
 
-fn should_retry_format_load(err: &Error) -> bool {
+pub(super) fn should_retry_format_load(err: &Error) -> bool {
     !matches!(
         err,
         Error::CorruptedFormat | Error::UnsupportedSnsdExpansion { .. } | Error::PoolTopologyMismatch { .. }
     )
 }
 
-fn format_load_retry_exhausted(err: &Error, retries: u32) -> bool {
+pub(super) fn format_load_retry_exhausted(err: &Error, retries: u32) -> bool {
     retries >= 10 && !matches!(err, Error::ErasureReadQuorum | Error::FirstDiskWait | Error::NotFirstDisk)
 }
 
@@ -235,7 +235,22 @@ async fn persist_pool_meta_for_startup_if_safe<S>(
 where
     S: EcstoreObjectIO,
 {
-    persist_pool_meta_for_startup_guarded(meta, pools, replica_state, write_state, topology_update, elected_writer, None).await
+    let mut retirement = std::pin::pin!(std::future::ready(Ok(())));
+    if write_state.startup_identity_precedes_metadata_write() {
+        complete_pool_meta_for_startup(pools.clone(), write_state, elected_writer, None, retirement.as_mut()).await?;
+    }
+    let committed = persist_pool_meta_for_startup_guarded(
+        meta,
+        pools.clone(),
+        replica_state,
+        write_state,
+        topology_update,
+        elected_writer,
+        None,
+    )
+    .await?;
+    complete_pool_meta_for_startup(pools, write_state, elected_writer, None, retirement.as_mut()).await?;
+    Ok(committed)
 }
 
 async fn persist_pool_meta_for_startup_guarded<S>(
@@ -251,6 +266,11 @@ where
     S: EcstoreObjectIO,
 {
     if !elected_writer {
+        if topology_update {
+            return Err(Error::other(
+                "pool metadata bootstrap pending: waiting for the elected writer to commit the configured topology",
+            ));
+        }
         return Ok(meta.clone());
     }
     let should_write = topology_update || (replica_state.needs_repair && replica_state.repair_write_safe);
@@ -275,12 +295,30 @@ where
             None => save_validated_pool_meta_for_startup(meta, pools.clone(), write_state).await?,
         };
     }
-    if should_write || write_state.identity_requires_repair() {
-        persist_startup_identity_with_guard(pools, write_state, true, writer.as_ref())
+    Ok(committed)
+}
+
+async fn complete_pool_meta_for_startup<S>(
+    pools: Vec<Arc<S>>,
+    write_state: &mut PoolMetaWriteState,
+    elected_writer: bool,
+    writer: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
+    before_identity_commit: impl Future<Output = Result<()>>,
+) -> Result<()>
+where
+    S: EcstoreObjectIO,
+{
+    if elected_writer && write_state.identity_requires_repair() {
+        write_state.ensure_write_safe("store init failed during prepare_pool_meta_identity")?;
+        // A committed predecessor or initial metadata commit makes retirement
+        // recoverable. Every node requires the committed configured topology
+        // and complete initialized identity before publication.
+        before_identity_commit.await?;
+        persist_startup_identity_with_guard(pools, write_state, true, writer)
             .await
             .map_err(|err| Error::other(format!("store init failed during commit_pool_meta_identity: {err}")))?;
     }
-    Ok(committed)
+    write_state.ensure_startup_identity_initialized()
 }
 
 async fn run_local_decommission_watchdog<F, Fut, W, Wait>(rx: CancellationToken, mut reconcile: F, mut wait_for_fleet_proof: W)
@@ -442,8 +480,64 @@ impl ECStore {
 
     /// Validate topology and process storage-class overrides before any disk is opened.
     pub fn validate_startup_storage_class(endpoint_pools: &EndpointServerPools) -> Result<()> {
+        Self::validate_storage_class_with_kvs(endpoint_pools, None).map(|_| ())
+    }
+
+    /// Validate storage-class parity settings against `endpoint_pools`, merging
+    /// persisted `server_config` storage-class KVS with optional candidate overrides.
+    pub fn validate_storage_class_with_kvs(
+        endpoint_pools: &EndpointServerPools,
+        extra_kvs: Option<&KVS>,
+    ) -> Result<storageclass::Config> {
         let drive_counts = startup_pool_drive_counts(endpoint_pools);
-        storageclass::lookup_config_for_pools(&KVS::new(), &drive_counts).map(|_| ())
+        let mut merged = runtime_sources::server_config()
+            .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
+            .unwrap_or_default();
+        if let Some(extra) = extra_kvs {
+            for kv in &extra.0 {
+                merged.insert(kv.key.clone(), kv.value.clone());
+            }
+        }
+        storageclass::lookup_config_for_pools(&merged, &drive_counts)
+    }
+
+    /// Validate storage-class parity settings against `endpoint_pools`, applying
+    /// optional staged `STANDARD` and `RRS` overrides from a candidate env file.
+    pub fn validate_storage_class_with_overrides(
+        endpoint_pools: &EndpointServerPools,
+        standard_override: Option<&str>,
+        rrs_override: Option<&str>,
+    ) -> Result<()> {
+        let drive_counts = startup_pool_drive_counts(endpoint_pools);
+        let merged = runtime_sources::server_config()
+            .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
+            .unwrap_or_default();
+        storageclass::lookup_config_for_pools_with_overrides(
+            &merged,
+            &drive_counts,
+            standard_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            rrs_override.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+        )
+        .map(|_| ())
+    }
+
+    /// Whether this `ECStore` generation has been superseded by a newer live
+    /// topology hot-reload generation on the same [`InstanceContext`].
+    pub fn is_retired(&self) -> bool {
+        let active = self.ctx.active_store_ptr();
+        active != 0 && active != std::ptr::from_ref(self) as usize
+    }
+
+    pub(crate) fn ensure_not_retired(&self) -> Result<()> {
+        if self.is_retired() {
+            return Err(Error::other(
+                "storage topology generation has been hot-reloaded; retry against active store",
+            ));
+        }
+        Ok(())
     }
 
     #[allow(clippy::new_ret_no_self)]
@@ -613,8 +707,8 @@ impl ECStore {
                     }
                 }
             }?;
-            // First-hand authority for this pool only: `Fresh` when this process
-            // formatted it, `LegacyAdoption` when it verified the migration, and
+            // Creator authority for this pool only: `Fresh` when this process
+            // formatted it or resumed its durable plan, `LegacyAdoption` for migration, and
             // `None` when it merely read a format another node created.
             pool_meta_bootstrap_authorities.push(loaded_format.pool_meta_bootstrap_authority);
             let fm = loaded_format.format;
@@ -652,6 +746,11 @@ impl ECStore {
         if !instance_ctx.is_dist_erasure().await {
             runtime_sources::record_local_disks(&instance_ctx, local_disks).await;
         }
+        // Populate the local disk-ID lookup map now that all pools have loaded or
+        // created their `format.json`, so standby joining nodes immediately accept
+        // disk-ID-addressed RPCs without missing-disk races during hot-reload.
+        crate::store::peer::prewarm_local_disk_id_map_with_instance_ctx(&instance_ctx).await;
+        instance_ctx.mark_startup_formats_ready();
 
         let deployment_id = deployment_id.ok_or_else(|| Error::other("store init failed: deployment id is not initialized"))?;
         let peer_sys = S3PeerSys::new_with_instance_ctx(&endpoint_pools, instance_ctx.clone());
@@ -688,14 +787,62 @@ impl ECStore {
         if instance_ctx.deployment_id().is_none() {
             instance_ctx.set_deployment_id(deployment_id);
         }
+        instance_ctx.set_live_store(&ec);
 
         let wait_sec = 5;
+        let join_wait_timeout = Duration::from_secs(rustfs_utils::get_env_u64("RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS", 1800));
+        let join_wait_started = tokio::time::Instant::now();
         let mut exit_count = 0;
+        let mut standby_iters = 0_u64;
         loop {
             if let Err(err) = ec.init(ctx.clone()).await {
+                let bootstrap_pending = err.to_string().contains("pool metadata bootstrap pending");
+                if bootstrap_pending && join_wait_started.elapsed() < join_wait_timeout {
+                    let standby_poll = Duration::from_secs(2);
+                    if standby_iters == 0 {
+                        info!(
+                            event = EVENT_ECSTORE_INIT_STATUS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            stage = "pool_join_standby",
+                            retry_delay_ms = standby_poll.as_millis() as u64,
+                            "Waiting in standby for elected pool writer to commit hot-reloaded topology"
+                        );
+                    } else if standby_iters.is_multiple_of(15) {
+                        debug!(
+                            event = EVENT_ECSTORE_INIT_STATUS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            stage = "pool_join_standby",
+                            standby_iters,
+                            elapsed_secs = join_wait_started.elapsed().as_secs(),
+                            "Still waiting in standby for elected pool writer to commit hot-reloaded topology"
+                        );
+                    }
+                    standby_iters = standby_iters.saturating_add(1);
+                    select! {
+                        _ = ctx.cancelled() => {
+                            return Err(Error::other(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "storage initialization cancelled while awaiting pool topology commit",
+                            )));
+                        }
+                        _ = instance_ctx.wait_pool_join_wakeup() => {}
+                        _ = sleep(standby_poll) => {}
+                    }
+                    continue;
+                }
                 error!("init err: {}", err);
                 error!("retry after  {} second", wait_sec);
-                sleep(Duration::from_secs(wait_sec)).await;
+                select! {
+                    _ = ctx.cancelled() => {
+                        return Err(Error::other(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "storage initialization cancelled",
+                        )));
+                    }
+                    _ = sleep(Duration::from_secs(wait_sec)) => {}
+                }
 
                 if exit_count > 10 {
                     return Err(Error::other("store init failed: init retry budget exhausted"));
@@ -714,18 +861,60 @@ impl ECStore {
         Ok(ec)
     }
 
-    #[instrument(level = "debug", skip(self, rx))]
-    pub async fn init(self: &Arc<Self>, rx: CancellationToken) -> Result<()> {
-        runtime_sources::ensure_boot_time().await;
-
+    pub(super) async fn init_pool_metadata_for_startup(self: &Arc<Self>) -> Result<(PoolMeta, PoolMetaReplicaState)> {
         let should_persist_pool_meta = self
             .pools
             .first()
             .is_some_and(|pool| pool_first_endpoint_is_local(&pool.endpoints));
-        // Lock order is save gate -> distributed metadata writer, matching
+        // Lock order is save gate -> distributed metadata fence, matching
         // runtime mutations. RPC locks are available before ECStore publication
         // and do not depend on the later fleet proof.
         let mut startup_write_state = self.pool_meta_save_gate.write().await;
+        #[cfg(feature = "e2e-test-hooks")]
+        let startup_attempt = uuid::Uuid::new_v4();
+        // A committed snapshot needs only a shared namespace fence. A writer
+        // transition releases this reader and re-reads every observation below
+        // under the existing exclusive fence before applying side effects.
+        if !startup_write_state.bootstrap_identity_proven() && startup_write_state.attested_pool_indices().is_empty() {
+            let pool = self
+                .pools
+                .first()
+                .ok_or_else(|| Error::other("startup has no storage pools"))?;
+            let lock = pool.new_ns_lock(crate::disk::RUSTFS_META_BUCKET, "pool.bin").await?;
+            let reader = lock.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
+            let load = load_pool_meta_for_startup(self.pools.clone(), &mut startup_write_state);
+            #[cfg(feature = "e2e-test-hooks")]
+            let load = crate::core::pools::startup_cas_test_scope(startup_attempt, "load", &self.pools, load);
+            match load.await {
+                Ok((meta, replicas)) => {
+                    let topology_update = meta.validate(self.pools.clone())?;
+                    let requires_writer = should_persist_pool_meta
+                        && (topology_update
+                            || (replicas.needs_repair && replicas.repair_write_safe)
+                            || startup_write_state.identity_requires_repair());
+                    if !topology_update && !requires_writer {
+                        startup_write_state.ensure_startup_identity_initialized()?;
+                        #[cfg(feature = "e2e-test-hooks")]
+                        crate::core::pools::startup_cas_test_observe(serde_json::json!({
+                            "kind": "startup-classifier", "attempt": startup_attempt,
+                            "elected_writer": should_persist_pool_meta,
+                            "needs_repair": replicas.needs_repair,
+                            "repair_write_safe": replicas.repair_write_safe,
+                            "topology_update": topology_update,
+                        }));
+                        self.install_startup_pool_metadata(&meta, Some(&reader)).await?;
+                        return Ok((meta, replicas));
+                    }
+                }
+                Err(err)
+                    if should_persist_pool_meta
+                        && err
+                            .pool_metadata_failure()
+                            .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable) => {}
+                Err(err) => return Err(err),
+            }
+            drop(reader);
+        }
         let startup_pool_meta_guard = if should_persist_pool_meta {
             let pool = self
                 .pools
@@ -786,7 +975,6 @@ impl ECStore {
             "repair_write_safe": pool_meta_replica_state.repair_write_safe,
             "topology_update": update,
         }));
-        let endpoints = runtime_sources::endpoint_pools_or_default();
 
         let mut installed_pool_meta = if update {
             PoolMeta::new(&self.pools, &meta)?
@@ -797,32 +985,79 @@ impl ECStore {
         // distributed startup can race on the same lock and replay the prior init bug.
         {
             let write_state = &mut *startup_write_state;
-            let persist = persist_pool_meta_for_startup_guarded(
-                &installed_pool_meta,
-                self.pools.clone(),
-                pool_meta_replica_state,
-                write_state,
-                update,
-                should_persist_pool_meta,
-                startup_pool_meta_guard.clone(),
-            );
+            let persist = async {
+                let mut retirement = std::pin::pin!(async {
+                    for pool in &self.pools {
+                        let mut disks = Vec::with_capacity(pool.set_count * pool.set_drive_count);
+                        for set in &pool.disk_set {
+                            disks.extend(set.disk_inventory().await);
+                        }
+                        super::format_bootstrap::retire_format_bootstrap_authority(&disks).await?;
+                    }
+                    Ok(())
+                });
+                if write_state.startup_identity_precedes_metadata_write() {
+                    complete_pool_meta_for_startup(
+                        self.pools.clone(),
+                        write_state,
+                        should_persist_pool_meta,
+                        startup_pool_meta_guard.as_ref(),
+                        retirement.as_mut(),
+                    )
+                    .await?;
+                }
+                let committed = persist_pool_meta_for_startup_guarded(
+                    &installed_pool_meta,
+                    self.pools.clone(),
+                    pool_meta_replica_state,
+                    write_state,
+                    update,
+                    should_persist_pool_meta,
+                    startup_pool_meta_guard.clone(),
+                )
+                .await?;
+                complete_pool_meta_for_startup(
+                    self.pools.clone(),
+                    write_state,
+                    should_persist_pool_meta,
+                    startup_pool_meta_guard.as_ref(),
+                    retirement.as_mut(),
+                )
+                .await?;
+                Ok::<_, Error>(committed)
+            };
             #[cfg(feature = "e2e-test-hooks")]
             let persist = crate::core::pools::startup_cas_test_scope(startup_attempt, "persist", &self.pools, persist);
             installed_pool_meta = persist.await?;
         }
 
-        if startup_pool_meta_guard
-            .as_ref()
-            .is_some_and(|guard| guard.is_lock_lost() || guard.is_released())
-        {
-            return Err(Error::other("startup pool metadata writer fence was lost before publication"));
-        }
-        {
-            let mut pool_meta = self.pool_meta.write().await;
-            *pool_meta = installed_pool_meta.clone();
-        }
+        self.install_startup_pool_metadata(&installed_pool_meta, startup_pool_meta_guard.as_deref())
+            .await?;
         drop(startup_pool_meta_guard);
         drop(startup_write_state);
+
+        Ok((installed_pool_meta, pool_meta_replica_state))
+    }
+
+    async fn install_startup_pool_metadata(
+        &self,
+        metadata: &PoolMeta,
+        fence: Option<&rustfs_lock::NamespaceLockGuard>,
+    ) -> Result<()> {
+        let mut pool_meta = self.pool_meta.write().await;
+        if fence.is_some_and(|guard| guard.is_lock_lost() || guard.is_released()) {
+            return Err(Error::other("startup pool metadata fence was lost before publication"));
+        }
+        *pool_meta = metadata.clone();
+        Ok(())
+    }
+
+    #[instrument(level = "debug", skip(self, rx))]
+    pub async fn init(self: &Arc<Self>, rx: CancellationToken) -> Result<()> {
+        runtime_sources::ensure_boot_time().await;
+
+        let (installed_pool_meta, pool_meta_replica_state) = self.init_pool_metadata_for_startup().await?;
+        let endpoints = runtime_sources::endpoint_pools_or_default();
 
         resolve_store_init_stage_result(self.load_rebalance_meta().await, "load_rebalance_meta")?;
         let rebalance_resume_required = {
@@ -898,7 +1133,6 @@ impl ECStore {
         }
 
         let local_pool_indices = local_decommission_queue_prefix(&endpoints, &pool_indices)?;
-        let has_local_decommission_leadership = endpoints.as_ref().iter().any(pool_first_endpoint_is_local);
         let pool_meta_write_safe = self
             .ensure_pool_meta_side_effects_safe("decommission resume blocked while pool metadata requires recovery")
             .await
@@ -914,14 +1148,47 @@ impl ECStore {
                 "Decommission watchdog waiting for pool metadata recovery"
             );
         }
+        let gen_rx = self.spawn_generation_background_workers(&endpoints, &rx);
+
+        runtime_sources::init_bucket_monitor_for_current_endpoints();
+        crate::bucket::bucket_target_sys::BucketTargetSys::get().start_heartbeat();
+
+        init_background_expiry(self.clone()).await;
+        crate::bucket::lifecycle::bucket_lifecycle_ops::init_background_stale_multipart_upload_cleanup(self.clone());
+
+        TransitionState::init(self.clone()).await;
+        crate::services::tier::tier::try_migrate_tiering_config(self.clone()).await;
+
+        if let Err(err) = runtime_sources::init_tier_config_mgr(self.clone()).await {
+            info!("TierConfigMgr init error: {}", err);
+        }
+
+        if rebalance_auto_start_deferred {
+            let store = self.clone();
+            tokio::spawn(resume_rebalance_after_init(store, gen_rx));
+        }
+
+        Ok(())
+    }
+
+    /// Rotate the per-generation worker cancellation token (cancelling any retired
+    /// generation's loops) and spawn generation-bound supervisors (`decommission`
+    /// watchdog, `pool.bin` transaction recovery, and `delete_recovery`) onto `self`.
+    pub(super) fn spawn_generation_background_workers(
+        self: &Arc<Self>,
+        endpoints: &EndpointServerPools,
+        parent_rx: &CancellationToken,
+    ) -> CancellationToken {
+        let gen_rx = self.ctx.rotate_generation_cancel(parent_rx);
+        let has_local_decommission_leadership = endpoints.as_ref().iter().any(pool_first_endpoint_is_local);
         if has_local_decommission_leadership {
             // The watchdog checks recovery safety and retries transient failures.
             // Resume persisted work without an unconditional cold-start delay.
-            tokio::spawn(supervise_local_decommission_after_init(self.clone(), rx.clone()));
+            tokio::spawn(supervise_local_decommission_after_init(self.clone(), gen_rx.clone()));
         }
 
         let recovery_store = self.clone();
-        let recovery_rx = rx.clone();
+        let recovery_rx = gen_rx.clone();
         tokio::spawn(async move {
             let mut delay = std::time::Duration::from_secs(5);
             loop {
@@ -947,27 +1214,8 @@ impl ECStore {
             }
         });
 
-        super::delete_recovery_runtime::start_delete_recovery(self.clone(), rx.clone());
-
-        runtime_sources::init_bucket_monitor_for_current_endpoints();
-        crate::bucket::bucket_target_sys::BucketTargetSys::get().start_heartbeat();
-
-        init_background_expiry(self.clone()).await;
-        crate::bucket::lifecycle::bucket_lifecycle_ops::init_background_stale_multipart_upload_cleanup(self.clone());
-
-        TransitionState::init(self.clone()).await;
-        crate::services::tier::tier::try_migrate_tiering_config(self.clone()).await;
-
-        if let Err(err) = runtime_sources::init_tier_config_mgr(self.clone()).await {
-            info!("TierConfigMgr init error: {}", err);
-        }
-
-        if rebalance_auto_start_deferred {
-            let store = self.clone();
-            tokio::spawn(resume_rebalance_after_init(store, rx));
-        }
-
-        Ok(())
+        super::delete_recovery_runtime::start_delete_recovery(self.clone(), gen_rx.clone());
+        gen_rx
     }
 
     pub fn init_local_disks() {}
@@ -988,11 +1236,12 @@ mod tests {
     include!("init/multipart_copy_heal_tests.rs");
     use super::{
         LOCAL_DECOMMISSION_RESUME_RETRY_DELAY, LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY, PoolMetaWriteState,
-        establish_pool_meta_bootstrap_identity_if_proven, load_pool_meta_for_startup, local_decommission_watchdog_retry_delay,
-        persist_pool_meta_for_startup_if_safe, pool_first_endpoint_is_local, pool_meta_has_active_decommission,
-        preflight_startup_rpc_secret_with, resolve_startup_pool_defaults_with, resolve_store_init_stage_result,
-        run_local_decommission_watchdog, save_validated_pool_meta_for_startup, should_auto_start_rebalance_after_init,
-        should_defer_rebalance_auto_start, should_retry_format_load, wait_for_local_decommission_resume_delay,
+        complete_pool_meta_for_startup, establish_pool_meta_bootstrap_identity_if_proven, load_pool_meta_for_startup,
+        local_decommission_watchdog_retry_delay, persist_pool_meta_for_startup_guarded, persist_pool_meta_for_startup_if_safe,
+        pool_first_endpoint_is_local, pool_meta_has_active_decommission, preflight_startup_rpc_secret_with,
+        resolve_startup_pool_defaults_with, resolve_store_init_stage_result, run_local_decommission_watchdog,
+        save_validated_pool_meta_for_startup, should_auto_start_rebalance_after_init, should_defer_rebalance_auto_start,
+        should_retry_format_load, wait_for_local_decommission_resume_delay,
     };
     use crate::bucket::metadata::BUCKET_LIFECYCLE_CONFIG;
     use crate::core::pools::PoolMetaBootstrapAuthority;
@@ -1570,6 +1819,184 @@ mod tests {
             .await
             .expect_err("wiping pool metadata after the crash must require recovery");
         assert!(err.to_string().contains("initialized cluster identity exists"));
+        restarted
+            .ensure_write_safe("metadata erased after failed identity repair")
+            .expect_err("metadata loss cannot recreate creator authority");
+    }
+
+    #[tokio::test]
+    async fn test_startup_identity_publication_waits_for_bootstrap_retirement() {
+        let deployment_id = Uuid::new_v4();
+        let storage = Arc::new(StartupPoolMetaStorage::new(Vec::new()));
+        let pools = vec![storage.clone()];
+        let mut state = PoolMetaWriteState::for_startup(deployment_id, true);
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut state, true)
+            .await
+            .expect("persist initial pending identity");
+        let (_, replicas) = load_pool_meta_for_startup(pools.clone(), &mut state)
+            .await
+            .expect("load fresh bootstrap state");
+        persist_pool_meta_for_startup_guarded(&init_test_pool_meta(None), pools.clone(), replicas, &mut state, true, true, None)
+            .await
+            .expect("commit initial pool metadata before consuming creator authority");
+        let identity_writes = storage.identity_write_attempts.load(Ordering::SeqCst);
+
+        complete_pool_meta_for_startup(pools.clone(), &mut state, true, None, async {
+            let objects = storage.objects.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let metadata = objects
+                .get(POOL_META_NAME)
+                .expect("committed metadata must precede retirement");
+            assert_eq!(
+                pool_meta_v3_commit_state_for_test(metadata.0.clone()).expect("decode committed metadata"),
+                (1, true)
+            );
+            let identity = objects
+                .get(POOL_META_IDENTITY_NAME)
+                .expect("pending identity must remain available");
+            assert!(
+                !pool_meta_identity_initialized_for_test(&identity.0).expect("decode pending identity"),
+                "initialized publication must follow durable retirement"
+            );
+            Err(Error::Timeout)
+        })
+        .await
+        .expect_err("failed retirement must prevent initialized identity publication");
+        assert_eq!(storage.identity_write_attempts.load(Ordering::SeqCst), identity_writes);
+        state
+            .ensure_startup_identity_initialized()
+            .expect_err("a failed retirement must keep startup unpublished");
+
+        // Restarting after retirement failed reuses the committed metadata,
+        // without requiring the formatter's process-local bootstrap proof.
+        let mut restarted = PoolMetaWriteState::for_startup(deployment_id, false);
+        load_pool_meta_for_startup(pools.clone(), &mut restarted)
+            .await
+            .expect("committed metadata authorizes the retry");
+        complete_pool_meta_for_startup(pools, &mut restarted, true, None, std::future::ready(Ok(())))
+            .await
+            .expect("successful retirement permits initialized identity publication");
+        assert!(storage.identity_write_attempts.load(Ordering::SeqCst) > identity_writes);
+        restarted
+            .ensure_startup_identity_initialized()
+            .expect("completed initialization permits startup");
+    }
+
+    #[tokio::test]
+    async fn test_startup_followers_wait_for_initialized_identity_on_every_pool() {
+        let deployment_id = Uuid::new_v4();
+        let initialized = initialized_pool_meta_identity_for_test(deployment_id, 1).expect("encode initialized identity");
+        let pending = pending_pool_meta_identity_for_test(deployment_id, 1, Uuid::new_v4()).expect("encode pending identity");
+        for incomplete in [None, Some(pending), Some(vec![0, 1, 2])] {
+            let payload = startup_pool_meta_payload(&init_test_pool_meta(None));
+            let first = Arc::new(StartupPoolMetaStorage::new(payload.clone()));
+            let second = Arc::new(StartupPoolMetaStorage::new(payload));
+            first
+                .objects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(POOL_META_IDENTITY_NAME.to_owned(), (initialized.clone(), "identity-0".to_owned()));
+            if let Some(identity) = incomplete {
+                second
+                    .objects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(POOL_META_IDENTITY_NAME.to_owned(), (identity, "identity-1".to_owned()));
+            }
+            let pools = vec![first.clone(), second.clone()];
+            let mut state = PoolMetaWriteState::for_startup(deployment_id, false);
+            load_pool_meta_for_startup(pools.clone(), &mut state)
+                .await
+                .expect("a readable committed snapshot can await identity convergence");
+            complete_pool_meta_for_startup(pools.clone(), &mut state, false, None, async {
+                panic!("a follower must never execute intent retirement")
+            })
+            .await
+            .expect_err("an initialized replica cannot hide another pool's incomplete identity");
+            state
+                .ensure_write_safe("follower bootstrap retry")
+                .expect("waiting must remain retryable");
+
+            second
+                .objects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(POOL_META_IDENTITY_NAME.to_owned(), (initialized.clone(), "identity-1-ready".to_owned()));
+            load_pool_meta_for_startup(pools.clone(), &mut state)
+                .await
+                .expect("observe initialized identity on every pool");
+            for elected_writer in [false, true] {
+                complete_pool_meta_for_startup(pools.clone(), &mut state, elected_writer, None, async {
+                    panic!("established startup must perform no intent retirement I/O")
+                })
+                .await
+                .expect("complete initialized identity permits read-only startup");
+            }
+            assert_eq!(first.identity_write_attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(second.identity_write_attempts.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_startup_expansion_retires_before_identity_repair_and_waits_for_topology_commit() {
+        let deployment_id = Uuid::new_v4();
+        let first = Arc::new(StartupPoolMetaStorage::new(startup_pool_meta_payload(&init_test_pool_meta_with_pools(1))));
+        let second = Arc::new(StartupPoolMetaStorage::new(Vec::new()));
+        inject_startup_object(
+            &first,
+            POOL_META_IDENTITY_NAME,
+            initialized_pool_meta_identity_for_test(deployment_id, 1).expect("encode predecessor identity"),
+        );
+        let pools = vec![first.clone(), second.clone()];
+        let mut state = PoolMetaWriteState::for_startup(deployment_id, false);
+        let (_, replicas) = load_pool_meta_for_startup(pools.clone(), &mut state)
+            .await
+            .expect("load committed predecessor with a new pool");
+        assert!(state.startup_identity_precedes_metadata_write());
+
+        complete_pool_meta_for_startup(pools.clone(), &mut state, true, None, async { Err(Error::Timeout) })
+            .await
+            .expect_err("failed retirement must stop identity repair before expansion");
+        for pool in &pools {
+            assert_eq!(pool.identity_write_attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(pool.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+        }
+        complete_pool_meta_for_startup(pools.clone(), &mut state, true, None, async {
+            assert!(startup_object(&second, POOL_META_IDENTITY_NAME).is_none());
+            assert!(startup_object(&first, POOL_META_NAME).is_some());
+            assert!(startup_object(&second, POOL_META_NAME).is_none());
+            Ok(())
+        })
+        .await
+        .expect("retirement authorizes repairing initialized identities from the predecessor");
+        state
+            .ensure_startup_identity_initialized()
+            .expect("every pool identity is repaired before native metadata publication");
+        let expanded = init_test_pool_meta_with_pools(2);
+        let identity_writes = pools
+            .iter()
+            .map(|pool| pool.identity_write_attempts.load(Ordering::SeqCst))
+            .collect::<Vec<_>>();
+        let error = persist_pool_meta_for_startup_guarded(&expanded, pools.clone(), replicas, &mut state, true, false, None)
+            .await
+            .expect_err("a follower cannot publish locally computed expanded topology");
+        assert!(error.to_string().contains("commit the configured topology"));
+        for (pool, identity_writes) in pools.iter().zip(identity_writes) {
+            assert_eq!(pool.identity_write_attempts.load(Ordering::SeqCst), identity_writes);
+            assert_eq!(pool.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+        }
+        state
+            .ensure_write_safe("waiting for topology commit")
+            .expect("a follower retry must stay writable");
+
+        let committed = persist_pool_meta_for_startup_guarded(&expanded, pools.clone(), replicas, &mut state, true, true, None)
+            .await
+            .expect("the elected writer can commit expansion after identity repair");
+        assert_eq!(committed.pools.len(), 2);
+        complete_pool_meta_for_startup(pools, &mut state, true, None, async {
+            panic!("the completed preflight retirement must not run twice")
+        })
+        .await
+        .expect("completed expansion remains initialized");
     }
 
     #[tokio::test]
@@ -1788,6 +2215,147 @@ mod tests {
         node1
             .ensure_write_safe("converged non-elected creator")
             .expect("no latch remains after convergence");
+    }
+
+    #[tokio::test]
+    async fn test_single_pool_non_elected_follower_converges_without_latching_write_gate() {
+        let deployment_id = Uuid::new_v4();
+        let pool0 = Arc::new(StartupPoolMetaStorage::new(Vec::new()));
+        let pools = vec![pool0.clone()];
+        let mut elected = PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(
+            deployment_id,
+            vec![PoolMetaBootstrapAuthority::Fresh],
+            true,
+        );
+        let mut follower = PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(
+            deployment_id,
+            vec![PoolMetaBootstrapAuthority::None],
+            false,
+        );
+        assert!(!follower.bootstrap_identity_proven());
+
+        // Stage 1: before the elected writer mints a pending identity, the
+        // non-elected follower waits without writing or latching write_blocked.
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut follower, false)
+            .await
+            .expect("single-pool follower writes no identity before bootstrap");
+        let err = load_pool_meta_for_startup(pools.clone(), &mut follower)
+            .await
+            .expect_err("follower waits for elected writer to establish cluster identity");
+        assert!(
+            err.to_string()
+                .contains("waiting for the elected writer to establish the cluster identity"),
+            "{err}"
+        );
+        follower
+            .ensure_write_safe("single-pool follower before identity")
+            .expect("waiting for initial identity must not latch the write gate");
+        assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+
+        // Stage 2: elected writer mints the nonce-bound pending identity, but
+        // has not yet published pool.bin; follower still waits unlatched.
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut elected, true)
+            .await
+            .expect("elected writer mints single-pool pending identity");
+        let minted_writes = pool0.identity_write_attempts.load(Ordering::SeqCst);
+        assert_eq!(minted_writes, 1);
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut follower, false)
+            .await
+            .expect("single-pool follower does not overwrite pending identity");
+        assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), minted_writes);
+        let err = load_pool_meta_for_startup(pools.clone(), &mut follower)
+            .await
+            .expect_err("follower waits for elected writer to publish pool.bin");
+        assert!(
+            err.to_string()
+                .contains("waiting for the elected writer to publish the initial pool.bin"),
+            "{err}"
+        );
+        follower
+            .ensure_write_safe("single-pool follower during pending identity")
+            .expect("waiting for initial pool.bin must not latch the write gate");
+        assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+
+        // Stage 3: elected writer commits V3 pool.bin and initialized identity;
+        // the same follower converges to write-ready with zero writes.
+        let (_, replica_state) = load_pool_meta_for_startup(pools.clone(), &mut elected)
+            .await
+            .expect("elected writer loads proven single-pool bootstrap");
+        persist_pool_meta_for_startup_if_safe(&init_test_pool_meta(None), pools.clone(), replica_state, &mut elected, true, true)
+            .await
+            .expect("elected writer commits V3 pool.bin and initialized identity");
+        let committed_identity_writes = pool0.identity_write_attempts.load(Ordering::SeqCst);
+        let committed_meta_writes = pool0.pool_meta_write_attempts.load(Ordering::SeqCst);
+
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut follower, false)
+            .await
+            .expect("converged follower leaves initialized identity untouched");
+        load_pool_meta_for_startup(pools.clone(), &mut follower)
+            .await
+            .expect("published pool.bin admits single-pool follower");
+        complete_pool_meta_for_startup(pools, &mut follower, false, None, async {
+            panic!("converged follower must never execute intent retirement")
+        })
+        .await
+        .expect("converged single-pool follower completes startup read-only");
+        follower
+            .ensure_write_safe("converged single-pool follower")
+            .expect("converged follower remains write-ready");
+        assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), committed_identity_writes);
+        assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), committed_meta_writes);
+    }
+
+    #[tokio::test]
+    async fn test_single_pool_non_elected_follower_escalates_hard_faults_to_latched_recovery() {
+        let deployment_id = Uuid::new_v4();
+        let initialized = initialized_pool_meta_identity_for_test(deployment_id, 1).expect("encode initialized identity");
+        let mut corrupt = pending_pool_meta_identity_for_test(deployment_id, 1, Uuid::new_v4()).expect("encode pending identity");
+        corrupt.truncate(4);
+        corrupt.extend_from_slice(b"corrupt single-pool identity");
+
+        for (label, bad_identity, expected_msg) in [
+            (
+                "initialized_missing_pool_meta",
+                initialized.clone(),
+                "initialized cluster identity exists",
+            ),
+            ("corrupt_identity_missing_pool_meta", corrupt, "corrupt"),
+        ] {
+            let pool0 = Arc::new(StartupPoolMetaStorage::new(Vec::new()));
+            inject_startup_object(&pool0, POOL_META_IDENTITY_NAME, bad_identity);
+            let pools = vec![pool0.clone()];
+            let mut follower = PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(
+                deployment_id,
+                vec![PoolMetaBootstrapAuthority::None],
+                false,
+            );
+
+            let err = load_pool_meta_for_startup(pools.clone(), &mut follower)
+                .await
+                .expect_err("hard fault on single-pool follower must fail closed");
+            assert!(error_chain_text(&err).contains(expected_msg), "case={label} err={err}");
+            let latch = follower
+                .ensure_write_safe("single-pool follower hard fault")
+                .expect_err("hard fault must latch the write gate");
+            assert_eq!(
+                latch.pool_metadata_failure().expect("typed recovery latch").kind,
+                crate::error::PoolMetadataFailure::RecoveryRequired,
+                "case={label} latch={latch}"
+            );
+
+            // A later healthy snapshot must not silently clear the recovery latch.
+            inject_startup_object(&pool0, POOL_META_IDENTITY_NAME, initialized.clone());
+            inject_startup_object(&pool0, POOL_META_NAME, startup_pool_meta_payload(&init_test_pool_meta(None)));
+            load_pool_meta_for_startup(pools, &mut follower)
+                .await
+                .expect("repaired snapshot remains readable for diagnostics");
+            follower
+                .ensure_write_safe("single-pool follower after later healthy replica")
+                .expect_err("recovery latch must remain active after hard fault");
+            assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
@@ -3480,6 +4048,211 @@ mod tests {
         set_decommission_capacity_info_overrides_for_test(store.id, (0..128).map(|_| snapshot.clone()).collect());
 
         (instance_ctx, store, shutdown)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn committed_startup_pool_metadata_uses_shared_fence_without_disk_writes() {
+        use crate::disk::{FORMAT_CONFIG_FILE, RUSTFS_META_BUCKET};
+        use crate::storage_api_contracts::namespace::NamespaceLocking;
+
+        for reopen in [false, true] {
+            let directory = tempfile::tempdir().expect("create committed metadata deployment");
+            let (_, seeded, seed_shutdown) =
+                without_storage_class_env(build_isolated_test_store(directory.path(), "startup-read-fence", &[4])).await;
+            let (store, shutdown) = if reopen {
+                seed_shutdown.cancel();
+                drop(seeded);
+                let (_, reopened, shutdown) =
+                    without_storage_class_env(build_isolated_test_store(directory.path(), "startup-read-fence", &[4])).await;
+                (reopened, shutdown)
+            } else {
+                (seeded, seed_shutdown)
+            };
+            let disks = store.pools[0].disk_set[0].disk_inventory().await;
+            let snapshot = || {
+                let mut files = std::collections::BTreeMap::new();
+                for (index, slot) in disks.iter().enumerate() {
+                    let disk = slot.as_ref().expect("committed drive handle");
+                    for object in [POOL_META_NAME, POOL_META_IDENTITY_NAME, FORMAT_CONFIG_FILE] {
+                        let root = disk.path().join(RUSTFS_META_BUCKET).join(object);
+                        assert!(root.exists(), "committed authority must be present: {root:?}");
+                        let mut pending = vec![root];
+                        while let Some(path) = pending.pop() {
+                            let metadata = std::fs::symlink_metadata(&path).expect("inspect authority file type");
+                            assert!(!metadata.file_type().is_symlink(), "authority fixture must not follow symlinks");
+                            if metadata.is_dir() {
+                                for entry in std::fs::read_dir(&path).expect("inspect authority object directory") {
+                                    pending.push(entry.expect("authority directory entry").path());
+                                }
+                            } else {
+                                assert!(metadata.is_file(), "authority fixture must contain regular files");
+                                let contents = std::fs::read(&path).expect("read physical authority bytes");
+                                let relative = path
+                                    .strip_prefix(disk.path())
+                                    .expect("authority stays under fixture drive")
+                                    .to_path_buf();
+                                files.insert((index, relative), contents);
+                            }
+                        }
+                    }
+                }
+                files
+            };
+            let before = snapshot();
+            let lock = store.pools[0]
+                .new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME)
+                .await
+                .expect("metadata namespace lock");
+            let mut reader = lock
+                .get_read_lock(Duration::from_secs(1))
+                .await
+                .expect("hold a competing metadata reader");
+            let (metadata, replicas) = tokio::time::timeout(Duration::from_secs(2), store.init_pool_metadata_for_startup())
+                .await
+                .expect("committed startup must not wait for an exclusive lock")
+                .expect("committed startup metadata is readable under a shared fence");
+            assert_eq!(metadata.pools[0].cmd_line, "startup-read-fence-pool-0");
+            assert!(!replicas.needs_repair);
+            assert!(!reader.is_lock_lost());
+            let after = snapshot();
+            assert_eq!(
+                after, before,
+                "shared startup observation cannot mutate metadata, identity, or format authority"
+            );
+            assert!(reader.release(), "release the snapshot's shared fence");
+            let mut invalid = metadata.clone();
+            invalid.pools[0].cmd_line = "must-not-be-published".to_string();
+            store
+                .install_startup_pool_metadata(&invalid, Some(&reader))
+                .await
+                .expect_err("a released fence cannot publish startup metadata");
+            assert_eq!(store.pool_meta.read().await.pools[0].cmd_line, metadata.pools[0].cmd_line);
+            drop(reader);
+            shutdown.cancel();
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn interrupted_format_bootstrap_recovers_two_pools_through_store_init() {
+        use crate::disk::{DiskAPI, DiskOption, FORMAT_CONFIG_FILE, RUSTFS_META_BUCKET};
+        use crate::store::init_format;
+        let directory = tempfile::tempdir().expect("create interrupted-bootstrap deployment");
+        let deployment_id = Uuid::new_v4();
+        let mut plans = Vec::new();
+        for pool_index in 0..2 {
+            let mut endpoints = Vec::new();
+            for index in 0..4 {
+                let path = directory.path().join(format!("pool{pool_index}/set0/disk{index}"));
+                tokio::fs::create_dir_all(&path).await.expect("create bootstrap disk");
+                let mut endpoint = Endpoint::try_from(path.to_str().expect("UTF-8 path")).expect("disk endpoint");
+                endpoint.set_pool_index(pool_index);
+                endpoint.set_set_index(0);
+                endpoint.set_disk_index(index);
+                endpoints.push(endpoint);
+            }
+            let (disks, errors) = init_format::init_disks(
+                &crate::runtime::instance::InstanceContext::new(),
+                &Endpoints::from(endpoints),
+                &DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+            )
+            .await;
+            assert!(errors.iter().all(Option::is_none), "open bootstrap disks: {errors:?}");
+            let mut reference = crate::disk::format::FormatV3::new(1, 4);
+            reference.id = deployment_id;
+            let formats = (0..4)
+                .map(|index| {
+                    let mut format = reference.clone();
+                    format.erasure.this = reference.erasure.sets[0][index];
+                    Some(format)
+                })
+                .collect::<Vec<_>>();
+            super::super::format_bootstrap::write_format_bootstrap_intents(&disks, &formats)
+                .await
+                .expect("persist creator plan");
+            for (disk, format) in disks.iter().zip(&formats).take(3) {
+                disk.as_ref()
+                    .expect("fixture disk")
+                    .write_all(
+                        RUSTFS_META_BUCKET,
+                        FORMAT_CONFIG_FILE,
+                        format
+                            .as_ref()
+                            .expect("planned format")
+                            .to_json()
+                            .expect("encode format")
+                            .into_bytes()
+                            .into(),
+                    )
+                    .await
+                    .expect("publish first three formats");
+            }
+            plans.push(formats);
+        }
+        // A new context and new disk handles exercise the normal constructor's
+        // format recovery, pool identity transaction, and publication barrier.
+        let (_, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(directory.path(), "interrupted-bootstrap", &[4, 4])).await;
+        assert_eq!(store.id, deployment_id);
+        for (pool, expected) in store.pools.iter().zip(&plans) {
+            let mut retired = 0;
+            for set in &pool.disk_set {
+                let disks = set.disk_inventory().await;
+                let (formats, errors) = init_format::load_format_erasure_all(&disks, false).await;
+                assert!(errors.iter().all(Option::is_none), "recovered formats: {errors:?}");
+                assert_eq!(&formats, expected);
+                for disk in disks.iter().flatten() {
+                    if matches!(
+                        disk.read_all(RUSTFS_META_BUCKET, "format.json.bootstrap").await,
+                        Err(crate::disk::error::DiskError::FileNotFound)
+                    ) {
+                        retired += 1;
+                        assert!(disk.read_all(RUSTFS_META_BUCKET, "format.json.bootstrap.done").await.is_ok());
+                    }
+                }
+            }
+            assert_eq!(retired, 1, "one durably absent intent consumes each pool's complete creator proof");
+        }
+        store
+            .pool_meta_save_gate
+            .read()
+            .await
+            .ensure_startup_identity_initialized()
+            .expect("every pool identity is initialized before publication");
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket("bootstrap-recovered", &MakeBucketOptions::default())
+            .await
+            .expect("create bucket after recovered startup");
+        store
+            .put_object(
+                "bootstrap-recovered",
+                "payload",
+                &mut PutObjReader::from_vec(b"preserved".to_vec()),
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write after recovered startup");
+        let info = store
+            .get_object_info("bootstrap-recovered", "payload", &ObjectOptions::default())
+            .await
+            .expect("read committed object metadata");
+        assert_eq!(info.size, 9);
+        let mut reader = store
+            .get_object_reader("bootstrap-recovered", "payload", None, HeaderMap::new(), &ObjectOptions::default())
+            .await
+            .expect("read object after recovered startup");
+        let mut payload = Vec::new();
+        reader.stream.read_to_end(&mut payload).await.expect("read recovered payload");
+        assert_eq!(payload, b"preserved");
+        shutdown.cancel();
     }
 
     #[tokio::test]
@@ -5941,8 +6714,14 @@ mod tests {
         };
         if let Some(split) = multipart_split {
             assert!(split > 0 && split < body.len(), "multipart source split must create two non-empty parts");
+            // Upload initiation belongs to the current bucket generation. The
+            // historical object timestamp is assigned at completion.
+            let init_opts = ObjectOptions {
+                mod_time: None,
+                ..write_opts.clone()
+            };
             let upload = pool
-                .new_multipart_upload(bucket, object, &write_opts)
+                .new_multipart_upload(bucket, object, &init_opts)
                 .await
                 .expect("create physical data-movement source upload");
             let mut completed_parts = Vec::with_capacity(2);
@@ -6454,6 +7233,28 @@ mod tests {
         tokio::fs::remove_file(conflicting_metadata)
             .await
             .expect("remove conflicting fixture");
+        struct RequiresOwner;
+        impl crate::storage_api_contracts::multipart::MultipartAbortAuthorization for RequiresOwner {
+            type Error = StorageError;
+
+            fn authorize(&self, _: Option<&crate::storage_api_contracts::multipart::MultipartOwner>) -> Result<()> {
+                panic!("metadata-absent recovery cannot observe an upload owner");
+            }
+        }
+        let native_opts = ObjectOptions {
+            multipart_abort_authorization: Some(Arc::new(RequiresOwner)),
+            ..Default::default()
+        };
+        let rejected = store
+            .abort_multipart_upload(&bucket, object, &upload.upload_id, &native_opts)
+            .await;
+        for disk_index in 0..3 {
+            assert!(
+                staging_dir(0, disk_index).join("part.1").exists(),
+                "owner-required Abort must preserve late data"
+            );
+        }
+        assert!(matches!(rejected, Err(StorageError::InvalidUploadID(..))));
         let (paused, release) = crate::store::multipart::pause_orphan_multipart_cleanup_for_test(&bucket);
         let recovery_store = store.clone();
         let recovery_bucket = bucket.clone();
@@ -6731,7 +7532,6 @@ mod tests {
             .expect("create upload in active target pool");
         drop(lifecycle_guard);
 
-        mark_test_pool_decommissioning(&store, 0).await;
         // Corrupt only the source pool's entry for this UploadID. Taking the
         // whole source set offline would also make the bucket-incarnation
         // sidecar unreadable before multipart routing is reached.
@@ -6754,6 +7554,17 @@ mod tests {
                 .expect("inject source upload metadata read failure");
         }
 
+        let failed_binding = store
+            .lookup_multipart_part_binding(&bucket, object, &upload.upload_id, &ObjectOptions::default())
+            .await;
+        assert!(
+            failed_binding
+                .as_ref()
+                .is_err_and(|err| !crate::error::is_err_invalid_upload_id(err)),
+            "a hard error in the first active pool must not be hidden by the later upload: {failed_binding:?}"
+        );
+
+        mark_test_pool_decommissioning(&store, 0).await;
         let source_result = store.pools[0]
             .get_multipart_info(&bucket, object, &upload.upload_id, &ObjectOptions::default())
             .await;
@@ -6769,6 +7580,13 @@ mod tests {
         );
         let routed = routed_result.expect("the active target UploadID must be resolved before the faulted suspended source");
         assert_eq!(routed.upload_id, upload.upload_id);
+        let (binding, owner) = store
+            .lookup_multipart_part_binding(&bucket, object, &upload.upload_id, &ObjectOptions::default())
+            .await
+            .expect("binding must prefer the active target before the faulted suspended source");
+        assert_eq!(binding.upload_id, upload.upload_id);
+        let owner = owner.expect("active target must have an owner");
+        assert_eq!((owner.bucket.as_str(), owner.object.as_str()), (bucket.as_str(), object));
 
         shutdown.cancel();
     }
@@ -6844,6 +7662,340 @@ mod tests {
             matches!(target_err, StorageError::ObjectNotFound(_, _)),
             "target pool should report object not found after DeleteObjects, got {target_err:?}"
         );
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn delete_object_worm_locked_version_on_rebalancing_pool_returns_access_denied() {
+        let temp_dir = tempfile::tempdir().expect("create single-delete WORM rebalance store dir");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "single-delete-worm-rebalance", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+
+        let bucket = format!("worm-del-rebal-{}", uuid::Uuid::new_v4());
+        let locked_object = "worm-locked.bin";
+        let unlocked_object = "unlocked-source.bin";
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    lock_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create Object-Lock-enabled bucket");
+
+        let retain_until = (OffsetDateTime::now_utc() + time::Duration::days(7))
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format RFC3339 retain-until timestamp");
+        let compliance_version_id = uuid::Uuid::new_v4();
+        let mut locked_reader = PutObjReader::from_vec(b"immutable-worm-payload".to_vec());
+        store.pools[0]
+            .put_object(
+                &bucket,
+                locked_object,
+                &mut locked_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(compliance_version_id.to_string()),
+                    user_defined: HashMap::from([
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_MODE.to_string(), "COMPLIANCE".to_string()),
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until),
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), "ON".to_string()),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write WORM-locked version on source pool 0");
+
+        let unlocked_version_id = uuid::Uuid::new_v4();
+        let mut unlocked_reader = PutObjReader::from_vec(b"unlocked-payload".to_vec());
+        store.pools[0]
+            .put_object(
+                &bucket,
+                unlocked_object,
+                &mut unlocked_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(unlocked_version_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write unlocked version on source pool 0");
+
+        let mut pool_stats = vec![RebalanceStats::default(); store.pools.len()];
+        pool_stats[0] = RebalanceStats {
+            participating: true,
+            info: RebalanceInfo {
+                start_time: Some(OffsetDateTime::now_utc()),
+                status: RebalStatus::Started,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        *store.rebalance_meta.write().await = Some(RebalanceMeta {
+            id: uuid::Uuid::new_v4().to_string(),
+            pool_stats,
+            ..Default::default()
+        });
+        assert!(store.is_pool_rebalancing(0).await, "pool 0 must be marked as actively rebalancing");
+
+        for replication_request in [false, true] {
+            let err = store
+                .delete_object(
+                    &bucket,
+                    locked_object,
+                    ObjectOptions {
+                        versioned: true,
+                        version_id: Some(compliance_version_id.to_string()),
+                        replication_request,
+                        object_lock_delete: Some(crate::storage_api_contracts::object::ObjectLockDeleteOptions {
+                            bypass_governance: true,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("deleting a WORM-locked version on a rebalancing pool must fail");
+            assert!(
+                matches!(err, StorageError::PrefixAccessDenied(_, _)),
+                "expected PrefixAccessDenied (403 AccessDenied) for replication_request={replication_request}, got {err:?}"
+            );
+        }
+
+        let unlocked_err = store
+            .delete_object(
+                &bucket,
+                unlocked_object,
+                ObjectOptions {
+                    versioned: true,
+                    version_id: Some(unlocked_version_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("unlocked version delete on an active rebalance source pool must still fence with SlowDown");
+        assert!(
+            matches!(unlocked_err, StorageError::SlowDown),
+            "expected SlowDown for unlocked version on rebalancing pool, got {unlocked_err:?}"
+        );
+
+        let preserved = store.pools[0]
+            .get_object_info(
+                &bucket,
+                locked_object,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(compliance_version_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("WORM-locked version must remain intact on source pool 0");
+        assert_eq!(preserved.version_id, Some(compliance_version_id));
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn delete_objects_worm_locked_version_on_rebalancing_pool_returns_access_denied() {
+        let temp_dir = tempfile::tempdir().expect("create batch-delete WORM rebalance store dir");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "batch-delete-worm-rebalance", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+
+        let bucket = format!("worm-bdel-rebal-{}", uuid::Uuid::new_v4());
+        let compliance_object = "compliance-source.bin";
+        let governance_object = "governance-source.bin";
+        let target_object = "unlocked-target.bin";
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    lock_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create Object-Lock-enabled bucket");
+
+        let retain_until = (OffsetDateTime::now_utc() + time::Duration::days(7))
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format RFC3339 retain-until timestamp");
+        let compliance_vid = uuid::Uuid::new_v4();
+        let mut compliance_reader = PutObjReader::from_vec(b"compliance-body".to_vec());
+        store.pools[0]
+            .put_object(
+                &bucket,
+                compliance_object,
+                &mut compliance_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(compliance_vid.to_string()),
+                    user_defined: HashMap::from([
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_MODE.to_string(), "COMPLIANCE".to_string()),
+                        (
+                            rustfs_filemeta::metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(),
+                            retain_until.clone(),
+                        ),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write COMPLIANCE version on source pool 0");
+
+        let governance_vid = uuid::Uuid::new_v4();
+        let mut governance_reader = PutObjReader::from_vec(b"governance-body".to_vec());
+        store.pools[0]
+            .put_object(
+                &bucket,
+                governance_object,
+                &mut governance_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(governance_vid.to_string()),
+                    user_defined: HashMap::from([
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_MODE.to_string(), "GOVERNANCE".to_string()),
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write GOVERNANCE version on source pool 0");
+
+        let target_vid = uuid::Uuid::new_v4();
+        let mut target_reader = PutObjReader::from_vec(b"target-body".to_vec());
+        store.pools[1]
+            .put_object(
+                &bucket,
+                target_object,
+                &mut target_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(target_vid.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write unlocked version on target pool 1");
+
+        let mut pool_stats = vec![RebalanceStats::default(); store.pools.len()];
+        pool_stats[0] = RebalanceStats {
+            participating: true,
+            info: RebalanceInfo {
+                start_time: Some(OffsetDateTime::now_utc()),
+                status: RebalStatus::Started,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        *store.rebalance_meta.write().await = Some(RebalanceMeta {
+            id: uuid::Uuid::new_v4().to_string(),
+            pool_stats,
+            ..Default::default()
+        });
+        assert!(store.is_pool_rebalancing(0).await, "pool 0 must be marked as actively rebalancing");
+
+        let (deleted, errs) = store
+            .delete_objects(
+                &bucket,
+                vec![
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: compliance_object.to_string(),
+                        version_id: Some(compliance_vid),
+                        ..Default::default()
+                    },
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: governance_object.to_string(),
+                        version_id: Some(governance_vid),
+                        ..Default::default()
+                    },
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: target_object.to_string(),
+                        version_id: Some(target_vid),
+                        ..Default::default()
+                    },
+                ],
+                ObjectOptions {
+                    versioned: true,
+                    object_lock_delete: Some(crate::storage_api_contracts::object::ObjectLockDeleteOptions {
+                        bypass_governance: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(errs[0], Some(StorageError::PrefixAccessDenied(_, _))),
+            "COMPLIANCE version on rebalancing pool must fail with PrefixAccessDenied, got {:?}",
+            errs[0]
+        );
+        assert!(
+            matches!(errs[1], Some(StorageError::PrefixAccessDenied(_, _))),
+            "GOVERNANCE version without bypass on rebalancing pool must fail with PrefixAccessDenied, got {:?}",
+            errs[1]
+        );
+        assert!(
+            errs[2].is_none() && deleted[2].found && deleted[2].object_name == target_object,
+            "unlocked version on non-rebalancing pool 1 must still be deleted: deleted={:?}, err={:?}",
+            deleted[2],
+            errs[2]
+        );
+
+        let (_deleted_bypass, errs_bypass) = store
+            .delete_objects(
+                &bucket,
+                vec![
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: compliance_object.to_string(),
+                        version_id: Some(compliance_vid),
+                        ..Default::default()
+                    },
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: governance_object.to_string(),
+                        version_id: Some(governance_vid),
+                        ..Default::default()
+                    },
+                ],
+                ObjectOptions {
+                    versioned: true,
+                    object_lock_delete: Some(crate::storage_api_contracts::object::ObjectLockDeleteOptions {
+                        bypass_governance: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(errs_bypass[0], Some(StorageError::PrefixAccessDenied(_, _))),
+            "COMPLIANCE version must remain PrefixAccessDenied even with bypass_governance=true, got {:?}",
+            errs_bypass[0]
+        );
+        assert!(
+            !matches!(errs_bypass[1], Some(StorageError::PrefixAccessDenied(_, _))),
+            "GOVERNANCE version with bypass_governance=true must not fail Object Lock check, got {:?}",
+            errs_bypass[1]
+        );
+        store.pools[0]
+            .get_object_info(
+                &bucket,
+                governance_object,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(governance_vid.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("active rebalance source pool object must still not be physically mutated by DeleteObjects");
 
         shutdown.cancel();
     }
@@ -7060,7 +8212,7 @@ mod tests {
                 ..versioned.clone()
             };
             let upload = store.pools[0]
-                .new_multipart_upload(&bucket, object, &native_opts)
+                .new_multipart_upload(&bucket, object, &versioned)
                 .await
                 .expect("real pool-zero Init");
             let part = store.pools[0]
@@ -7896,6 +9048,133 @@ mod tests {
             .expect("join data movement test thread");
     }
 
+    /// Fails the migration if it reads the source body.
+    struct SourceBodyMustNotBeRead;
+
+    impl tokio::io::AsyncRead for SourceBodyMustNotBeRead {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("the source body must not be read again")))
+        }
+    }
+
+    /// A rebalance that stops after the target commit and before the source
+    /// cleanup leaves the version in both pools. The next attempt must settle
+    /// on the committed copy instead of uploading every part again.
+    #[test]
+    #[serial_test::serial(storage_class_env)]
+    fn rebalance_multipart_retry_skips_the_copy_the_target_already_holds() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .worker_threads(2)
+                    .build()
+                    .expect("build data movement test runtime");
+                runtime.block_on(async move {
+                    let temp_dir = tempfile::tempdir().expect("create data movement store dir");
+                    let (_ctx, store, _shutdown) = without_storage_class_env(build_isolated_test_store(
+                        temp_dir.path(),
+                        "data-movement-equivalent-target",
+                        &[4, 4],
+                    ))
+                    .await;
+                    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+
+                    let bucket = format!("data-movement-equivalent-{}", uuid::Uuid::new_v4());
+                    store
+                        .make_bucket(&bucket, &MakeBucketOptions::default())
+                        .await
+                        .expect("create data movement bucket");
+                    *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
+                    assert!(store.is_pool_rebalancing(0).await);
+
+                    let object = "multipart-object";
+                    let version_id = Uuid::new_v4();
+                    let first_part_size = 5 * 1024 * 1024;
+                    let mut body = vec![b'a'; first_part_size];
+                    body.push(b'b');
+                    let source_reader = seed_data_movement_source_reader(
+                        &store,
+                        &bucket,
+                        object,
+                        DataMovementSourceSeed {
+                            pool_idx: 0,
+                            version_id: Some(version_id),
+                            body,
+                            multipart_split: Some(first_part_size),
+                            mod_time: OffsetDateTime::UNIX_EPOCH + time::Duration::SECOND,
+                            user_defined: HashMap::new(),
+                        },
+                    )
+                    .await;
+                    assert!(source_reader.object_info.is_multipart());
+                    let committed = crate::data_movement::migrate_object(
+                        store.clone(),
+                        0,
+                        bucket.clone(),
+                        source_reader,
+                        None,
+                        "test_data_movement",
+                    )
+                    .await
+                    .expect("the first attempt commits the target copy");
+                    assert_eq!(committed, crate::data_movement::DataMovementCopy::Committed);
+
+                    let read_opts = ObjectOptions {
+                        versioned: true,
+                        version_id: Some(version_id.to_string()),
+                        include_part_checksums: true,
+                        ..Default::default()
+                    };
+                    let target = store.pools[1]
+                        .get_object_info(&bucket, object, &read_opts)
+                        .await
+                        .expect("the target holds the committed copy");
+
+                    // The run stopped here: the source is still on its pool.
+                    let mut retry_reader = store.pools[0]
+                        .get_object_reader(
+                            &bucket,
+                            object,
+                            None,
+                            HeaderMap::new(),
+                            &ObjectOptions {
+                                raw_data_movement_read: true,
+                                ..read_opts.clone()
+                            },
+                        )
+                        .await
+                        .expect("the source version is still present");
+                    retry_reader.stream = Box::new(SourceBodyMustNotBeRead);
+                    let retried = crate::data_movement::migrate_object(
+                        store.clone(),
+                        0,
+                        bucket.clone(),
+                        retry_reader,
+                        None,
+                        "test_data_movement",
+                    )
+                    .await
+                    .expect("an equivalent target settles the retry without another copy");
+                    assert_eq!(retried, crate::data_movement::DataMovementCopy::Committed);
+
+                    let after = store.pools[1]
+                        .get_object_info(&bucket, object, &read_opts)
+                        .await
+                        .expect("the committed copy is still on the target");
+                    assert_eq!(after.data_dir, target.data_dir, "the retry must not rewrite the committed copy");
+                });
+            })
+            .expect("spawn data movement test thread")
+            .join()
+            .expect("join data movement test thread");
+    }
+
     #[test]
     #[serial_test::serial(storage_class_env)]
     fn data_movement_multipart_replaces_only_unlocked_owned_generation() {
@@ -8267,23 +9546,44 @@ mod tests {
                             store.clone(),
                             0,
                             bucket.clone(),
-                            source_reader(object, old_body.clone(), old_time, retained_metadata.clone()).await,
+                            source_reader(object, old_body.clone(), old_time, HashMap::new()).await,
                             None,
                             "test_retained_target_seed",
                         )
                         .await
-                        .expect("seed retained migrated target");
+                        .expect("seed migrated target");
+                        // Model retention already present on the target independently of the source.
+                        // Preserve the migration ownership markers so WORM is the rejecting check.
+                        for disk in store.pools[1].disk_set[0].disk_inventory().await {
+                            disk.expect("target disk should be online")
+                                .update_metadata(
+                                    &bucket,
+                                    object,
+                                    rustfs_filemeta::FileInfo {
+                                        version_id: Some(version_id),
+                                        metadata: retained_metadata.clone(),
+                                        ..Default::default()
+                                    },
+                                    &crate::disk::UpdateMetadataOpts::default(),
+                                )
+                                .await
+                                .expect("seed retention on the exact target version");
+                        }
                         let err = crate::data_movement::migrate_object(
                             store.clone(),
                             0,
                             bucket.clone(),
-                            source_reader(object, new_body.clone(), new_time, retained_metadata).await,
+                            source_reader(object, new_body.clone(), new_time, HashMap::new()).await,
                             None,
                             "test_retained_target_replace",
                         )
                         .await
                         .expect_err("active retention must block stale target replacement");
-                        assert!(err.to_string().contains("complete_multipart_upload"), "unexpected retention error: {err}");
+                        assert!(
+                            crate::data_movement::data_movement_error_is_stage(&err, "complete_multipart_upload")
+                                && err.to_string().contains("Prefix access is denied"),
+                            "unexpected retention error: {err}"
+                        );
 
                         let mut retained_reader = store.pools[1]
                             .get_object_reader(
@@ -17932,10 +19232,10 @@ mod tests {
             .expect("shared-tuple recursive prefix delete should commit");
 
         assert_eq!(tier_delete_journal_count(store.clone()).await, 1);
-        for pool_idx in 0..2 {
+        assert!(store.pools.len() >= 2);
+        for (pool_idx, pool) in store.pools.iter().enumerate().take(2) {
             assert!(
-                store.pools[pool_idx]
-                    .get_disks_by_key(object)
+                pool.get_disks_by_key(object)
                     .load_file_info_versions_exact(bucket, object)
                     .await
                     .expect("shared-tuple post-delete metadata should decode")
@@ -19768,8 +21068,9 @@ mod tests {
         }
         wait_for_expiry_workers_idle(&store).await;
         let mut free_version_ids = Vec::new();
-        for pool_idx in 0..2 {
-            let retained = store.pools[pool_idx]
+        assert!(store.pools.len() >= 2);
+        for (pool_idx, pool) in store.pools.iter().enumerate().take(2) {
+            let retained = pool
                 .get_disks_by_key(object)
                 .load_file_info_versions_exact(&bucket, object)
                 .await
@@ -19805,10 +21106,10 @@ mod tests {
         );
         wait_for_expiry_workers_idle(&store).await;
         assert_eq!(backend.remove_count().await, 1, "shared remote tuple should be deleted exactly once");
-        for pool_idx in 0..2 {
+        assert!(store.pools.len() >= 2);
+        for (pool_idx, pool) in store.pools.iter().enumerate().take(2) {
             assert!(
-                store.pools[pool_idx]
-                    .get_disks_by_key(object)
+                pool.get_disks_by_key(object)
                     .load_file_info_versions_exact(&bucket, object)
                     .await
                     .expect("post-delete metadata should decode")
@@ -19858,9 +21159,10 @@ mod tests {
             .expect("multi-pool source bucket should be created");
 
         let mut remote_tuples = Vec::new();
-        for pool_idx in 0..2 {
+        assert!(store.pools.len() >= 2);
+        for (pool_idx, pool) in store.pools.iter().enumerate().take(2) {
             let mut reader = PutObjReader::from_vec(vec![b'a' + pool_idx as u8; 1024 * 1024]);
-            let source = store.pools[pool_idx]
+            let source = pool
                 .put_object(
                     bucket,
                     object,
@@ -19872,31 +21174,27 @@ mod tests {
                 )
                 .await
                 .expect("pool-local source should be written");
-            store.pools[pool_idx]
-                .transition_object(
-                    bucket,
-                    object,
-                    &ObjectOptions {
-                        transition: TransitionOptions {
-                            status: TRANSITION_PENDING.to_string(),
-                            tier: tier_name.to_string(),
-                            etag: source.etag.clone().expect("pool-local source should have an etag"),
-                            ..Default::default()
-                        },
-                        mod_time: source.mod_time,
+            pool.transition_object(
+                bucket,
+                object,
+                &ObjectOptions {
+                    transition: TransitionOptions {
+                        status: TRANSITION_PENDING.to_string(),
+                        tier: tier_name.to_string(),
+                        etag: source.etag.clone().expect("pool-local source should have an etag"),
                         ..Default::default()
                     },
-                )
-                .await
-                .expect("pool-local source should transition");
-            let transitioned = store.pools[pool_idx]
+                    mod_time: source.mod_time,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("pool-local source should transition");
+            let transitioned = pool
                 .get_object_info(bucket, object, &ObjectOptions::default())
                 .await
                 .expect("pool-local transitioned source should be readable");
-            remote_tuples.push((
-                transitioned.transitioned_object.name.clone(),
-                transitioned.transitioned_object.version_id.clone(),
-            ));
+            remote_tuples.push((transitioned.transitioned_object.name.clone(), transitioned.transitioned_object.version_id));
         }
         assert_ne!(remote_tuples[0], remote_tuples[1], "fixture must use distinct remote cleanup tuples");
         assert_eq!(backend.object_count().await, 2);
@@ -19906,8 +21204,9 @@ mod tests {
             .delete_object_with_tier_delete_journal(bucket, object, ObjectOptions::default())
             .await
             .expect("store-level delete should remove both pool copies");
-        for pool_idx in 0..2 {
-            let retained = store.pools[pool_idx]
+        assert!(store.pools.len() >= 2);
+        for (pool_idx, pool) in store.pools.iter().enumerate().take(2) {
+            let retained = pool
                 .get_disks_by_key(object)
                 .load_file_info_versions_exact(bucket, object)
                 .await
@@ -19946,10 +21245,10 @@ mod tests {
         removed.sort();
         remote_tuples.sort();
         assert_eq!(removed, remote_tuples, "recovery must use each pool's exact remote tuple");
-        for pool_idx in 0..2 {
+        assert!(store.pools.len() >= 2);
+        for (pool_idx, pool) in store.pools.iter().enumerate().take(2) {
             assert!(
-                store.pools[pool_idx]
-                    .get_disks_by_key(object)
+                pool.get_disks_by_key(object)
                     .load_file_info_versions_exact(bucket, object)
                     .await
                     .expect("post-recovery pool metadata should decode")
@@ -21452,6 +22751,92 @@ mod tests {
             .await
             .expect("protected body should drain");
         assert_eq!(body, original_body);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn single_put_records_object_lock_snapshot_stages() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use rustfs_io_metrics::{
+            PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_AUTHORITY_READ, PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_LIFECYCLE_LOCK,
+            PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_METADATA_LOCK, put_stage_metrics_enabled, set_put_stage_metrics_enabled,
+        };
+
+        struct RestorePutStageFlag(bool);
+        impl Drop for RestorePutStageFlag {
+            fn drop(&mut self) {
+                set_put_stage_metrics_enabled(self.0);
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("create snapshot test store dir");
+        let (ctx, store, _shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp.path(), "put-snapshot-stages", &[4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        let bucket = format!("snapshot-stages-{}", uuid::Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create snapshot bucket");
+        let opts = ObjectOptions {
+            expected_bucket_incarnation_id: Some(store.bucket_incarnation_id(&bucket).await.expect("load bucket incarnation")),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let _flag = RestorePutStageFlag(put_stage_metrics_enabled());
+        let take_stage_counts = || {
+            let stages = [
+                PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_LIFECYCLE_LOCK,
+                PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_METADATA_LOCK,
+                PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_AUTHORITY_READ,
+            ];
+            let mut counts = [0; 3];
+            for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+                let key = key.key();
+                if key.name() != "rustfs_s3_put_object_stage_duration_ms" {
+                    continue;
+                }
+                if let Some(index) = stages
+                    .iter()
+                    .position(|stage| key.labels().any(|label| label.key() == "stage" && label.value() == *stage))
+                {
+                    assert_eq!(key.labels().count(), 1, "snapshot timings must have only a static stage label");
+                    let DebugValue::Histogram(samples) = value else {
+                        panic!("snapshot timing must be recorded as a histogram");
+                    };
+                    counts[index] += samples.len();
+                }
+            }
+            counts
+        };
+
+        set_put_stage_metrics_enabled(false);
+        store
+            .put_object(&bucket, "metrics-off", &mut PutObjReader::from_vec(vec![1]), &opts)
+            .await
+            .expect("ordinary PUT with metrics disabled");
+        assert_eq!(take_stage_counts(), [0, 0, 0]);
+
+        set_put_stage_metrics_enabled(true);
+        store
+            .put_object(&bucket, "metrics-on", &mut PutObjReader::from_vec(vec![1]), &opts)
+            .await
+            .expect("ordinary PUT with metrics enabled");
+        assert_eq!(take_stage_counts(), [1, 1, 1]);
+
+        crate::bucket::metadata_sys::inject_object_lock_disk_read_error_in(&ctx, &bucket)
+            .await
+            .expect("inject authority read error");
+        let error = store
+            .put_object(&bucket, "read-failed", &mut PutObjReader::from_vec(vec![1]), &opts)
+            .await
+            .expect_err("authority failure must still reject the PUT");
+        assert!(error.to_string().contains("injected Object Lock metadata disk read failure"));
+        assert_eq!(take_stage_counts(), [1, 1, 1], "each stage records once even when the final read fails");
     }
 
     #[cfg(feature = "test-util")]

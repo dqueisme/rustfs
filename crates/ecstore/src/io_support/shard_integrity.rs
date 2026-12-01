@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::disk::{DiskAPI, DiskStore};
+use crate::erasure::codec::shard_buf::ShardBytes;
 use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
 use rustfs_filemeta::FileInfo;
@@ -39,6 +40,7 @@ pub(crate) struct IntegrityBuilder {
     part: PartIntegrity,
     rows: Vec<u8>,
     spill: Option<tokio::fs::File>,
+    prepared: Option<Box<PreparedIntegrity>>,
 }
 
 impl IntegrityBuilder {
@@ -47,6 +49,7 @@ impl IntegrityBuilder {
             part: PartIntegrity::new(layout, number).map_err(|_| corrupt())?,
             rows: Vec::new(),
             spill: None,
+            prepared: None,
         })
     }
 
@@ -99,28 +102,47 @@ impl IntegrityBuilder {
         Ok(())
     }
 
-    async fn into_spool(self) -> io::Result<Spool> {
-        if let Some(mut file) = self.spill {
-            file.write_all(&self.rows).await?;
+    async fn take_spool(&mut self) -> io::Result<Spool> {
+        let rows = std::mem::take(&mut self.rows);
+        if let Some(mut file) = self.spill.take() {
+            file.write_all(&rows).await?;
             file.flush().await?;
             Ok(Spool::File(file.into_std().await))
         } else {
-            Ok(Spool::Memory(self.rows))
+            Ok(Spool::Memory(rows))
+        }
+    }
+
+    pub(crate) async fn prepare(&mut self, size: usize) -> io::Result<&mut PreparedIntegrity> {
+        if self.prepared.is_none() {
+            self.part.size = size.try_into().map_err(|_| corrupt())?;
+            self.part.validate().map_err(|_| corrupt())?;
+            let part = self.part.clone();
+            let rows = self.take_spool().await?;
+            let prepared = if part.stripes < 16 {
+                build_index(part, rows)?
+            } else {
+                tokio::task::spawn_blocking(move || build_index(part, rows))
+                    .await
+                    .map_err(io::Error::other)??
+            };
+            self.prepared = Some(Box::new(prepared));
+        }
+        self.prepared.as_deref_mut().ok_or_else(corrupt)
+    }
+
+    pub(crate) fn set_prewritten_disks(&mut self, prewritten_disks: Vec<bool>) {
+        if let Some(prepared) = self.prepared.as_deref_mut() {
+            prepared.set_prewritten_disks(prewritten_disks);
         }
     }
 
     pub(crate) async fn finish(mut self, size: usize) -> io::Result<PreparedIntegrity> {
-        self.part.size = size.try_into().map_err(|_| corrupt())?;
-        self.part.validate().map_err(|_| corrupt())?;
-        let part = self.part.clone();
-        let rows = self.into_spool().await?;
-        if part.stripes < 16 {
-            build_index(part, rows)
-        } else {
-            tokio::task::spawn_blocking(move || build_index(part, rows))
-                .await
-                .map_err(io::Error::other)?
+        if let Some(prepared) = self.prepared {
+            return Ok(*prepared);
         }
+        self.prepare(size).await?;
+        self.prepared.map(|p| *p).ok_or_else(corrupt)
     }
 }
 
@@ -212,12 +234,17 @@ fn build_index(mut part: PartIntegrity, mut rows: Spool) -> io::Result<PreparedI
             position >>= 1;
         }
     }
-    Ok(PreparedIntegrity { part, index })
+    Ok(PreparedIntegrity {
+        part,
+        index,
+        prewritten_disks: Vec::new(),
+    })
 }
 
 pub(crate) struct PreparedIntegrity {
     pub(crate) part: PartIntegrity,
     index: Spool,
+    prewritten_disks: Vec<bool>,
 }
 
 impl PreparedIntegrity {
@@ -226,16 +253,30 @@ impl PreparedIntegrity {
             part: proof.part.clone(),
             rows: proof.part.index_header().to_vec(),
             spill: None,
+            prepared: None,
         };
         for stripe in 0..proof.part.stripes {
             builder.append(&proof.record(stripe).await?).await?;
         }
-        let index = builder.into_spool().await?;
+        let index = builder.take_spool().await?;
         Ok(Self {
             part: proof.part.clone(),
             index,
+            prewritten_disks: Vec::new(),
         })
     }
+
+    pub(crate) fn memory_bytes(&self) -> Option<Bytes> {
+        match &self.index {
+            Spool::Memory(bytes) => Some(Bytes::copy_from_slice(bytes)),
+            Spool::File(_) => None,
+        }
+    }
+
+    pub(crate) fn set_prewritten_disks(&mut self, prewritten_disks: Vec<bool>) {
+        self.prewritten_disks = prewritten_disks;
+    }
+
     pub(crate) fn inline_bytes(&self) -> io::Result<Bytes> {
         match &self.index {
             Spool::Memory(bytes) if bytes.len() <= MAX_INLINE_PROOF_BYTES => Ok(Bytes::copy_from_slice(bytes)),
@@ -261,16 +302,105 @@ impl PreparedIntegrity {
         volume: &str,
         directory: &str,
     ) -> io::Result<PartIntegrity> {
+        self.write_with_quorum(disks, original_volume, volume, directory, None).await
+    }
+
+    pub(crate) async fn write_with_quorum(
+        self,
+        disks: &mut [Option<DiskStore>],
+        original_volume: &str,
+        volume: &str,
+        directory: &str,
+        post_quorum_quorum: Option<usize>,
+    ) -> io::Result<PartIntegrity> {
+        const INTEGRITY_POST_QUORUM_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
         let length = self.part.index_size().map_err(|_| corrupt())?;
         let length_i64 = i64::try_from(length).map_err(|_| corrupt())?;
         let path = format!("{directory}/{}", self.part.file_name());
         let mut file = match self.index {
             Spool::Memory(bytes) => {
+                if disks
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, disk)| disk.is_none() || self.prewritten_disks.get(idx).copied().unwrap_or(false))
+                {
+                    return Ok(self.part);
+                }
                 let payload = Bytes::from(bytes);
-                futures::future::join_all(disks.iter_mut().map(|disk_opt| {
+                let prewritten_disks = &self.prewritten_disks;
+                if let Some(quorum) = post_quorum_quorum {
+                    use futures::stream::{FuturesUnordered, StreamExt};
+
+                    let mut succeeded = vec![false; disks.len()];
+                    let mut ok_count = 0usize;
+                    let mut pending = FuturesUnordered::new();
+                    for (idx, disk_opt) in disks.iter().enumerate() {
+                        if prewritten_disks.get(idx).copied().unwrap_or(false) && disk_opt.is_some() {
+                            succeeded[idx] = true;
+                            ok_count = ok_count.saturating_add(1);
+                            continue;
+                        }
+                        let Some(disk) = disk_opt.clone() else {
+                            continue;
+                        };
+                        let path = path.clone();
+                        let payload = payload.clone();
+                        pending.push(async move {
+                            let res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                                let mut writer = disk
+                                    .create_file(original_volume, volume, &path, length_i64)
+                                    .await
+                                    .map_err(io::Error::other)?;
+                                if let Some(local) = crate::disk::as_lazy_local_file_writer_mut(&mut *writer) {
+                                    local.write_all_bytes(payload).await?;
+                                } else {
+                                    writer.write_all(&payload).await?;
+                                }
+                                writer.shutdown().await
+                            })
+                            .await;
+                            (idx, matches!(res, Ok(Ok(()))))
+                        });
+                    }
+                    let mut grace_deadline = (ok_count >= quorum && !pending.is_empty())
+                        .then(|| tokio::time::Instant::now() + INTEGRITY_POST_QUORUM_GRACE);
+                    loop {
+                        let next = if let Some(deadline) = grace_deadline {
+                            tokio::select! {
+                                biased;
+                                item = pending.next() => item,
+                                _ = tokio::time::sleep_until(deadline) => None,
+                            }
+                        } else {
+                            pending.next().await
+                        };
+                        let Some((idx, ok)) = next else {
+                            break;
+                        };
+                        if ok {
+                            succeeded[idx] = true;
+                            ok_count = ok_count.saturating_add(1);
+                            if grace_deadline.is_none() && ok_count >= quorum && !pending.is_empty() {
+                                grace_deadline = Some(tokio::time::Instant::now() + INTEGRITY_POST_QUORUM_GRACE);
+                            }
+                        }
+                    }
+                    drop(pending);
+                    for (idx, disk_opt) in disks.iter_mut().enumerate() {
+                        if !succeeded[idx] {
+                            *disk_opt = None;
+                        }
+                    }
+                    return Ok(self.part);
+                }
+                futures::future::join_all(disks.iter_mut().enumerate().map(|(idx, disk_opt)| {
                     let path = &path;
                     let payload = payload.clone();
+                    let already_written = prewritten_disks.get(idx).copied().unwrap_or(false);
                     async move {
+                        if already_written {
+                            return;
+                        }
                         let Some(disk) = disk_opt.as_ref() else {
                             return;
                         };
@@ -297,21 +427,64 @@ impl PreparedIntegrity {
             }
             Spool::File(file) => file,
         };
-        let mut writers = futures::future::join_all(disks.iter().map(|disk| async {
-            match disk {
-                Some(disk) => disk
-                    .create_file(original_volume, volume, &path, length_i64)
-                    .await
-                    .map(Some)
-                    .map_err(io::Error::other),
-                None => Ok(None),
+        let mut writers = if let Some(quorum) = post_quorum_quorum {
+            use futures::stream::{FuturesUnordered, StreamExt};
+
+            let mut out: Vec<Option<_>> = std::iter::repeat_with(|| None).take(disks.len()).collect();
+            let mut pending: FuturesUnordered<_> = disks
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, disk)| {
+                    let disk = disk.clone()?;
+                    let path = path.clone();
+                    Some(async move {
+                        let w = disk.create_file(original_volume, volume, &path, length_i64).await.ok();
+                        (idx, w)
+                    })
+                })
+                .collect();
+            let mut ok_count = 0usize;
+            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                let next = if let Some(deadline) = grace_deadline {
+                    tokio::select! {
+                        biased;
+                        item = pending.next() => item,
+                        _ = tokio::time::sleep_until(deadline) => None,
+                    }
+                } else {
+                    pending.next().await
+                };
+                let Some((idx, writer)) = next else {
+                    break;
+                };
+                if writer.is_some() {
+                    ok_count = ok_count.saturating_add(1);
+                }
+                out[idx] = writer;
+                if grace_deadline.is_none() && ok_count >= quorum && !pending.is_empty() {
+                    grace_deadline = Some(tokio::time::Instant::now() + INTEGRITY_POST_QUORUM_GRACE);
+                }
             }
-        }))
-        .await
-        .into_iter()
-        .map(Result::ok)
-        .map(Option::flatten)
-        .collect::<Vec<_>>();
+            drop(pending);
+            out
+        } else {
+            futures::future::join_all(disks.iter().map(|disk| async {
+                match disk {
+                    Some(disk) => disk
+                        .create_file(original_volume, volume, &path, length_i64)
+                        .await
+                        .map(Some)
+                        .map_err(io::Error::other),
+                    None => Ok(None),
+                }
+            }))
+            .await
+            .into_iter()
+            .map(Result::ok)
+            .map(Option::flatten)
+            .collect::<Vec<_>>()
+        };
         // The file has a single owner; duplicated descriptors share offsets.
         file = tokio::task::spawn_blocking(move || {
             file.seek(SeekFrom::Start(0))?;
@@ -405,10 +578,10 @@ pub(crate) fn invalidate_verified_stripe_records(generation: uuid::Uuid) {
 }
 
 impl PartProofReader {
-    pub(crate) async fn reconstruction_proof(
+    pub(crate) async fn reconstruction_proof<S: ShardBytes>(
         &self,
         stripe: usize,
-        shards: &[Option<Vec<u8>>],
+        shards: &[Option<S>],
     ) -> io::Result<Option<ReconstructionProof>> {
         let mut missing = 0u16;
         for (index, shard) in shards.iter().take(usize::from(self.part.layout.data)).enumerate() {
@@ -620,12 +793,15 @@ pub(crate) struct ReconstructionProof {
 }
 
 impl ReconstructionProof {
-    pub(crate) fn verify(&self, shards: &[Option<Vec<u8>>]) -> io::Result<()> {
+    pub(crate) fn verify<S: ShardBytes>(&self, shards: &[Option<S>]) -> io::Result<()> {
         for index in 0..usize::from(self.part.layout.data) {
             if self.missing & (1 << index) == 0 {
                 continue;
             }
-            let payload = shards.get(index).and_then(Option::as_deref).ok_or_else(corrupt)?;
+            let payload = shards
+                .get(index)
+                .and_then(|shard| shard.as_ref().map(ShardBytes::as_slice))
+                .ok_or_else(corrupt)?;
             let actual = self.part.shard_digest(self.stripe, index, payload).map_err(|_| corrupt())?;
             if self.record.get(index * 32..(index + 1) * 32) != Some(actual.as_slice()) {
                 return Err(corrupt());

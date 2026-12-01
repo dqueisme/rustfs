@@ -20,6 +20,7 @@ use crate::disk::error_conv::to_file_error;
 use futures::TryStreamExt;
 use parking_lot::Mutex;
 use rustfs_utils::path::SLASH_SEPARATOR;
+use slab::Slab;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
@@ -174,6 +175,30 @@ pub(crate) mod fsync_dir_recorder {
 
     pub(crate) fn was_fsynced(dir: &Path) -> bool {
         contains_path(&RECORDED.lock().expect("fsync dir recorder poisoned"), dir)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn count_at(dir: &Path) -> usize {
+        let canonical = dir.canonicalize().expect("sync count directory must exist");
+        RECORDED
+            .lock()
+            .expect("fsync dir recorder poisoned")
+            .iter()
+            .filter(|recorded| **recorded == canonical)
+            .count()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn count_under(dir: &Path) -> usize {
+        // Each invocation records its canonical path once, including when the
+        // syscall used a procfs mount-lease alias or a symlinked temporary root.
+        let canonical = dir.canonicalize().expect("sync count root must exist");
+        RECORDED
+            .lock()
+            .expect("fsync dir recorder poisoned")
+            .iter()
+            .filter(|recorded| recorded.starts_with(&canonical))
+            .count()
     }
 
     pub(crate) fn set_failure(dir: &Path, kind: io::ErrorKind) {
@@ -392,14 +417,33 @@ pub(crate) mod prepared_publication_test_hooks {
     }
 
     pub(crate) fn has_any_hooks() -> bool {
-        if !BEFORE_PUBLICATION.lock().is_empty() {
-            return true;
-        }
+        let before_publication = !BEFORE_PUBLICATION.lock().is_empty();
         #[cfg(test)]
-        if !RENAME_DESTINATIONS.lock().is_empty() || !HARDLINK_DESTINATIONS.lock().is_empty() {
-            return true;
+        {
+            before_publication || !RENAME_DESTINATIONS.lock().is_empty() || !HARDLINK_DESTINATIONS.lock().is_empty()
         }
-        false
+        #[cfg(not(test))]
+        {
+            before_publication
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_rename_hooks(source: &Path, destination: &Path) -> bool {
+        let before_publication = {
+            let guard = BEFORE_PUBLICATION.lock();
+            !guard.is_empty()
+                && (guard.contains_key(&(Stage::Rename, source.to_path_buf()))
+                    || guard.contains_key(&(Stage::Rename, destination.to_path_buf())))
+        };
+        #[cfg(test)]
+        {
+            before_publication || RENAME_DESTINATIONS.lock().contains_key(source)
+        }
+        #[cfg(not(test))]
+        {
+            before_publication
+        }
     }
 
     #[cfg(test)]
@@ -611,6 +655,7 @@ pub(crate) mod prepare_rename_test_hooks {
             .push_back(Box::new(hook));
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn has_hooks() -> bool {
         AFTER_COMPONENT_OPENED.lock().values().any(|q| !q.is_empty())
     }
@@ -698,6 +743,15 @@ const DEFAULT_FILE_FDATASYNC_GROUP_COMMIT_ENABLE: bool = false;
 const ENV_FILE_FDATASYNC_GROUP_COMMIT_WAIT_MICROS: &str = "RUSTFS_EXPERIMENTAL_FILE_FDATASYNC_GROUP_COMMIT_WAIT_MICROS";
 const DEFAULT_FILE_FDATASYNC_GROUP_COMMIT_WAIT_MICROS: u64 = 0;
 const MAX_FILE_FDATASYNC_GROUP_COMMIT_WAIT_MICROS: u64 = 1_000;
+const ENV_FILE_FDATASYNC_GROUP_COMMIT_FOLLOWER_TIMEOUT_MICROS: &str =
+    "RUSTFS_EXPERIMENTAL_FILE_FDATASYNC_GROUP_COMMIT_FOLLOWER_TIMEOUT_MICROS";
+const MAX_FILE_FDATASYNC_GROUP_COMMIT_FOLLOWER_TIMEOUT_MICROS: u64 = 1_000;
+static FILE_FDATASYNC_GROUP_COMMIT_FOLLOWER_TIMEOUT: LazyLock<Duration> = LazyLock::new(|| {
+    file_fdatasync_group_commit_follower_timeout_duration(rustfs_utils::get_env_u64(
+        ENV_FILE_FDATASYNC_GROUP_COMMIT_FOLLOWER_TIMEOUT_MICROS,
+        0,
+    ))
+});
 #[cfg(not(test))]
 const MAX_DST_DIR_FSYNC_GROUPS: usize = 1024;
 #[cfg(test)]
@@ -724,6 +778,10 @@ static DST_DIR_FSYNC_GROUP_COMMIT_ENABLED: LazyLock<bool> = LazyLock::new(|| {
 static FILE_FDATASYNC_GROUP_COMMIT_ENABLED: LazyLock<bool> = LazyLock::new(|| {
     rustfs_utils::get_env_bool(ENV_FILE_FDATASYNC_GROUP_COMMIT_ENABLE, DEFAULT_FILE_FDATASYNC_GROUP_COMMIT_ENABLE)
 });
+fn file_fdatasync_group_commit_follower_timeout_duration(timeout_micros: u64) -> Duration {
+    Duration::from_micros(timeout_micros.min(MAX_FILE_FDATASYNC_GROUP_COMMIT_FOLLOWER_TIMEOUT_MICROS))
+}
+
 fn file_fdatasync_group_commit_wait_duration(wait_micros: u64) -> Duration {
     Duration::from_micros(wait_micros.min(MAX_FILE_FDATASYNC_GROUP_COMMIT_WAIT_MICROS))
 }
@@ -783,6 +841,7 @@ mod file_fdatasync_group_commit_override {
 
     static OVERRIDE: RwLock<Option<bool>> = RwLock::new(None);
     static WAIT_OVERRIDE_MICROS: RwLock<Option<u64>> = RwLock::new(None);
+    static FOLLOWER_TIMEOUT_OVERRIDE_MICROS: RwLock<Option<u64>> = RwLock::new(None);
     static SERIAL: Mutex<()> = Mutex::new(());
 
     pub(crate) fn get() -> Option<bool> {
@@ -797,6 +856,9 @@ mod file_fdatasync_group_commit_override {
         fn drop(&mut self) {
             *OVERRIDE.write().unwrap_or_else(PoisonError::into_inner) = None;
             *WAIT_OVERRIDE_MICROS.write().unwrap_or_else(PoisonError::into_inner) = None;
+            *FOLLOWER_TIMEOUT_OVERRIDE_MICROS
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = None;
         }
     }
 
@@ -812,6 +874,18 @@ mod file_fdatasync_group_commit_override {
 
     pub(crate) fn wait_micros() -> Option<u64> {
         *WAIT_OVERRIDE_MICROS.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_follower_timeout_micros(timeout_micros: u64) {
+        *FOLLOWER_TIMEOUT_OVERRIDE_MICROS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(timeout_micros);
+    }
+
+    pub(crate) fn follower_timeout_micros() -> Option<u64> {
+        *FOLLOWER_TIMEOUT_OVERRIDE_MICROS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -841,6 +915,14 @@ fn file_fdatasync_group_commit_wait() -> Duration {
     }
 
     *FILE_FDATASYNC_GROUP_COMMIT_WAIT
+}
+
+fn file_fdatasync_group_commit_follower_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(timeout_micros) = file_fdatasync_group_commit_override::follower_timeout_micros() {
+        return file_fdatasync_group_commit_follower_timeout_duration(timeout_micros);
+    }
+    *FILE_FDATASYNC_GROUP_COMMIT_FOLLOWER_TIMEOUT
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -925,14 +1007,16 @@ impl OpenedDstDirFsyncGroup {
 }
 
 struct DstDirFsyncWaiter {
-    namespace_owner: Option<Arc<dyn Send + Sync>>,
-    resource_unit: Option<super::io_admission::ResourceIoUnit>,
+    owner: DstDirFsyncOwner,
+    enqueued_at: Option<std::time::Instant>,
     result_tx: oneshot::Sender<SharedDstDirFsyncResult>,
 }
 
+#[derive(Default)]
 struct DstDirFsyncOwner {
     _namespace: Option<Arc<dyn Send + Sync>>,
     _resource: Option<super::io_admission::ResourceIoUnit>,
+    disk_permit: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 #[derive(Clone)]
@@ -991,10 +1075,13 @@ impl DstDirFsyncGroupCommit {
         &self,
         opened: OpenedDstDirFsyncGroup,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
+        admission: Option<&FileSyncAdmission>,
     ) -> io::Result<(oneshot::Receiver<SharedDstDirFsyncResult>, Option<Arc<DstDirFsyncGroup>>)> {
         let (result_tx, result_rx) = oneshot::channel();
         let mut registry = self.inner.lock();
         if registry.total_waiters >= MAX_DST_DIR_FSYNC_WAITERS {
+            drop(registry);
+            rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_enqueue("waiter_limit");
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "dst dir fsync group commit waiter limit reached",
@@ -1004,6 +1091,8 @@ impl DstDirFsyncGroupCommit {
             group.clone()
         } else {
             if registry.groups.len() >= MAX_DST_DIR_FSYNC_GROUPS {
+                drop(registry);
+                rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_enqueue("group_limit");
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "dst dir fsync group commit active group limit reached",
@@ -1023,8 +1112,12 @@ impl DstDirFsyncGroupCommit {
         let mut group_state = group.inner.lock();
         group_state.pending.push_back(DstDirFsyncWaiter {
             result_tx,
-            namespace_owner,
-            resource_unit: super::io_admission::current_resource_unit(),
+            enqueued_at: rustfs_io_metrics::put_stage_timer(),
+            owner: DstDirFsyncOwner {
+                _namespace: namespace_owner,
+                _resource: super::io_admission::current_resource_unit(),
+                disk_permit: admission.map(|admission| Arc::clone(&admission.disk_permit)),
+            },
         });
         let start_worker = !group_state.worker_running;
         if start_worker {
@@ -1033,6 +1126,7 @@ impl DstDirFsyncGroupCommit {
         registry.total_waiters += 1;
         drop(group_state);
         drop(registry);
+        rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_enqueue("accepted");
         #[cfg(test)]
         fsync_dir_recorder::run_after_group_enqueue(&group.dir);
 
@@ -1076,7 +1170,7 @@ impl DstDirFsyncGroupCommit {
         &self,
         dir: &Path,
     ) -> io::Result<(oneshot::Receiver<SharedDstDirFsyncResult>, Option<Arc<DstDirFsyncGroup>>)> {
-        self.enqueue_opened(OpenedDstDirFsyncGroup::open(dir)?, None)
+        self.enqueue_opened(OpenedDstDirFsyncGroup::open(dir)?, None, None)
     }
 }
 
@@ -1097,7 +1191,9 @@ async fn fsync_open_dst_dir_group(group: &DstDirFsyncGroup, namespace_owners: Ve
             }
             fsync_dir_recorder::record(&dir);
         }
-        dir_file.sync_all()
+        let result = dir_file.sync_all();
+        rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_physical_sync(result.is_ok());
+        result
     })
     .await
     .map_err(|err| io::Error::other(format!("blocking dst dir group fsync failed: {err}")))?
@@ -1142,7 +1238,10 @@ impl Drop for DstDirFsyncWorkerGuard {
     }
 }
 
-fn run_dst_dir_fsync_group_worker(group: Arc<DstDirFsyncGroup>) -> impl std::future::Future<Output = ()> {
+fn run_dst_dir_fsync_group_worker(
+    group: Arc<DstDirFsyncGroup>,
+    global_permits: &Semaphore,
+) -> impl std::future::Future<Output = ()> + '_ {
     // Capture before spawning: shutdown may drop the future without polling it.
     let worker_guard = DstDirFsyncWorkerGuard {
         group: group.clone(),
@@ -1155,9 +1254,10 @@ fn run_dst_dir_fsync_group_worker(group: Arc<DstDirFsyncGroup>) -> impl std::fut
             #[cfg(test)]
             fsync_dir_recorder::run_before_group_batch(&group.dir);
             tokio::task::yield_now().await;
-            let mut batch: Vec<DstDirFsyncWaiter> = {
+            let (mut batch, drained_at) = {
                 let mut group_state = group.inner.lock();
-                group_state.pending.drain(..).collect()
+                let drained_at = rustfs_io_metrics::put_stage_timer();
+                (group_state.pending.drain(..).collect::<Vec<_>>(), drained_at)
             };
             if batch.is_empty() {
                 let mut group_state = group.inner.lock();
@@ -1168,23 +1268,38 @@ fn run_dst_dir_fsync_group_worker(group: Arc<DstDirFsyncGroup>) -> impl std::fut
                 return;
             }
             worker_guard.in_flight = batch.len();
+            rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_batch(batch.len());
+            if let Some(drained_at) = drained_at {
+                for waiter in &batch {
+                    if let Some(enqueued_at) = waiter.enqueued_at {
+                        rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_queue_wait(
+                            drained_at.saturating_duration_since(enqueued_at),
+                        );
+                    }
+                }
+            }
 
             #[cfg(test)]
             fsync_dir_recorder::record_grouped(&group.dir, batch.len());
-            let namespace_owners = batch
+            let owners: Vec<_> = batch
                 .iter_mut()
                 .filter_map(|waiter| {
-                    let namespace = waiter.namespace_owner.take();
-                    let resource = waiter.resource_unit.take();
-                    (namespace.is_some() || resource.is_some()).then_some(DstDirFsyncOwner {
-                        _namespace: namespace,
-                        _resource: resource,
-                    })
+                    let owner = std::mem::take(&mut waiter.owner);
+                    (owner._namespace.is_some() || owner._resource.is_some() || owner.disk_permit.is_some()).then_some(owner)
                 })
                 .collect();
-            let result = fsync_open_dst_dir_group(&group, namespace_owners)
-                .await
-                .map_err(SharedDstDirFsyncError::from_error);
+            let result = async {
+                // The waiters already hold their disk admission. Reserve one global slot
+                // per physical sync, keeping it with the worker so shutdown can release it.
+                let _global_permit = if owners.iter().any(|owner| owner.disk_permit.is_some()) {
+                    Some(acquire_global_file_sync_permit(global_permits).await?)
+                } else {
+                    None
+                };
+                fsync_open_dst_dir_group(&group, owners).await
+            }
+            .await
+            .map_err(SharedDstDirFsyncError::from_error);
             let batch_len = batch.len();
             DST_DIR_FSYNC_GROUP_COMMIT.complete_batch(batch_len);
             worker_guard.in_flight = 0;
@@ -1218,7 +1333,7 @@ async fn fsync_dst_dir_group_commit_with_enabled(
     enabled: bool,
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> io::Result<()> {
-    fsync_dst_dir_group_commit_opened(dir.as_ref(), enabled, namespace_owner, None).await
+    fsync_dst_dir_group_commit_opened(dir.as_ref(), enabled, namespace_owner, None, None).await
 }
 
 async fn fsync_dst_dir_group_commit_opened(
@@ -1226,6 +1341,7 @@ async fn fsync_dst_dir_group_commit_opened(
     enabled: bool,
     namespace_owner: Option<Arc<dyn Send + Sync>>,
     opened: Option<Arc<std::fs::File>>,
+    admission: Option<&FileSyncAdmission>,
 ) -> io::Result<()> {
     if !enabled {
         if let Some(file) = opened {
@@ -1251,9 +1367,9 @@ async fn fsync_dst_dir_group_commit_opened(
     })
     .await
     .map_err(|err| io::Error::other(format!("blocking dst dir group open failed: {err}")))??;
-    let (result_rx, worker) = DST_DIR_FSYNC_GROUP_COMMIT.enqueue_opened(opened, namespace_owner)?;
+    let (result_rx, worker) = DST_DIR_FSYNC_GROUP_COMMIT.enqueue_opened(opened, namespace_owner, admission)?;
     if let Some(group) = worker {
-        tokio::spawn(run_dst_dir_fsync_group_worker(group));
+        tokio::spawn(run_dst_dir_fsync_group_worker(group, &FILE_SYNC_PERMITS));
     }
 
     match result_rx.await {
@@ -1333,9 +1449,8 @@ pub(crate) async fn fsync_commit_directory(
             .ok_or_else(|| io::Error::other("commit directory was not published"))?
             .file
             .clone();
-        if !dst_dir_fsync_group_commit_enabled()
-            && let Some(admission) = admission
-        {
+        let grouped = dst_dir_fsync_group_commit_enabled();
+        if !grouped && let Some(admission) = admission {
             let dir = dir.to_path_buf();
             return run_blocking_namespace_file_sync_operation(lease, admission, move || {
                 #[cfg(test)]
@@ -1344,7 +1459,7 @@ pub(crate) async fn fsync_commit_directory(
             })
             .await;
         }
-        fsync_dst_dir_group_commit_opened(dir, dst_dir_fsync_group_commit_enabled(), Some(lease), Some(file)).await
+        fsync_dst_dir_group_commit_opened(dir, grouped, Some(lease), Some(file), admission).await
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1371,7 +1486,7 @@ pub(crate) async fn fsync_dst_dir_group_commit_or_namespace_file_sync_limit(
     admission: &FileSyncAdmission,
 ) -> io::Result<()> {
     if dst_dir_fsync_group_commit_enabled() {
-        fsync_dst_dir_group_commit_with_enabled(dir, true, Some(lease)).await
+        fsync_dst_dir_group_commit_opened(dir.as_ref(), true, Some(lease), None, Some(admission)).await
     } else {
         fsync_dir_with_namespace_file_sync_limit(dir, lease, admission).await
     }
@@ -1395,11 +1510,24 @@ fn clear_dst_dir_fsync_group_commit_for_test() {
 type FileFdatasyncGroupKey = (usize, bool);
 
 struct FileFdatasyncWaiter {
+    id: u64,
     files: Vec<PathBuf>,
     resource_unit: Option<super::io_admission::ResourceIoUnit>,
     enqueued_at: Option<Instant>,
     wait_role: &'static str,
     result_tx: oneshot::Sender<SharedFileFdatasyncResult>,
+}
+
+struct FileFdatasyncEnqueued {
+    result_rx: oneshot::Receiver<SharedFileFdatasyncResult>,
+    worker: Option<Arc<FileFdatasyncGroup>>,
+    follower: Option<FileFdatasyncFollower>,
+}
+
+struct FileFdatasyncFollower {
+    group: Arc<FileFdatasyncGroup>,
+    id: u64,
+    slot: usize,
 }
 
 #[derive(Clone)]
@@ -1432,8 +1560,9 @@ struct FileFdatasyncGroup {
 #[derive(Default)]
 struct FileFdatasyncGroupInner {
     worker_running: bool,
+    next_waiter_id: u64,
     pending_files: usize,
-    pending: VecDeque<FileFdatasyncWaiter>,
+    pending: Slab<FileFdatasyncWaiter>,
 }
 
 #[derive(Default)]
@@ -1457,7 +1586,8 @@ impl FileFdatasyncGroupCommit {
         &self,
         disk_permits: Arc<Semaphore>,
         files: Vec<PathBuf>,
-    ) -> io::Result<(oneshot::Receiver<SharedFileFdatasyncResult>, Option<Arc<FileFdatasyncGroup>>)> {
+        track_follower: bool,
+    ) -> io::Result<FileFdatasyncEnqueued> {
         if files.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1500,13 +1630,18 @@ impl FileFdatasyncGroupCommit {
         };
         let file_count = files.len();
         let mut group_state = group.inner.lock();
+        let id = group_state.next_waiter_id;
+        group_state.next_waiter_id = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "file fdatasync group waiter identity exhausted"))?;
         let start_worker = !group_state.worker_running;
         let wait_role = if start_worker {
             rustfs_io_metrics::PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_LEADER
         } else {
             rustfs_io_metrics::PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_FOLLOWER
         };
-        group_state.pending.push_back(FileFdatasyncWaiter {
+        let slot = group_state.pending.insert(FileFdatasyncWaiter {
+            id,
             files,
             resource_unit: super::io_admission::current_resource_unit(),
             enqueued_at: rustfs_io_metrics::put_stage_timer(),
@@ -1529,7 +1664,40 @@ impl FileFdatasyncGroupCommit {
         registry.total_files += file_count;
         drop(group_state);
         drop(registry);
-        Ok((result_rx, start_worker.then_some(group)))
+        let follower = (!start_worker && track_follower).then(|| FileFdatasyncFollower {
+            group: group.clone(),
+            id,
+            slot,
+        });
+        Ok(FileFdatasyncEnqueued {
+            result_rx,
+            worker: start_worker.then_some(group),
+            follower,
+        })
+    }
+
+    fn take_queued_follower(&self, follower: &FileFdatasyncFollower) -> Option<FileFdatasyncWaiter> {
+        // Match enqueue's registry -> group order. Draining the queue and
+        // detaching a follower are mutually exclusive ownership transfers.
+        let mut registry = self.inner.lock();
+        if !registry
+            .groups
+            .get(&follower.group.key)
+            .is_some_and(|group| Arc::ptr_eq(group, &follower.group))
+        {
+            return None;
+        }
+        let mut state = follower.group.inner.lock();
+        // A drained slab can reuse a slot while its old native batch is still
+        // running. The monotonic identity rejects stale follower tickets.
+        if state.pending.get(follower.slot)?.id != follower.id {
+            return None;
+        }
+        let waiter = state.pending.try_remove(follower.slot)?;
+        state.pending_files -= waiter.files.len();
+        registry.total_waiters -= 1;
+        registry.total_files -= waiter.files.len();
+        Some(waiter)
     }
 
     fn complete_batch(&self, waiters: usize, files: usize) {
@@ -1572,6 +1740,35 @@ struct FileFdatasyncWorkerGuard {
     in_flight_waiters: usize,
     in_flight_files: usize,
     armed: bool,
+}
+
+impl FileFdatasyncWorkerGuard {
+    fn claim_batch(&mut self) -> Option<Vec<FileFdatasyncWaiter>> {
+        let mut state = self.group.inner.lock();
+        if state.pending.is_empty() {
+            // Publish idleness while still excluding enqueue. A successor can
+            // then claim worker ownership before this worker removes the group.
+            state.worker_running = false;
+            self.armed = false;
+            return None;
+        }
+        self.in_flight_waiters = state.pending.len();
+        self.in_flight_files = std::mem::take(&mut state.pending_files);
+        Some(state.pending.drain().collect())
+    }
+
+    fn complete_batch(&mut self) -> bool {
+        FILE_FDATASYNC_GROUP_COMMIT.complete_batch(self.in_flight_waiters, self.in_flight_files);
+        self.in_flight_waiters = 0;
+        self.in_flight_files = 0;
+        let mut state = self.group.inner.lock();
+        if !state.pending.is_empty() {
+            return false;
+        }
+        state.worker_running = false;
+        self.armed = false;
+        true
+    }
 }
 
 impl Drop for FileFdatasyncWorkerGuard {
@@ -1621,23 +1818,13 @@ fn run_file_fdatasync_group_worker(group: Arc<FileFdatasyncGroup>) -> impl std::
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
-            let (mut batch, batch_file_count): (Vec<FileFdatasyncWaiter>, usize) = {
-                let mut group_state = group.inner.lock();
-                let batch_file_count = group_state.pending_files;
-                group_state.pending_files = 0;
-                (group_state.pending.drain(..).collect(), batch_file_count)
-            };
-            if batch.is_empty() {
-                let mut group_state = group.inner.lock();
-                worker_guard.armed = false;
-                group_state.worker_running = false;
-                drop(group_state);
+            let Some(mut batch) = worker_guard.claim_batch() else {
+                #[cfg(test)]
+                file_sync_probe::run_after_empty_group_batch();
                 FILE_FDATASYNC_GROUP_COMMIT.remove_idle_group(&group);
                 return;
-            }
-
-            worker_guard.in_flight_waiters = batch.len();
-            worker_guard.in_flight_files = batch_file_count;
+            };
+            let batch_file_count = worker_guard.in_flight_files;
             rustfs_io_metrics::record_put_rename_fdatasync_group_outstanding(
                 rustfs_io_metrics::PUT_RENAME_FDATASYNC_GROUP_OUTSTANDING_STATE_BATCH_WAITERS,
                 batch.len(),
@@ -1656,49 +1843,48 @@ fn run_file_fdatasync_group_worker(group: Arc<FileFdatasyncGroup>) -> impl std::
             }
             // Move each producer's existing path buffer and unit into the physical
             // batch. No path cloning or separate resource-owner allocation is needed.
-            let batch_files: Vec<_> = batch
+            let mut batch_files: Vec<_> = batch
                 .iter_mut()
-                .map(|waiter| (std::mem::take(&mut waiter.files), waiter.resource_unit.take()))
+                .map(|waiter| (std::mem::take(&mut waiter.files), waiter.resource_unit.take(), Ok(())))
                 .collect();
             #[cfg(test)]
             file_sync_probe::record_group_batch(batch_file_count);
             rustfs_io_metrics::record_put_rename_fdatasync_batch(
-                rustfs_io_metrics::PUT_RENAME_FDATASYNC_BATCH_MODE_PARALLEL,
+                rustfs_io_metrics::PUT_RENAME_FDATASYNC_BATCH_MODE_GROUPED,
                 batch_file_count,
             );
             let result = if let Some(disk_permits) = group.disk_permits.upgrade() {
                 run_file_sync_blocking(disk_permits, move || {
-                    for (files, _resource_unit) in &batch_files {
-                        sync_files(files)?;
+                    for (files, _resource_unit, result) in &mut batch_files {
+                        // Missing sources are request-local. Other errors keep
+                        // the existing fail-fast contract for a failing disk.
+                        match sync_files(files) {
+                            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                            request_result => *result = request_result,
+                        }
                     }
-                    Ok(())
+                    Ok(batch_files)
                 })
                 .await
-                .map_err(SharedFileFdatasyncError::from_error)
             } else {
-                Err(SharedFileFdatasyncError::from_error(io::Error::other(
-                    "file fdatasync group commit limiter dropped",
-                )))
+                Err(io::Error::other("file fdatasync group commit limiter dropped"))
             };
-            FILE_FDATASYNC_GROUP_COMMIT.complete_batch(batch.len(), batch_file_count);
-            worker_guard.in_flight_waiters = 0;
-            worker_guard.in_flight_files = 0;
-
-            let should_stop = {
-                let mut group_state = group.inner.lock();
-                if group_state.pending.is_empty() {
-                    worker_guard.armed = false;
-                    group_state.worker_running = false;
-                    true
-                } else {
-                    false
-                }
-            };
+            let should_stop = worker_guard.complete_batch();
             if should_stop {
                 FILE_FDATASYNC_GROUP_COMMIT.remove_idle_group(&group);
             }
-            for waiter in batch {
-                let _ = waiter.result_tx.send(result.clone());
+            match result {
+                Ok(results) => {
+                    for (waiter, (_files, _resource_unit, result)) in batch.into_iter().zip(results) {
+                        let _ = waiter.result_tx.send(result.map_err(SharedFileFdatasyncError::from_error));
+                    }
+                }
+                Err(err) => {
+                    let err = SharedFileFdatasyncError::from_error(err);
+                    for waiter in batch {
+                        let _ = waiter.result_tx.send(Err(err.clone()));
+                    }
+                }
             }
             if should_stop {
                 return;
@@ -1708,12 +1894,45 @@ fn run_file_fdatasync_group_worker(group: Arc<FileFdatasyncGroup>) -> impl std::
 }
 
 async fn sync_files_group_commit(files: Vec<PathBuf>, disk_permits: Arc<Semaphore>) -> io::Result<()> {
-    let (result_rx, worker) = FILE_FDATASYNC_GROUP_COMMIT.enqueue(disk_permits, files)?;
+    let timeout = file_fdatasync_group_commit_follower_timeout();
+    let FileFdatasyncEnqueued {
+        mut result_rx,
+        worker,
+        follower,
+    } = FILE_FDATASYNC_GROUP_COMMIT.enqueue(disk_permits.clone(), files, !timeout.is_zero())?;
     if let Some(group) = worker {
         tokio::spawn(run_file_fdatasync_group_worker(group));
     }
 
-    match result_rx.await {
+    let result = if let Some(follower) = follower
+        && !timeout.is_zero()
+    {
+        match tokio::time::timeout(timeout, &mut result_rx).await {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(waiter) = FILE_FDATASYNC_GROUP_COMMIT.take_queued_follower(&follower) {
+                    if let Some(enqueued_at) = waiter.enqueued_at {
+                        rustfs_io_metrics::record_put_rename_fdatasync_group_wait(
+                            rustfs_io_metrics::PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_FOLLOWER_TIMEOUT,
+                            enqueued_at.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
+                    return run_file_sync_blocking(disk_permits, move || {
+                        let _resource_unit = waiter.resource_unit;
+                        sync_files(&waiter.files)
+                    })
+                    .await;
+                }
+                // A claimed batch owns the paths until its native sync completes.
+                // Waiting here prevents publication from invalidating its source paths.
+                result_rx.await
+            }
+        }
+    } else {
+        result_rx.await
+    };
+
+    match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(err.into_error()),
         Err(_) => Err(io::Error::other("file fdatasync group worker dropped the waiter")),
@@ -2142,9 +2361,10 @@ static FSYNC_RUNTIME: LazyLock<Option<tokio::runtime::Runtime>> = LazyLock::new(
     if threads <= 1 {
         return None;
     }
+    let workers = crate::runtime::detect_worker_parallelism().get().min(8);
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
-        .worker_threads(num_cpus::get().min(8))
+        .worker_threads(workers)
         .max_blocking_threads(threads)
         .thread_name("rustfs-fsync")
         .thread_stack_size(512 * 1024)
@@ -2207,6 +2427,8 @@ type NativeRootIdentity = (u64, u64);
 struct NativePublicationHistory {
     roots: HashMap<NativeRootIdentity, NativeRootHistory>,
     aliases: HashMap<PathBuf, HashSet<NativeRootIdentity>>,
+    #[cfg(target_os = "linux")]
+    live_proc_roots: HashMap<PathBuf, (NativeRootIdentity, Weak<std::fs::File>)>,
 }
 
 #[derive(Debug, Default)]
@@ -2286,12 +2508,59 @@ pub(crate) fn register_native_publication_root(root: &Path, io_root: &Path) -> O
 /// Record before queueing filesystem work. Cancellation never removes Started.
 pub(crate) fn record_native_publication(path: &Path) {
     let aliases: Vec<_> = {
+        #[cfg(target_os = "linux")]
+        let mut history = NATIVE_PUBLICATION_HISTORY.lock();
+        #[cfg(not(target_os = "linux"))]
         let history = NATIVE_PUBLICATION_HISTORY.lock();
-        path.ancestors()
-            .filter(|alias| history.aliases.contains_key(*alias))
-            .map(Path::to_path_buf)
-            .collect()
+        let mut unpinned = Vec::new();
+        for alias in path.ancestors() {
+            if !history.aliases.contains_key(alias) {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some((live_identity, weak)) = history.live_proc_roots.get(alias) {
+                if weak.strong_count() > 0 {
+                    let live_identity = *live_identity;
+                    if history
+                        .aliases
+                        .get(alias)
+                        .is_some_and(|ids| ids.len() == 1 && ids.contains(&live_identity))
+                    {
+                        let Ok(relative) = path.strip_prefix(alias) else {
+                            continue;
+                        };
+                        let mut components = relative.components().filter(|part| !matches!(part, Component::CurDir));
+                        let Some(first) = components.next() else {
+                            continue;
+                        };
+                        let bucket = match first {
+                            Component::Normal(bucket) if components.all(|part| matches!(part, Component::Normal(_))) => {
+                                bucket.to_str()
+                            }
+                            _ => None,
+                        };
+                        let root = history.roots.entry(live_identity).or_default();
+                        match bucket {
+                            Some(bucket) => {
+                                if !root.started.contains(bucket) {
+                                    root.started.insert(bucket.to_owned());
+                                }
+                            }
+                            None => root.unknown = true,
+                        }
+                        continue;
+                    }
+                } else {
+                    history.live_proc_roots.remove(alias);
+                }
+            }
+            unpinned.push(alias.to_path_buf());
+        }
+        unpinned
     };
+    if aliases.is_empty() {
+        return;
+    }
     // Physical lookups must never hold the process-wide publication mutex.
     let observations: Vec<_> = aliases
         .into_iter()
@@ -2431,7 +2700,7 @@ fn default_global_file_sync_limit(cpu_count: usize, max_blocking_threads: usize)
 fn global_file_sync_limit() -> usize {
     let max_blocking_threads =
         rustfs_utils::get_env_usize(rustfs_config::ENV_MAX_BLOCKING_THREADS, rustfs_config::DEFAULT_MAX_BLOCKING_THREADS);
-    default_global_file_sync_limit(num_cpus::get(), max_blocking_threads)
+    default_global_file_sync_limit(crate::runtime::detect_worker_parallelism().get(), max_blocking_threads)
 }
 
 #[cfg(test)]
@@ -2454,8 +2723,32 @@ pub(crate) const MAX_FSYNC_WORKERS_PER_DISK: usize = 8;
 // Return busy workers to the shared pool so other disks can acquire a slot.
 const MAX_BLOCKING_JOBS_PER_WORKER: usize = 64;
 const WORKER_IDLE_SPIN_ITERS: usize = 256;
-const FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 1024;
+const FSYNC_IDLE_YIELD_ITERS: usize = 2;
+const DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 256;
+const MAX_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 1024;
 const FALLBACK_NAMESPACE_QUEUE_SHARDS: usize = 8;
+
+const ENV_FSYNC_WORKER_IDLE_SPIN_ITERS: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_IDLE_SPIN_ITERS";
+const ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_KEEP_MULTIPLE_IDLE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FsyncWorkerIdlePolicy {
+    spin_iters: usize,
+    keep_multiple_idle: bool,
+}
+
+impl FsyncWorkerIdlePolicy {
+    fn from_env() -> Self {
+        Self {
+            spin_iters: rustfs_utils::get_env_usize(ENV_FSYNC_WORKER_IDLE_SPIN_ITERS, DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS)
+                .min(MAX_FSYNC_WORKER_IDLE_SPIN_ITERS),
+            keep_multiple_idle: rustfs_utils::get_env_bool(ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE, true),
+        }
+    }
+}
+
+// Resolve once so each queue uses one policy throughout worker retirement and respawn.
+static FSYNC_WORKER_IDLE_POLICY: LazyLock<FsyncWorkerIdlePolicy> = LazyLock::new(FsyncWorkerIdlePolicy::from_env);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskBlockingLane {
@@ -2478,6 +2771,8 @@ impl DiskBlockingLane {
 #[derive(Default)]
 struct DiskBlockingQueueState {
     jobs: VecDeque<Box<dyn FnOnce() + Send>>,
+    #[cfg(all(test, unix))]
+    submitted_jobs: usize,
     active_workers: usize,
     idle_workers: usize,
     #[cfg(any(test, feature = "test-util"))]
@@ -2493,6 +2788,9 @@ struct DiskBlockingQueueLane {
 
 pub(crate) struct DiskBlockingQueue {
     lanes: [DiskBlockingQueueLane; 3],
+    fsync_idle_policy: FsyncWorkerIdlePolicy,
+    #[cfg(test)]
+    before_idle_spin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2559,8 +2857,15 @@ impl Drop for DiskBlockingWorkerGuard {
 
 impl DiskBlockingQueue {
     fn new() -> Arc<Self> {
+        Self::with_fsync_idle_policy(*FSYNC_WORKER_IDLE_POLICY)
+    }
+
+    fn with_fsync_idle_policy(fsync_idle_policy: FsyncWorkerIdlePolicy) -> Arc<Self> {
         Arc::new(Self {
             lanes: std::array::from_fn(|_| DiskBlockingQueueLane::default()),
+            fsync_idle_policy,
+            #[cfg(test)]
+            before_idle_spin: Mutex::new(None),
         })
     }
 
@@ -2594,6 +2899,10 @@ impl DiskBlockingQueue {
         let should_spawn = {
             let mut state = self.lane(lane).state.lock();
             state.jobs.push_back(job);
+            #[cfg(all(test, unix))]
+            {
+                state.submitted_jobs += 1;
+            }
             self.lane(lane).ready.store(true, std::sync::atomic::Ordering::Relaxed);
             if state.jobs.len() > state.idle_workers && state.active_workers < self.effective_max_workers(lane, &state) {
                 state.active_workers += 1;
@@ -2606,6 +2915,16 @@ impl DiskBlockingQueue {
         if should_spawn {
             Self::spawn_worker(Arc::clone(self), lane);
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn submitted_jobs_for_test(&self) -> usize {
+        self.lanes.iter().map(|lane| lane.state.lock().submitted_jobs).sum()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn submitted_fsync_jobs_for_test(&self) -> usize {
+        self.lane(DiskBlockingLane::Fsync).state.lock().submitted_jobs
     }
 
     #[inline]
@@ -2635,6 +2954,9 @@ impl DiskBlockingQueue {
             state: DiskBlockingWorkerState::Submitted,
         };
         let worker = move || {
+            let worker_metrics = (lane == DiskBlockingLane::Fsync)
+                .then(rustfs_io_metrics::start_disk_fsync_worker_metrics)
+                .flatten();
             let mut guard = guard;
             #[cfg(any(test, feature = "test-util"))]
             CURRENT_DISK_BLOCKING_QUEUE.with(|slot| {
@@ -2663,7 +2985,9 @@ impl DiskBlockingQueue {
                         .ready
                         .store(!state.jobs.is_empty(), std::sync::atomic::Ordering::Relaxed);
                     if job.is_none() {
-                        if lane != DiskBlockingLane::Fsync && state.idle_workers > 0 {
+                        if (lane != DiskBlockingLane::Fsync || !queue.fsync_idle_policy.keep_multiple_idle)
+                            && state.idle_workers > 0
+                        {
                             state.active_workers = state.active_workers.saturating_sub(1);
                             guard.state = DiskBlockingWorkerState::Retired;
                             return;
@@ -2681,16 +3005,44 @@ impl DiskBlockingQueue {
                     }
                     idle_polled = false;
                 } else {
+                    #[cfg(test)]
+                    {
+                        let hook = queue.before_idle_spin.lock().clone();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
                     let spin_iters = if lane == DiskBlockingLane::Fsync {
-                        FSYNC_WORKER_IDLE_SPIN_ITERS
+                        queue.fsync_idle_policy.spin_iters
                     } else {
                         WORKER_IDLE_SPIN_ITERS
                     };
+                    let spin_metrics = worker_metrics
+                        .as_ref()
+                        .filter(|_| spin_iters > 0)
+                        .map(|metrics| metrics.start_idle_spin());
+                    let mut spun = 0;
                     for _ in 0..spin_iters {
                         if queue.lane(lane).ready.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
                         std::hint::spin_loop();
+                        spun += 1;
+                    }
+                    if lane == DiskBlockingLane::Fsync
+                        && spin_iters > 0
+                        && spun == spin_iters
+                        && !queue.lane(lane).ready.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        for _ in 0..FSYNC_IDLE_YIELD_ITERS {
+                            std::thread::yield_now();
+                            if queue.lane(lane).ready.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(metrics) = spin_metrics {
+                        metrics.finish(spun);
                     }
                     // Recheck and retire under the same mutex used by enqueue.
                     idle_polled = true;
@@ -2989,6 +3341,37 @@ fn disk_namespace_mutation_lock_by_key(key: &[u8]) -> Arc<NamespaceMutationLock>
 static DISK_METADATA_MUTATION_LOCKS: LazyLock<ShardedPathLockRegistry<NamespaceMutationLock>> =
     LazyLock::new(ShardedPathLockRegistry::new);
 
+/// Distinct handle for the per-object metadata mutation lock domain so callers
+/// cannot accidentally swap metadata and namespace lock handles across stages.
+#[derive(Clone)]
+pub(crate) struct MetadataMutationLockHandle(Arc<NamespaceMutationLock>);
+
+#[cfg(all(test, unix))]
+impl MetadataMutationLockHandle {
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Distinct handle for the per-path namespace mutation lock domain.
+#[derive(Clone)]
+pub(in crate::disk) struct NamespaceMutationLockHandle(Arc<NamespaceMutationLock>);
+
+#[cfg(all(test, unix))]
+impl NamespaceMutationLockHandle {
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+pub(crate) fn lookup_metadata_mutation_lock(object: &Path) -> MetadataMutationLockHandle {
+    MetadataMutationLockHandle(DISK_METADATA_MUTATION_LOCKS.get_or_create(object, || AsyncMutex::new(())))
+}
+
+pub(in crate::disk) fn lookup_namespace_mutation_lock(path: &Path) -> NamespaceMutationLockHandle {
+    NamespaceMutationLockHandle(disk_namespace_mutation_lock(path))
+}
+
 /// Serializes the complete xl.meta read/modify/commit transaction. This domain
 /// precedes namespace/volume publication locks, whose narrower syscall leases
 /// may retain it after cancellation of the async caller.
@@ -3001,9 +3384,16 @@ pub(crate) async fn acquire_metadata_mutation_lease(
     object: &Path,
     owner: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<MetadataMutationLease> {
-    let lock = DISK_METADATA_MUTATION_LOCKS.get_or_create(object, || AsyncMutex::new(()));
+    let lock = lookup_metadata_mutation_lock(object);
+    acquire_metadata_mutation_lease_with_lock(&lock, owner).await
+}
+
+pub(crate) async fn acquire_metadata_mutation_lease_with_lock(
+    lock: &MetadataMutationLockHandle,
+    owner: Option<Arc<dyn Send + Sync>>,
+) -> Arc<MetadataMutationLease> {
     Arc::new(MetadataMutationLease {
-        _guard: lock.lock_owned().await,
+        _guard: lock.0.clone().lock_owned().await,
         _owner: owner,
     })
 }
@@ -3040,8 +3430,25 @@ pub(in crate::disk) async fn acquire_namespace_mutation_lease_with_owner(
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<NamespaceMutationLease> {
     let blocking_queue = disk_blocking_queue_for_path(path);
+    acquire_namespace_mutation_lease_with_queue(path, blocking_queue, namespace_owner).await
+}
+
+pub(in crate::disk) async fn acquire_namespace_mutation_lease_with_queue(
+    path: &Path,
+    blocking_queue: Arc<DiskBlockingQueue>,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+) -> Arc<NamespaceMutationLease> {
+    let lock = lookup_namespace_mutation_lock(path);
+    acquire_namespace_mutation_lease_with_lock_and_queue(&lock, blocking_queue, namespace_owner).await
+}
+
+pub(in crate::disk) async fn acquire_namespace_mutation_lease_with_lock_and_queue(
+    lock: &NamespaceMutationLockHandle,
+    blocking_queue: Arc<DiskBlockingQueue>,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+) -> Arc<NamespaceMutationLease> {
     Arc::new(NamespaceMutationLease {
-        _namespace_guard: disk_namespace_mutation_lock(path).lock_owned().await,
+        _namespace_guard: lock.0.clone().lock_owned().await,
         _staging_guard: None,
         _volume_guard: None,
         external_guard: Mutex::new(None),
@@ -3179,6 +3586,7 @@ pub(crate) mod file_sync_probe {
     static BLOCK: AtomicBool = AtomicBool::new(false);
     static GROUP_BATCHES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static BEFORE_GROUP_BATCH: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+    static AFTER_EMPTY_GROUP_BATCH: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
     const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
     pub(crate) struct ProbeGuard;
@@ -3206,6 +3614,7 @@ pub(crate) mod file_sync_probe {
             FAIL_ON_ATTEMPT.store(usize::MAX, Ordering::SeqCst);
             GROUP_BATCHES.lock().expect("file sync group batch recorder poisoned").clear();
             BEFORE_GROUP_BATCH.lock().expect("file sync group batch hook poisoned").take();
+            AFTER_EMPTY_GROUP_BATCH.lock().expect("empty group hook poisoned").take();
             ROOTS.write().expect("file sync probe lock poisoned").clear();
         }
     }
@@ -3217,6 +3626,7 @@ pub(crate) mod file_sync_probe {
         FAIL_ON_ATTEMPT.store(fail_on_attempt.unwrap_or(usize::MAX), Ordering::SeqCst);
         GROUP_BATCHES.lock().expect("file sync group batch recorder poisoned").clear();
         BEFORE_GROUP_BATCH.lock().expect("file sync group batch hook poisoned").take();
+        AFTER_EMPTY_GROUP_BATCH.lock().expect("empty group hook poisoned").take();
         {
             let _guard = BLOCK_MUTEX.lock().expect("file sync probe blocker poisoned");
             BLOCK.store(block, Ordering::SeqCst);
@@ -3349,8 +3759,20 @@ pub(crate) mod file_sync_probe {
         *BEFORE_GROUP_BATCH.lock().expect("file sync group batch hook poisoned") = Some(Box::new(hook));
     }
 
+    pub(crate) fn set_after_empty_group_batch(hook: impl FnOnce() + Send + 'static) {
+        *AFTER_EMPTY_GROUP_BATCH.lock().expect("empty group hook poisoned") = Some(Box::new(hook));
+    }
+
+    pub(super) fn run_after_empty_group_batch() {
+        let hook = AFTER_EMPTY_GROUP_BATCH.lock().expect("empty group hook poisoned").take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     pub(super) fn run_before_group_batch() {
-        if let Some(hook) = BEFORE_GROUP_BATCH.lock().expect("file sync group batch hook poisoned").take() {
+        let hook = BEFORE_GROUP_BATCH.lock().expect("file sync group batch hook poisoned").take();
+        if let Some(hook) = hook {
             hook();
         }
     }
@@ -3765,20 +4187,6 @@ pub async fn read_dir(path: impl AsRef<Path>, count: i32) -> std::io::Result<Vec
     Ok(volumes)
 }
 
-#[tracing::instrument(level = "debug", skip_all)]
-pub async fn rename_all(
-    src_file_path: impl AsRef<Path>,
-    dst_file_path: impl AsRef<Path>,
-    base_dir: impl AsRef<Path>,
-    publication_root: &PublicationRoot,
-) -> Result<()> {
-    reliable_rename(src_file_path, dst_file_path.as_ref(), base_dir, publication_root)
-        .await
-        .map_err(to_file_error)?;
-
-    Ok(())
-}
-
 /// Retain mutation ownership through both metadata publication and its directory
 /// barriers, even when the async caller stops waiting after the rename starts.
 pub(crate) async fn rename_metadata_and_sync_with_lease(
@@ -3821,6 +4229,19 @@ pub(crate) async fn fsync_dir_with_owner(path: &Path, namespace_owner: Option<Ar
         let _ = namespace_owner;
         fsync_dir_std(path)
     }
+}
+
+/// Preserve file, symlink, and empty-directory removal semantics while the
+/// actual filesystem executor retains namespace ownership after cancellation.
+pub(crate) async fn remove_with_owner(path: impl AsRef<Path>, namespace_owner: Option<Arc<dyn Send + Sync>>) -> io::Result<()> {
+    let path = path.as_ref().to_path_buf();
+    let lease = acquire_namespace_mutation_lease_with_owner(&path, namespace_owner).await;
+    run_blocking_namespace_operation(lease, move || {
+        #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+        prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
+        super::fs::remove_std(path)
+    })
+    .await
 }
 
 /// Retain namespace ownership in the actual filesystem executor after timeout.
@@ -4501,6 +4922,7 @@ pub(crate) mod multipart_source_syscall_failures {
     use super::*;
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub(crate) enum Stage {
+        Read,
         Create,
         Write,
         FileSync,
@@ -4508,7 +4930,7 @@ pub(crate) mod multipart_source_syscall_failures {
     }
     type Key = (Stage, PathBuf);
     struct Failure {
-        kind: io::ErrorKind,
+        error: Mutex<Option<io::Error>>,
         triggered: std::sync::atomic::AtomicUsize,
     }
     static FAILURES: LazyLock<Mutex<HashMap<Key, Arc<Failure>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -4533,9 +4955,12 @@ pub(crate) mod multipart_source_syscall_failures {
         }
     }
     pub(crate) fn fail_once(stage: Stage, path: &Path, kind: io::ErrorKind) -> FailureGuard {
+        fail_once_with_error(stage, path, io::Error::new(kind, "injected native physical syscall failure"))
+    }
+    pub(crate) fn fail_once_with_error(stage: Stage, path: &Path, error: io::Error) -> FailureGuard {
         let key = (stage, path.to_path_buf());
         let failure = Arc::new(Failure {
-            kind,
+            error: Mutex::new(Some(error)),
             triggered: std::sync::atomic::AtomicUsize::new(0),
         });
         assert!(
@@ -4544,13 +4969,21 @@ pub(crate) mod multipart_source_syscall_failures {
         );
         FailureGuard { key, failure }
     }
-    pub(super) fn check(stage: Stage, path: &Path) -> io::Result<()> {
+    pub(crate) fn check(stage: Stage, path: &Path) -> io::Result<()> {
         if let Some(failure) = FAILURES.lock().remove(&(stage, path.to_path_buf())) {
             failure.triggered.fetch_add(1, std::sync::atomic::Ordering::Release);
-            return Err(io::Error::new(failure.kind, "injected native physical syscall failure"));
+            return Err(failure.error.lock().take().expect("one-shot physical fault owns its error"));
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+static PREPARED_METADATA_SYNCS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(all(test, unix))]
+pub(crate) fn take_prepared_metadata_sync_count(destination: &Path) -> usize {
+    PREPARED_METADATA_SYNCS.lock().remove(destination).unwrap_or(0)
 }
 
 pub(crate) struct PreparedRenameSource {
@@ -4586,6 +5019,13 @@ impl PreparedRenameSource {
     pub(crate) fn sync_data(&self) -> io::Result<()> {
         #[cfg(test)]
         multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::FileSync, &self.test_destination)?;
+        #[cfg(all(test, unix))]
+        {
+            *PREPARED_METADATA_SYNCS
+                .lock()
+                .entry(self.test_destination.clone())
+                .or_default() += 1;
+        }
         let _sync = StageTimer::new(true, "disk_prepared_metadata_fdatasync");
         #[cfg(windows)]
         self.source.as_file().sync_data()?;
@@ -4637,12 +5077,20 @@ pub(crate) fn create_prepared_rename_source_with_commit_guard(
             let directories = &commit_guard.directories;
             let name = directories.file_name(src_file_path, true)?;
             directories.file_name(dst_file_path, false)?;
-            open_linux_relative(
-                &directories.source.file,
-                Path::new(name),
-                OFlags::CREATE | OFlags::TRUNC | OFlags::WRONLY,
-                Mode::from_raw_mode(0o666),
-            )?
+            if let Some(source_dir) = directories.source.get() {
+                open_linux_relative(
+                    &source_dir.file,
+                    Path::new(name),
+                    OFlags::CREATE | OFlags::TRUNC | OFlags::WRONLY,
+                    Mode::from_raw_mode(0o666),
+                )?
+            } else {
+                directories.root.open_relative(
+                    src_file_path,
+                    OFlags::CREATE | OFlags::TRUNC | OFlags::WRONLY,
+                    Mode::from_raw_mode(0o666),
+                )?
+            }
         };
         #[cfg(not(target_os = "linux"))]
         let source = std::fs::OpenOptions::new()
@@ -4667,6 +5115,65 @@ pub(crate) fn create_prepared_rename_source_with_commit_guard(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct ReadDestinationFile {
+    pub(crate) bytes: bytes::Bytes,
+    pub(crate) file: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_destination_file_handle_with_commit_guard(
+    file_path: &Path,
+    commit_guard: &RenameCommitGuard,
+) -> io::Result<Option<ReadDestinationFile>> {
+    use rustix::fs::{Mode, OFlags};
+    let directories = &commit_guard.directories;
+    let name = directories.file_name(file_path, false)?;
+    let Some(parent) = directories.destination.get() else {
+        return Ok(None);
+    };
+    match open_linux_relative(&parent.file, Path::new(name), OFlags::RDONLY, Mode::empty()) {
+        Ok(mut file) => {
+            let len = file.metadata()?.len();
+            let cap = usize::try_from(len).map_or(0, |len| len.saturating_add(1));
+            let mut data = Vec::with_capacity(cap);
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, len), &mut data)?;
+            Ok(Some(ReadDestinationFile {
+                bytes: bytes::Bytes::from(data),
+                file,
+            }))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unlink_flat_tmp_source_std(src_file_path: &Path, src_parent: &Path, publication_root: &PublicationRoot) {
+    use rustix::fs::{AtFlags, unlinkat};
+    let Some(name) = rustfs_utils::path::unix_direct_child_file_name(src_file_path, src_parent) else {
+        return;
+    };
+    if let Ok(source_dir) = publication_root.open_directory(src_parent) {
+        let _ = unlinkat(&source_dir, name, AtFlags::empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unlink_prepared_rename_source_with_commit_guard_std(src_file_path: &Path, commit_guard: &RenameCommitGuard) {
+    use rustix::fs::{AtFlags, unlinkat};
+    let directories = &commit_guard.directories;
+    let Ok(name) = directories.file_name(src_file_path, true) else {
+        return;
+    };
+    if let Some(source_dir) = directories.source.get()
+        && unlinkat(&*source_dir.file, name, AtFlags::empty()).is_ok()
+    {
+        return;
+    }
+    unlink_flat_tmp_source_std(src_file_path, &directories.source_path, &directories.root);
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn read_destination_file_with_commit_guard(
     file_path: &Path,
@@ -4674,23 +5181,7 @@ pub(crate) fn read_destination_file_with_commit_guard(
 ) -> io::Result<Option<Vec<u8>>> {
     #[cfg(target_os = "linux")]
     {
-        use rustix::fs::{Mode, OFlags};
-        let directories = &commit_guard.directories;
-        let name = directories.file_name(file_path, false)?;
-        let Some(parent) = directories.destination.get() else {
-            return Ok(None);
-        };
-        match open_linux_relative(&parent.file, Path::new(name), OFlags::RDONLY, Mode::empty()) {
-            Ok(mut file) => {
-                let len = file.metadata()?.len();
-                let cap = usize::try_from(len).map_or(0, |len| len.saturating_add(1));
-                let mut data = Vec::with_capacity(cap);
-                std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, len), &mut data)?;
-                Ok(Some(data))
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
+        Ok(read_destination_file_handle_with_commit_guard(file_path, commit_guard)?.map(|read| Vec::from(read.bytes)))
     }
     #[cfg(windows)]
     {
@@ -4701,6 +5192,216 @@ pub(crate) fn read_destination_file_with_commit_guard(
             ));
         }
         read_windows_relative_file(file_path, &commit_guard.destination_parent_guard)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn stage_inline_rollback_backup_with_commit_guard_std(
+    dst_file_path: &Path,
+    backup_parent: &Path,
+    backup_path: &Path,
+    old_destination_file: &ReadDestinationFile,
+    sync_backup: bool,
+    allow_hardlink: bool,
+    commit_guard: &RenameCommitGuard,
+) -> io::Result<()> {
+    stage_inline_rollback_backup_in_dir_with_commit_guard_std(
+        dst_file_path,
+        backup_parent,
+        backup_path,
+        old_destination_file,
+        sync_backup,
+        allow_hardlink,
+        false,
+        commit_guard,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_inline_rollback_backup_in_dir_with_commit_guard_std(
+    dst_file_path: &Path,
+    backup_parent: &Path,
+    backup_path: &Path,
+    old_destination_file: &ReadDestinationFile,
+    sync_backup: bool,
+    allow_hardlink: bool,
+    expect_existing_dir: bool,
+    commit_guard: &RenameCommitGuard,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, mkdirat, openat, unlinkat};
+    use rustix::io::Errno;
+    use std::os::fd::AsRawFd;
+
+    record_native_publication(backup_path);
+    let directories = &commit_guard.directories;
+    let _dst_file_name = directories.file_name(dst_file_path, false)?;
+    if backup_parent.parent() != Some(directories.destination_path.as_path()) || backup_path.parent() != Some(backup_parent) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rollback backup parent does not match commit guard",
+        ));
+    }
+    let rollback_dir_name = backup_parent
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rollback directory name is missing"))?;
+    let backup_name = backup_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rollback backup file name is missing"))?;
+    let dst_dir = directories
+        .destination
+        .get()
+        .ok_or_else(|| io::Error::other("missing destination commit directory"))?;
+    let old_metadata = old_destination_file.bytes.as_ref();
+    let proc_fd_path = format!("/proc/self/fd/{}", old_destination_file.file.as_raw_fd());
+
+    let mut last_err = None;
+    for attempt in 0..=2 {
+        let mut created_dir = false;
+        let rollback_dir_file = if expect_existing_dir {
+            match open_linux_relative(
+                &dst_dir.file,
+                Path::new(rollback_dir_name),
+                OFlags::RDONLY | OFlags::DIRECTORY,
+                Mode::empty(),
+            ) {
+                Ok(dir_file) => dir_file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    match mkdirat(&*dst_dir.file, rollback_dir_name, Mode::from_raw_mode(0o777)) {
+                        Ok(()) => created_dir = true,
+                        Err(Errno::EXIST) => {}
+                        Err(err) => return Err(io::Error::from(err)),
+                    }
+                    match open_linux_relative(
+                        &dst_dir.file,
+                        Path::new(rollback_dir_name),
+                        OFlags::RDONLY | OFlags::DIRECTORY,
+                        Mode::empty(),
+                    ) {
+                        Ok(dir_file) => dir_file,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound && attempt < 2 => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                        Err(err) => {
+                            if created_dir {
+                                let _ = unlinkat(&*dst_dir.file, rollback_dir_name, AtFlags::REMOVEDIR);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            match mkdirat(&*dst_dir.file, rollback_dir_name, Mode::from_raw_mode(0o777)) {
+                Ok(()) => created_dir = true,
+                Err(Errno::EXIST) => {}
+                Err(err) => return Err(io::Error::from(err)),
+            }
+            match open_linux_relative(
+                &dst_dir.file,
+                Path::new(rollback_dir_name),
+                OFlags::RDONLY | OFlags::DIRECTORY,
+                Mode::empty(),
+            ) {
+                Ok(dir_file) => dir_file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound && attempt < 2 => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => {
+                    if created_dir {
+                        let _ = unlinkat(&*dst_dir.file, rollback_dir_name, AtFlags::REMOVEDIR);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+        let stage_res = (|| -> io::Result<()> {
+            let linked = if allow_hardlink {
+                match linkat(CWD, proc_fd_path.as_str(), &rollback_dir_file, backup_name, AtFlags::SYMLINK_FOLLOW) {
+                    Ok(()) => true,
+                    Err(Errno::EXIST) => {
+                        match unlinkat(&rollback_dir_file, backup_name, AtFlags::empty()) {
+                            Ok(()) | Err(Errno::NOENT) => {}
+                            Err(err) => return Err(io::Error::from(err)),
+                        }
+                        linkat(CWD, proc_fd_path.as_str(), &rollback_dir_file, backup_name, AtFlags::SYMLINK_FOLLOW).is_ok()
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if linked {
+                if sync_backup && !old_metadata.is_empty() {
+                    old_destination_file.file.sync_data()?;
+                }
+            } else {
+                match unlinkat(&rollback_dir_file, backup_name, AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => {}
+                    Err(err) => return Err(io::Error::from(err)),
+                }
+                let mut file = std::fs::File::from(openat(
+                    &rollback_dir_file,
+                    backup_name,
+                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o666),
+                )?);
+                std::io::Write::write_all(&mut file, old_metadata)?;
+                if sync_backup && !old_metadata.is_empty() {
+                    file.sync_data()?;
+                }
+            }
+            if sync_backup {
+                #[cfg(test)]
+                fsync_dir_recorder::record_limited(backup_parent);
+                fsync_directory_handle_std(backup_parent, Some(&rollback_dir_file))?;
+            }
+            Ok(())
+        })();
+        match stage_res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let _ = unlinkat(&rollback_dir_file, backup_name, AtFlags::empty());
+                drop(rollback_dir_file);
+                if created_dir {
+                    let _ = unlinkat(&*dst_dir.file, rollback_dir_name, AtFlags::REMOVEDIR);
+                }
+                if err.kind() == io::ErrorKind::NotFound && attempt < 2 {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn discard_inline_rollback_backup_with_commit_guard_std(
+    rollback_dir_name: &str,
+    remove_empty_dir: bool,
+    commit_guard: &RenameCommitGuard,
+) {
+    use rustix::fs::{AtFlags, Mode, OFlags, unlinkat};
+
+    let Some(dst_dir) = commit_guard.directories.destination.get() else {
+        return;
+    };
+    if let Ok(rollback_dir_file) = open_linux_relative(
+        &dst_dir.file,
+        Path::new(rollback_dir_name),
+        OFlags::RDONLY | OFlags::DIRECTORY,
+        Mode::empty(),
+    ) {
+        let _ = unlinkat(&rollback_dir_file, crate::disk::STORAGE_FORMAT_FILE_BACKUP, AtFlags::empty());
+    }
+    if remove_empty_dir {
+        let _ = unlinkat(&*dst_dir.file, rollback_dir_name, AtFlags::REMOVEDIR);
     }
 }
 
@@ -4793,11 +5494,11 @@ pub(crate) async fn rename_all_with_prepared_source(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn rename_all_with_commit_guard_on_thread(source: &Path, destination: &Path, guard: &RenameCommitGuard) -> Result<()> {
-    guard.directories.prepare_destination().map_err(to_file_error)?;
-    #[cfg(test)]
-    prepared_publication_test_hooks::run_rename_destination(source, destination);
     #[cfg(any(test, feature = "test-util"))]
-    {
+    if prepared_publication_test_hooks::has_rename_hooks(source, destination) {
+        guard.directories.prepare_destination().map_err(to_file_error)?;
+        #[cfg(test)]
+        prepared_publication_test_hooks::run_rename_destination(source, destination);
         prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Rename, source);
         prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Rename, destination);
     }
@@ -4908,15 +5609,6 @@ pub(crate) fn rename_source_is_missing(src_file_path: &Path, publication_root: &
 #[cfg(not(windows))]
 pub(crate) fn rename_source_is_missing(src_file_path: &Path, _publication_root: &PublicationRoot) -> bool {
     matches!(std::fs::symlink_metadata(src_file_path), Err(err) if err.kind() == io::ErrorKind::NotFound)
-}
-
-async fn reliable_rename(
-    src_file_path: impl AsRef<Path>,
-    dst_file_path: impl AsRef<Path>,
-    base_dir: impl AsRef<Path>,
-    publication_root: &PublicationRoot,
-) -> io::Result<()> {
-    reliable_rename_inner(src_file_path, dst_file_path, base_dir, publication_root, true).await
 }
 
 async fn reliable_rename_inner(
@@ -5164,12 +5856,13 @@ pub(crate) async fn acquire_file_sync_admission(disk_permits: Arc<Semaphore>) ->
 /// Keep the disk admission and namespace lease with the blocking syscall if
 /// the async waiter is cancelled. The process-wide admission remains with the
 /// waiter so cancellation cannot starve healthy disks.
+#[cfg(any(unix, test))]
 pub(crate) async fn run_blocking_namespace_file_sync_operation<T: Send + 'static>(
     lease: Arc<NamespaceMutationLease>,
     admission: &FileSyncAdmission,
     operation: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    run_blocking_namespace_file_sync_operation_with_global(lease, admission, &FILE_SYNC_PERMITS, operation).await
+    run_cancellable_blocking_namespace_file_sync_operation(lease, admission, move |_| operation()).await
 }
 
 pub(crate) async fn run_cancellable_blocking_namespace_file_sync_operation<T: Send + 'static>(
@@ -5180,31 +5873,13 @@ pub(crate) async fn run_cancellable_blocking_namespace_file_sync_operation<T: Se
     run_cancellable_blocking_namespace_file_sync_operation_with_global(lease, admission, &FILE_SYNC_PERMITS, operation).await
 }
 
-async fn run_blocking_namespace_file_sync_operation_with_global<T: Send + 'static>(
-    lease: Arc<NamespaceMutationLease>,
-    admission: &FileSyncAdmission,
-    global_permits: &Semaphore,
-    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    run_cancellable_blocking_namespace_file_sync_operation_with_global(lease, admission, global_permits, move |_| operation())
-        .await
-}
-
 async fn run_cancellable_blocking_namespace_file_sync_operation_with_global<T: Send + 'static>(
     lease: Arc<NamespaceMutationLease>,
     admission: &FileSyncAdmission,
     global_permits: &Semaphore,
     operation: impl FnOnce(&dyn Fn() -> bool) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    let wait_started = rustfs_io_metrics::put_stage_timer();
-    let global_permit = global_permits
-        .acquire()
-        .await
-        .map_err(|_| io::Error::other("global file sync concurrency limiter closed"))?;
-    rustfs_io_metrics::record_put_object_stage_duration_from(
-        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_GLOBAL_FILE_SYNC_PERMIT_WAIT,
-        wait_started,
-    );
+    let global_permit = acquire_global_file_sync_permit(global_permits).await?;
     let disk_permit = admission.disk_permit.clone();
     let queue = Arc::clone(&lease.blocking_queue);
     let result = queue
@@ -5216,6 +5891,19 @@ async fn run_cancellable_blocking_namespace_file_sync_operation_with_global<T: S
         .await;
     drop(global_permit);
     result
+}
+
+async fn acquire_global_file_sync_permit(global_permits: &Semaphore) -> io::Result<SemaphorePermit<'_>> {
+    let wait_started = rustfs_io_metrics::put_stage_timer();
+    let permit = global_permits
+        .acquire()
+        .await
+        .map_err(|_| io::Error::other("global file sync concurrency limiter closed"))?;
+    rustfs_io_metrics::record_put_object_stage_duration_from(
+        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_GLOBAL_FILE_SYNC_PERMIT_WAIT,
+        wait_started,
+    );
+    Ok(permit)
 }
 
 pub(crate) async fn fsync_dir_with_namespace_file_sync_limit(
@@ -5716,7 +6404,18 @@ impl PublicationRoot {
         #[cfg(target_os = "linux")]
         let io_path = {
             use std::os::fd::AsRawFd;
-            Arc::new(PathBuf::from(format!("/proc/self/fd/{}/.", directory.as_raw_fd())))
+            use std::os::unix::fs::MetadataExt;
+            let proc_alias = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+            if let Ok(metadata) = directory.metadata()
+                && metadata.is_dir()
+            {
+                let identity = (metadata.dev(), metadata.ino());
+                NATIVE_PUBLICATION_HISTORY
+                    .lock()
+                    .live_proc_roots
+                    .insert(proc_alias.clone(), (identity, Arc::downgrade(&directory)));
+            }
+            Arc::new(proc_alias.join("."))
         };
 
         Ok(Self {
@@ -5839,7 +6538,7 @@ impl PublicationRoot {
     }
 
     #[cfg(target_os = "linux")]
-    fn open_directory(&self, path: &Path) -> io::Result<std::fs::File> {
+    pub(crate) fn open_directory(&self, path: &Path) -> io::Result<std::fs::File> {
         self.open_relative(
             path,
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
@@ -6017,8 +6716,7 @@ pub(crate) struct RenameCommitGuard {
 #[cfg(target_os = "linux")]
 struct LinuxCommitDirectory {
     file: Arc<std::fs::File>,
-    device: u64,
-    inode: u64,
+    identity: std::sync::OnceLock<(u64, u64)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -6028,9 +6726,37 @@ impl LinuxCommitDirectory {
         let metadata = file.metadata()?;
         Ok(Self {
             file: Arc::new(file),
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            identity: std::sync::OnceLock::from((metadata.dev(), metadata.ino())),
         })
+    }
+
+    fn new_lazy(file: std::fs::File) -> Self {
+        Self {
+            file: Arc::new(file),
+            identity: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn identity(&self) -> io::Result<(u64, u64)> {
+        if let Some(&id) = self.identity.get() {
+            return Ok(id);
+        }
+        use std::os::unix::fs::MetadataExt;
+        let metadata = self.file.metadata()?;
+        let id = (metadata.dev(), metadata.ino());
+        let _ = self.identity.set(id);
+        Ok(id)
+    }
+
+    fn clone_shared(&self) -> Self {
+        let identity = std::sync::OnceLock::new();
+        if let Some(&id) = self.identity.get() {
+            let _ = identity.set(id);
+        }
+        Self {
+            file: Arc::clone(&self.file),
+            identity,
+        }
     }
 }
 
@@ -6039,7 +6765,7 @@ struct LinuxCommitDirectories {
     root: PublicationRoot,
     source_path: PathBuf,
     destination_path: PathBuf,
-    source: LinuxCommitDirectory,
+    source: std::sync::OnceLock<LinuxCommitDirectory>,
     destination: std::sync::OnceLock<LinuxCommitDirectory>,
     destination_ancestors: std::sync::OnceLock<Vec<std::fs::File>>,
     destination_base: PathBuf,
@@ -6057,10 +6783,22 @@ impl LinuxCommitDirectories {
                 .pop()
                 .ok_or_else(|| io::Error::other("missing destination directory guard"))?,
         );
-        let directory = LinuxCommitDirectory::new(directory)?;
+        let directory = LinuxCommitDirectory::new_lazy(directory);
         let ancestors = parents.into_iter().map(std::fs::File::from).collect();
         let _ = self.destination_ancestors.set(ancestors);
         Ok(self.destination.get_or_init(|| directory))
+    }
+
+    fn ensure_source_eager(&self) -> io::Result<&LinuxCommitDirectory> {
+        if let Some(source) = self.source.get() {
+            let _ = source.identity()?;
+            return Ok(source);
+        }
+        let directory = LinuxCommitDirectory::new(self.root.open_directory(&self.source_path)?)?;
+        let _ = self.source.set(directory);
+        self.source
+            .get()
+            .ok_or_else(|| io::Error::other("missing source commit directory"))
     }
 
     fn file_name<'a>(&self, path: &'a Path, source: bool) -> io::Result<&'a std::ffi::OsStr> {
@@ -6073,18 +6811,20 @@ impl LinuxCommitDirectories {
         use std::os::unix::fs::MetadataExt;
         // A pinned directory may have been unlinked or replaced. Do not report a
         // successful publication into a detached object tree.
+        let source = self.ensure_source_eager()?;
+        let source_identity = source.identity()?;
         let current = self.root.open_directory(&self.source_path)?.metadata()?;
-        if (current.dev(), current.ino()) != (self.source.device, self.source.inode) {
+        if (current.dev(), current.ino()) != source_identity {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "commit directory identity changed"));
         }
         let destination = self.prepare_destination()?;
-        if check_destination
-            && ((self.source.device, self.source.inode) != (destination.device, destination.inode)
-                || self.source_path.as_os_str() != self.destination_path.as_os_str())
-        {
-            let current = self.root.open_directory(&self.destination_path)?.metadata()?;
-            if (current.dev(), current.ino()) != (destination.device, destination.inode) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "commit directory identity changed"));
+        if check_destination {
+            let destination_identity = destination.identity()?;
+            if source_identity != destination_identity || self.source_path.as_os_str() != self.destination_path.as_os_str() {
+                let current = self.root.open_directory(&self.destination_path)?.metadata()?;
+                if (current.dev(), current.ino()) != destination_identity {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "commit directory identity changed"));
+                }
             }
         }
         Ok(())
@@ -6095,12 +6835,42 @@ impl LinuxCommitDirectories {
         let source_name = self.file_name(source, true)?;
         let destination_name = self.file_name(destination, false)?;
         let destination_was_prepared = self.destination.get().is_some();
+        let source_was_prepared = self.source.get().is_some();
         let destination_parent = self.prepare_destination()?;
-        self.validate(destination_was_prepared)?;
+        let source_dir = if source_was_prepared || prepared.is_none() {
+            self.validate(destination_was_prepared)?;
+            self.source
+                .get()
+                .ok_or_else(|| io::Error::other("missing source commit directory"))?
+        } else {
+            if destination_was_prepared {
+                use std::os::unix::fs::MetadataExt;
+                let destination_identity = destination_parent.identity()?;
+                let current = self.root.open_directory(&self.destination_path)?.metadata()?;
+                if (current.dev(), current.ino()) != destination_identity {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "commit directory identity changed"));
+                }
+            }
+            let dir = self.root.open_directory(&self.source_path)?;
+            self.source.get_or_init(|| LinuxCommitDirectory::new_lazy(dir))
+        };
         let mut attempt = 0;
         loop {
             if let Some(prepared) = prepared {
-                let metadata = rustix::fs::statat(&*self.source.file, source_name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+                let metadata = match rustix::fs::statat(&*source_dir.file, source_name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(metadata) => metadata,
+                    Err(rustix::io::Errno::NOENT) if !source_was_prepared => {
+                        use std::os::unix::fs::MetadataExt;
+                        if prepared.source.metadata().is_ok_and(|meta| meta.nlink() > 0) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "rename source identity changed while publication was prepared",
+                            ));
+                        }
+                        return Err(io::Error::from(rustix::io::Errno::NOENT));
+                    }
+                    Err(err) => return Err(io::Error::from(err)),
+                };
                 if (prepared.path.as_os_str() != source.as_os_str() && prepared.path != source)
                     || metadata.st_dev != prepared.device
                     || metadata.st_ino != prepared.inode
@@ -6112,7 +6882,7 @@ impl LinuxCommitDirectories {
                 }
             }
             let started = rustfs_io_metrics::put_stage_timer();
-            let result = rustix::fs::renameat(&*self.source.file, source_name, &*destination_parent.file, destination_name)
+            let result = rustix::fs::renameat(&*source_dir.file, source_name, &*destination_parent.file, destination_name)
                 .map_err(io::Error::from);
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_RENAME_SYSCALL,
@@ -6209,11 +6979,12 @@ impl RenameDestinationPathGuard {
         {
             let _ = self;
             before_publish()?;
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(file_path)?;
+            match std::fs::remove_file(file_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(file_path)?;
             std::io::Write::write_all(&mut file, data)?;
             if sync_file {
                 file.sync_data()?;
@@ -6227,6 +6998,16 @@ impl RenameDestinationPathGuard {
 }
 
 impl RenameCommitGuard {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_prepared_destination(&self) -> bool {
+        self.directories.destination.get().is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ensure_source_pinned(&self) -> io::Result<()> {
+        self.directories.ensure_source_eager().map(|_| ())
+    }
+
     #[cfg(windows)]
     pub(crate) fn lock_source_directory_for_path_access(&self, directory: &Path) -> io::Result<RenameDestinationPathGuard> {
         if directory != self.source_parent {
@@ -6321,19 +7102,16 @@ pub(crate) fn multipart_payload_commit_guard_std(
     original.validate(true)?;
     let source = LinuxCommitDirectory::new(original.root.open_directory(source_parent)?)?;
     let destination = original.prepare_destination()?;
+    let _ = destination.identity()?;
     // Clone the pinned file identity, never recapture the target pathname
     // between payload and canonical-head publication.
-    let destination = LinuxCommitDirectory {
-        file: Arc::clone(&destination.file),
-        device: destination.device,
-        inode: destination.inode,
-    };
+    let destination = destination.clone_shared();
     Ok(RenameCommitGuard {
         directories: Arc::new(LinuxCommitDirectories {
             root: original.root.clone(),
             source_path: source_parent.to_path_buf(),
             destination_path: original.destination_path.clone(),
-            source,
+            source: std::sync::OnceLock::from(source),
             destination: std::sync::OnceLock::from(destination),
             destination_ancestors: std::sync::OnceLock::new(),
             destination_base: original.destination_base.clone(),
@@ -6384,6 +7162,36 @@ pub(crate) async fn multipart_payload_commit_guard(
     run_blocking_namespace_operation(lease, operation).await
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_rename_commit_guard_flat_inline(
+    source_parent: &Path,
+    destination_parent: &Path,
+    destination_base: &Path,
+    publication_root: &PublicationRoot,
+) -> io::Result<RenameCommitGuard> {
+    existing_base_directory_suffix(destination_parent, destination_base)?;
+    publication_root.relative_path(source_parent)?;
+    let destination = std::sync::OnceLock::new();
+    match publication_root.open_directory(destination_parent) {
+        Ok(directory) => {
+            let _ = destination.set(LinuxCommitDirectory::new_lazy(directory));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok(RenameCommitGuard {
+        directories: Arc::new(LinuxCommitDirectories {
+            root: publication_root.clone(),
+            source_path: source_parent.to_path_buf(),
+            destination_path: destination_parent.to_path_buf(),
+            source: std::sync::OnceLock::new(),
+            destination,
+            destination_ancestors: std::sync::OnceLock::new(),
+            destination_base: destination_base.to_path_buf(),
+        }),
+    })
+}
+
 pub(crate) fn prepare_rename_commit_guard(
     source_parent: &Path,
     destination_parent: &Path,
@@ -6393,18 +7201,15 @@ pub(crate) fn prepare_rename_commit_guard(
     #[cfg(target_os = "linux")]
     {
         existing_base_directory_suffix(destination_parent, destination_base)?;
-        let source = LinuxCommitDirectory::new(publication_root.open_directory(source_parent)?)?;
+        let source = LinuxCommitDirectory::new_lazy(publication_root.open_directory(source_parent)?);
         let destination = std::sync::OnceLock::new();
         if source_parent == destination_parent {
-            let _ = destination.set(LinuxCommitDirectory {
-                file: Arc::clone(&source.file),
-                device: source.device,
-                inode: source.inode,
-            });
+            let _ = source.identity()?;
+            let _ = destination.set(source.clone_shared());
         } else {
             match publication_root.open_directory(destination_parent) {
                 Ok(directory) => {
-                    let _ = destination.set(LinuxCommitDirectory::new(directory)?);
+                    let _ = destination.set(LinuxCommitDirectory::new_lazy(directory));
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
@@ -6415,7 +7220,7 @@ pub(crate) fn prepare_rename_commit_guard(
                 root: publication_root.clone(),
                 source_path: source_parent.to_path_buf(),
                 destination_path: destination_parent.to_path_buf(),
-                source,
+                source: std::sync::OnceLock::from(source),
                 destination,
                 destination_ancestors: std::sync::OnceLock::new(),
                 destination_base: destination_base.to_path_buf(),
@@ -7513,15 +8318,8 @@ fn same_parent_commit_guard(
 ) -> io::Result<RenameCommitGuard> {
     #[cfg(target_os = "linux")]
     let same_dir = if let Some(directory_guard) = directory_guard.filter(|g| g.directories.source_path == parent) {
-        let dir = &directory_guard.directories.source;
-        Some((
-            directory_guard.directories.root.clone(),
-            LinuxCommitDirectory {
-                file: Arc::clone(&dir.file),
-                device: dir.device,
-                inode: dir.inode,
-            },
-        ))
+        let dir = directory_guard.directories.ensure_source_eager()?;
+        Some((directory_guard.directories.root.clone(), dir.clone_shared()))
     } else if let Some(fd) = leaf_fd {
         existing_base_directory_suffix(parent, base)?;
         Some((publication_root.clone(), LinuxCommitDirectory::new(std::fs::File::from(fd))?))
@@ -7541,16 +8339,13 @@ fn same_parent_commit_guard(
     };
     #[cfg(target_os = "linux")]
     if let Some((root, dir)) = same_dir {
+        let source_dir = dir.clone_shared();
         return Ok(RenameCommitGuard {
             directories: Arc::new(LinuxCommitDirectories {
                 root,
                 source_path: parent.to_path_buf(),
                 destination_path: parent.to_path_buf(),
-                source: LinuxCommitDirectory {
-                    file: Arc::clone(&dir.file),
-                    device: dir.device,
-                    inode: dir.inode,
-                },
+                source: std::sync::OnceLock::from(source_dir),
                 destination: std::sync::OnceLock::from(dir),
                 destination_ancestors: std::sync::OnceLock::new(),
                 destination_base: base.to_path_buf(),
@@ -7733,7 +8528,8 @@ pub(crate) fn rename_multipart_source_owned_std(
         }
         precondition()?;
         guard.directories.rename(source, destination, Some(&pinned_source))?;
-        fsync_directory_handle_std(source_parent, Some(&guard.directories.source.file))?;
+        let source_dir = guard.directories.ensure_source_eager()?;
+        fsync_directory_handle_std(source_parent, Some(&source_dir.file))?;
         fsync_commit_directory_limited_std(destination_parent, &guard)?;
     }
     #[cfg(not(target_os = "linux"))]
@@ -8024,6 +8820,8 @@ pub(crate) fn read_multipart_source_metadata_in_pinned(
     base: &Path,
     publication_root: &PublicationRoot,
 ) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::Read, &parent.join(name))?;
     read_multipart_metadata_in_pinned(pinned, parent, name, base, publication_root, Some(16 * 1024 * 1024))
 }
 
@@ -9002,8 +9800,12 @@ mod tests {
         let file_groups = Arc::new(FileFdatasyncGroupCommit::default());
         let disk_permits = Arc::new(Semaphore::new(1));
         let (_, dst_worker) = dst_groups.enqueue_for_test(dir.path()).unwrap();
-        let (_, file_worker) = file_groups
-            .enqueue(disk_permits.clone(), vec![dir.path().join("one")])
+        let FileFdatasyncEnqueued {
+            result_rx: _,
+            worker: file_worker,
+            follower: _,
+        } = file_groups
+            .enqueue(disk_permits.clone(), vec![dir.path().join("one")], true)
             .unwrap();
         assert!(dst_worker.is_some());
         assert!(file_worker.is_some());
@@ -9012,8 +9814,12 @@ mod tests {
         std::thread::spawn(move || {
             use_current_runtime_for_fsync();
             let (_, dst_worker) = cleanup_dst_groups.enqueue_for_test(dir.path()).unwrap();
-            let (_, file_worker) = cleanup_file_groups
-                .enqueue(disk_permits, vec![dir.path().join("two")])
+            let FileFdatasyncEnqueued {
+                result_rx: _,
+                worker: file_worker,
+                follower: _,
+            } = cleanup_file_groups
+                .enqueue(disk_permits, vec![dir.path().join("two")], true)
                 .unwrap();
             assert!(dst_worker.is_some(), "cleanup must not join a foreground directory worker");
             assert!(file_worker.is_some(), "cleanup must not join a foreground file worker");
@@ -9113,7 +9919,7 @@ mod tests {
         let dst_file_path = dst_file_path.as_ref();
         let base_dir = base_dir.as_ref();
         let publication_root = test_publication_root(&[src_file_path, dst_file_path, base_dir]);
-        super::rename_all(src_file_path, dst_file_path, base_dir, &publication_root).await
+        super::rename_all_with_owner(src_file_path, dst_file_path, base_dir, &publication_root, None).await
     }
 
     async fn rename_all_ignore_missing_source(
@@ -9958,7 +10764,7 @@ mod tests {
         let configured_dst = configured_base.join("object");
         std::fs::create_dir(&configured_base).expect("create bucket through configured root");
         std::fs::write(&configured_src, b"configured").expect("write staged object through configured root");
-        super::rename_all(&configured_src, &configured_dst, &configured_base, &publication_root)
+        super::rename_all_with_owner(&configured_src, &configured_dst, &configured_base, &publication_root, None)
             .await
             .expect("publish a configured path relative to the pinned root");
         assert_eq!(
@@ -9971,7 +10777,7 @@ mod tests {
         let resolved_dst = resolved_base.join("object");
         std::fs::create_dir(&resolved_base).expect("create bucket through resolved root");
         std::fs::write(&resolved_src, b"resolved").expect("write staged object through resolved root");
-        super::rename_all(&resolved_src, &resolved_dst, &resolved_base, &publication_root)
+        super::rename_all_with_owner(&resolved_src, &resolved_dst, &resolved_base, &publication_root, None)
             .await
             .expect("publish a resolved path relative to the pinned root");
 
@@ -10391,7 +11197,7 @@ mod tests {
         std::fs::write(&dst, b"uncommitted-metadata").expect("write metadata to replace");
         let publication_root = PublicationRoot::new(temp_dir.path()).expect("open publication root above the object tree");
 
-        super::rename_all(&src, &dst, &object_dir, &publication_root)
+        super::rename_all_with_owner(&src, &dst, &object_dir, &publication_root, None)
             .await
             .expect("a rollback source below its destination parent must not conflict with its own guards");
 
@@ -11539,11 +12345,20 @@ mod tests {
         let second_owner = second_ctx.begin_namespace_commit();
         let first_probe = Arc::downgrade(&first_owner);
         let second_probe = Arc::downgrade(&second_owner);
+        let disk_permits = Arc::new(Semaphore::new(2));
+        let first_admission = acquire_file_sync_admission(disk_permits.clone())
+            .await
+            .expect("first disk slot");
+        let second_admission = acquire_file_sync_admission(disk_permits.clone())
+            .await
+            .expect("second disk slot");
+        let global_permits = Arc::new(Semaphore::new(1));
         let (first_rx, group) = with_background_resource_unit(resources[0].acquire().await, async {
             DST_DIR_FSYNC_GROUP_COMMIT
                 .enqueue_opened(
                     OpenedDstDirFsyncGroup::open(&dir).expect("open first waiter directory"),
                     Some(first_owner),
+                    Some(&first_admission),
                 )
                 .expect("queue first real waiter")
         })
@@ -11554,6 +12369,7 @@ mod tests {
                 .enqueue_opened(
                     OpenedDstDirFsyncGroup::open(&dir).expect("open second waiter directory"),
                     Some(second_owner),
+                    Some(&second_admission),
                 )
                 .expect("queue second real waiter")
         })
@@ -11567,12 +12383,18 @@ mod tests {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();
             });
-        let worker = tokio::spawn(run_dst_dir_fsync_group_worker(group.clone()));
+        drop((first_admission, second_admission));
+        let worker = tokio::spawn({
+            let group = group.clone();
+            let global_permits = global_permits.clone();
+            async move { run_dst_dir_fsync_group_worker(group, &global_permits).await }
+        });
         tokio::time::timeout(Duration::from_secs(5), entered_rx)
             .await
             .expect("batch must reach its physical fsync")
             .expect("physical fsync entry");
         assert_eq!(fsync_dir_recorder::grouped_batch_sizes(&dir), vec![2]);
+        assert_eq!(global_permits.available_permits(), 0, "one physical sync must reserve the global slot");
         assert!(
             group.inner.lock().pending.is_empty(),
             "both waiters were transferred into the physical batch"
@@ -11586,6 +12408,7 @@ mod tests {
                 .enqueue_opened(
                     OpenedDstDirFsyncGroup::open(&dir).expect("open queued waiter directory"),
                     Some(queued_owner),
+                    None,
                 )
                 .expect("queue a waiter after the physical batch was frozen")
         })
@@ -11605,6 +12428,8 @@ mod tests {
         let first_pending = first_ctx.namespace_commits_pending() && first_probe.upgrade().is_some();
         let second_pending = second_ctx.namespace_commits_pending() && second_probe.upgrade().is_some();
         let retained_resources = resources.each_ref().map(|gate| gate.snapshot().active);
+        let retained_disk_permits = disk_permits.available_permits();
+        let released_global_permits = global_permits.available_permits();
         let generations = (first_ctx.namespace_commit_generation(), second_ctx.namespace_commit_generation());
         drop(release_tx);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -11634,6 +12459,38 @@ mod tests {
         assert!(!second_ctx.namespace_commits_pending());
         assert!(first_ctx.namespace_commit_generation() > generations.0);
         assert!(second_ctx.namespace_commit_generation() > generations.1);
+        assert_eq!(retained_disk_permits, 0, "both disk slots must survive abort while the syscall runs");
+        assert_eq!(released_global_permits, 1, "abort must restore capacity for other disks");
+        assert_eq!(disk_permits.available_permits(), 2, "both disk slots return after fsync");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(dst_dir_fsync_group_commit)]
+    async fn grouped_fsync_propagates_closed_global_limit_without_syncing() {
+        let directory = tempdir().expect("fixture directory");
+        let disk_permits = Arc::new(Semaphore::new(1));
+        let admission = acquire_file_sync_admission(disk_permits.clone()).await.expect("disk slot");
+        let (result, worker) = DST_DIR_FSYNC_GROUP_COMMIT
+            .enqueue_opened(
+                OpenedDstDirFsyncGroup::open(directory.path()).expect("open fixture"),
+                None,
+                Some(&admission),
+            )
+            .expect("enqueue waiter");
+        drop(admission);
+        let global_permits = Semaphore::new(0);
+        global_permits.close();
+        run_dst_dir_fsync_group_worker(worker.expect("first waiter starts worker"), &global_permits).await;
+
+        let error = result
+            .await
+            .expect("worker reports completion")
+            .expect_err("closed limiter must reject fsync");
+        assert_eq!(&*error.message, "global file sync concurrency limiter closed");
+        assert!(!fsync_dir_recorder::was_fsynced(directory.path()));
+        assert_eq!(disk_permits.available_permits(), 1);
+        assert_eq!(DST_DIR_FSYNC_GROUP_COMMIT.counts_for_test(), (0, 0));
     }
 
     #[cfg(unix)]
@@ -11649,10 +12506,11 @@ mod tests {
             .enqueue_opened(
                 OpenedDstDirFsyncGroup::open(temp_dir.path()).expect("open queued waiter directory"),
                 Some(owner),
+                None,
             )
             .expect("queue a real waiter");
         let group = group.expect("first waiter starts the group");
-        let worker = run_dst_dir_fsync_group_worker(group.clone());
+        let worker = run_dst_dir_fsync_group_worker(group.clone(), &FILE_SYNC_PERMITS);
         assert!(ctx.namespace_commits_pending());
         drop(worker);
         assert!(rx.await.is_err(), "shutdown before first poll must release the waiter");
@@ -11729,9 +12587,12 @@ mod tests {
             .enqueue_for_test(temp_dir.path())
             .expect("enqueue old group");
         let old_group = old_worker.expect("old group starts a worker");
-        tokio::time::timeout(Duration::from_secs(5), run_dst_dir_fsync_group_worker(old_group.clone()))
-            .await
-            .expect("old worker must finish its actual fsync");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_dst_dir_fsync_group_worker(old_group.clone(), &FILE_SYNC_PERMITS),
+        )
+        .await
+        .expect("old worker must finish its actual fsync");
         assert!(old_rx.await.expect("old worker reports completion").is_ok());
         assert!(fsync_dir_recorder::was_fsynced(temp_dir.path()));
         assert_eq!(fsync_dir_recorder::grouped_batch_sizes(temp_dir.path()), vec![1]);
@@ -11745,11 +12606,12 @@ mod tests {
             .enqueue_opened(
                 OpenedDstDirFsyncGroup::open(temp_dir.path()).expect("open successor directory"),
                 Some(owner),
+                None,
             )
             .expect("enqueue successor owner");
         let successor = successor_worker.expect("successor starts a new group");
         assert!(!Arc::ptr_eq(&old_group, &successor));
-        let worker = run_dst_dir_fsync_group_worker(successor.clone());
+        let worker = run_dst_dir_fsync_group_worker(successor.clone(), &FILE_SYNC_PERMITS);
         // The stale Arc represents W1 resuming after another worker removed G.
         DST_DIR_FSYNC_GROUP_COMMIT.remove_idle_group(&old_group);
         assert!(ctx.namespace_commits_pending());
@@ -11960,11 +12822,16 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let waiter_global_permits = global_permits.clone();
         let waiter = tokio::spawn(async move {
-            run_blocking_namespace_file_sync_operation_with_global(lease, &admission, waiter_global_permits.as_ref(), move || {
-                entered_tx.send(()).expect("signal blocking work");
-                release_rx.recv().expect("wait for blocking work release");
-                Ok(())
-            })
+            run_cancellable_blocking_namespace_file_sync_operation_with_global(
+                lease,
+                &admission,
+                waiter_global_permits.as_ref(),
+                move |_| {
+                    entered_tx.send(()).expect("signal blocking work");
+                    release_rx.recv().expect("wait for blocking work release");
+                    Ok(())
+                },
+            )
             .await
         });
 
@@ -12141,6 +13008,7 @@ mod tests {
         .expect("second waiter should enqueue before releasing the grouped batch");
         release_batch_tx.send(()).expect("release group batch hook");
         file_sync_probe::wait_for_active(1).await;
+        assert_eq!(file_sync_probe::attempts(), 1, "claimed files must not enter an independent sync");
 
         assert_eq!(
             file_sync_probe::group_batches(),
@@ -12165,6 +13033,258 @@ mod tests {
             "second source directory must still be fsynced"
         );
         assert_eq!(file_fdatasync_group_commit_counts_for_test(), (0, 0, 0));
+    }
+
+    async fn assert_file_fdatasync_follower_timeout_ownership(fail_sync: bool) {
+        use std::sync::mpsc;
+
+        let _group_commit = set_file_fdatasync_group_commit_for_test(true);
+        set_file_fdatasync_group_commit_wait_for_test(0);
+        file_fdatasync_group_commit_override::set_follower_timeout_micros(1_000);
+        clear_file_fdatasync_group_commit_for_test();
+        let temp_dir = tempdir().expect("create temp dir");
+        let first_dir = temp_dir.path().join("first");
+        let second_dir = temp_dir.path().join("second");
+        std::fs::create_dir(&first_dir).expect("create leader dir");
+        std::fs::create_dir(&second_dir).expect("create follower dir");
+        std::fs::write(first_dir.join("part.1"), b"first").expect("write leader part");
+        std::fs::write(second_dir.join("part.1"), b"second").expect("write follower part");
+        let _probe = if fail_sync {
+            file_sync_probe::set_failing_blocking(&second_dir)
+        } else {
+            file_sync_probe::set_blocking(&second_dir)
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        file_sync_probe::set_before_group_batch(move || {
+            entered_tx.send(()).expect("signal paused group worker");
+            release_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("release paused group worker");
+        });
+        let limiter = file_sync_limiter();
+        let leader_limiter = limiter.clone();
+        let leader_path = first_dir.clone();
+        let leader = tokio::spawn(async move { sync_dir_files_with_limiter(leader_path, leader_limiter).await });
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)))
+            .await
+            .expect("join group signal waiter")
+            .expect("group worker paused before claiming files");
+        let follower_path = second_dir.clone();
+        let follower = tokio::spawn(async move { sync_dir_files_with_limiter(follower_path, limiter).await });
+        if !fail_sync {
+            file_sync_probe::wait_for_active(1).await;
+            file_sync_probe::release();
+        }
+        let follower_result = tokio::time::timeout(Duration::from_secs(30), follower)
+            .await
+            .expect("follower completes while group worker is paused")
+            .expect("join follower");
+        let queued_counts = file_fdatasync_group_commit_counts_for_test();
+        let follower_dir_synced = fsync_dir_recorder::was_fsynced(&second_dir);
+        if follower_result.is_ok() {
+            std::fs::rename(&second_dir, temp_dir.path().join("published")).expect("publish follower before group resumes");
+        }
+        release_tx.send(()).expect("resume original group worker");
+        let leader_result = tokio::time::timeout(Duration::from_secs(30), leader)
+            .await
+            .expect("leader completes")
+            .expect("join leader");
+        assert_eq!(queued_counts, (1, 1, 1), "detached follower returns its group queue budget");
+        assert!(
+            leader_result.is_ok(),
+            "original batch must never reopen the detached source: {leader_result:?}"
+        );
+        assert_eq!(file_sync_probe::group_batches(), vec![1], "only the leader remains in the original batch");
+        assert_eq!(file_fdatasync_group_commit_counts_for_test(), (0, 0, 0));
+        assert!(fsync_dir_recorder::was_fsynced(&first_dir));
+        if fail_sync {
+            assert!(follower_result.is_err(), "independent sync failure must reach the caller");
+            assert!(!follower_dir_synced, "failed file sync must prevent directory fsync");
+        } else {
+            follower_result.expect("independent sync succeeds");
+            assert!(follower_dir_synced, "follower must sync its source directory before publication");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(file_sync_probe)]
+    async fn file_fdatasync_group_commit_follower_timeout_detaches_before_rename() {
+        assert_file_fdatasync_follower_timeout_ownership(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(file_sync_probe)]
+    async fn file_fdatasync_group_commit_follower_timeout_propagates_sync_failure() {
+        assert_file_fdatasync_follower_timeout_ownership(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(file_sync_probe)]
+    async fn file_fdatasync_group_commit_empty_claim_preserves_successor_worker() {
+        let _group_commit = set_file_fdatasync_group_commit_for_test(true);
+        set_file_fdatasync_group_commit_wait_for_test(0);
+        clear_file_fdatasync_group_commit_for_test();
+        let root = tempdir().expect("create handoff root");
+        let next_file = root.path().join("successor");
+        std::fs::write(&next_file, b"successor").expect("stage successor file");
+        let _probe = file_sync_probe::set(root.path());
+        let limiter = file_sync_limiter();
+        let first = FILE_FDATASYNC_GROUP_COMMIT
+            .enqueue(limiter.clone(), vec![PathBuf::from("finished")], true)
+            .expect("enqueue initial leader");
+        let last = FILE_FDATASYNC_GROUP_COMMIT
+            .enqueue(limiter.clone(), vec![PathBuf::from("detached")], true)
+            .expect("enqueue last follower");
+        let group = first.worker.expect("initial worker");
+        let finished = {
+            let mut state = group.inner.lock();
+            let slot = state
+                .pending
+                .iter()
+                .find(|(_, waiter)| waiter.wait_role == rustfs_io_metrics::PUT_RENAME_FDATASYNC_GROUP_WAIT_ROLE_LEADER)
+                .map(|(slot, _)| slot)
+                .expect("leader slot");
+            let finished = state.pending.remove(slot);
+            state.pending_files -= finished.files.len();
+            finished
+        };
+        FILE_FDATASYNC_GROUP_COMMIT.complete_batch(1, finished.files.len());
+        drop(finished);
+        let detached = FILE_FDATASYNC_GROUP_COMMIT
+            .take_queued_follower(&last.follower.expect("last follower ticket"))
+            .expect("last follower leaves before the next claim");
+        drop(detached);
+        assert_eq!(file_fdatasync_group_commit_counts_for_test(), (1, 0, 0));
+        let (handoff_tx, handoff_rx) = oneshot::channel();
+        let successor_limiter = limiter.clone();
+        file_sync_probe::set_after_empty_group_batch(move || {
+            let successor = FILE_FDATASYNC_GROUP_COMMIT
+                .enqueue(successor_limiter, vec![next_file], false)
+                .expect("enqueue during idle handoff");
+            assert!(handoff_tx.send(successor).is_ok(), "deliver successor ownership");
+        });
+        tokio::spawn(run_file_fdatasync_group_worker(group))
+            .await
+            .expect("empty worker exits normally");
+        let successor = tokio::time::timeout(Duration::from_secs(5), handoff_rx)
+            .await
+            .expect("idle hook must run")
+            .expect("receive handoff");
+        if successor.worker.is_none() {
+            clear_file_fdatasync_group_commit_for_test();
+            panic!("a request arriving after an empty claim must start a successor worker");
+        }
+        assert_eq!(
+            file_fdatasync_group_commit_counts_for_test(),
+            (1, 1, 1),
+            "old idle cleanup preserves new work"
+        );
+        let worker = tokio::spawn(run_file_fdatasync_group_worker(successor.worker.expect("successor worker")));
+        assert!(successor.result_rx.await.expect("successor response").is_ok());
+        worker.await.expect("successor finishes");
+        assert_eq!(file_sync_probe::attempts(), 1);
+        assert_eq!(file_fdatasync_group_commit_counts_for_test(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn file_fdatasync_group_commit_follower_cannot_detach_claimed_batch() {
+        let registry = FileFdatasyncGroupCommit::default();
+        let limiter = Arc::new(Semaphore::new(1));
+        let FileFdatasyncEnqueued {
+            result_rx: _leader_rx,
+            worker,
+            follower: _,
+        } = registry
+            .enqueue(limiter.clone(), vec![PathBuf::from("leader")], true)
+            .expect("enqueue leader");
+        let FileFdatasyncEnqueued {
+            result_rx: _follower_rx,
+            worker: _,
+            follower,
+        } = registry
+            .enqueue(limiter, vec![PathBuf::from("follower")], true)
+            .expect("enqueue follower");
+        let group = worker.expect("leader starts a worker");
+        let follower = follower.expect("follower ticket");
+        let batch = {
+            let mut state = group.inner.lock();
+            state.pending_files = 0;
+            state.pending.drain().collect::<Vec<_>>()
+        };
+        assert!(
+            registry.take_queued_follower(&follower).is_none(),
+            "native batch has exclusive path ownership"
+        );
+        assert_eq!(registry.counts_for_test(), (1, 2, 2), "claimed work retains the registry budget");
+        assert_eq!(batch.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn file_fdatasync_group_commit_disabled_timeout_has_no_follower_ticket() {
+        let registry = FileFdatasyncGroupCommit::default();
+        let limiter = Arc::new(Semaphore::new(1));
+        let leader = registry
+            .enqueue(limiter.clone(), vec![PathBuf::from("leader")], false)
+            .expect("enqueue leader");
+        let follower = registry
+            .enqueue(limiter, vec![PathBuf::from("follower")], false)
+            .expect("enqueue follower");
+        assert!(leader.worker.is_some());
+        assert!(follower.worker.is_none());
+        assert!(
+            follower.follower.is_none(),
+            "disabled timeout avoids retaining a follower group reference"
+        );
+        assert_eq!(registry.counts_for_test(), (1, 2, 2));
+    }
+
+    #[tokio::test]
+    async fn file_fdatasync_group_commit_stale_follower_cannot_take_reused_slot() {
+        let registry = FileFdatasyncGroupCommit::default();
+        let limiter = Arc::new(Semaphore::new(1));
+        let first = registry
+            .enqueue(limiter.clone(), vec![PathBuf::from("leader")], true)
+            .expect("enqueue leader");
+        let second = registry
+            .enqueue(limiter.clone(), vec![PathBuf::from("claimed")], true)
+            .expect("enqueue claimed follower");
+        let group = first.worker.expect("leader starts worker");
+        let stale = second.follower.expect("claimed follower ticket");
+        let claimed = {
+            let mut state = group.inner.lock();
+            state.pending_files = 0;
+            state.pending.drain().collect::<Vec<_>>()
+        };
+        let third = registry
+            .enqueue(limiter.clone(), vec![PathBuf::from("next-first")], true)
+            .expect("enqueue next batch");
+        let fourth = registry
+            .enqueue(limiter, vec![PathBuf::from("next-second")], true)
+            .expect("reuse old slot");
+        let current = fourth.follower.expect("current follower ticket");
+        assert_eq!(stale.slot, current.slot, "fixture reuses the claimed follower's slab slot");
+        assert_ne!(stale.id, current.id, "each enqueue has a distinct identity");
+        assert!(
+            registry.take_queued_follower(&stale).is_none(),
+            "claimed follower cannot steal a later request"
+        );
+        let waiter = registry
+            .take_queued_follower(&current)
+            .expect("current ticket owns the queued work");
+        assert_eq!(waiter.files, vec![PathBuf::from("next-second")]);
+        assert_eq!(registry.counts_for_test(), (1, 3, 3), "only the current queued waiter returns its budget");
+        drop((claimed, third, waiter));
+    }
+
+    #[test]
+    fn file_fdatasync_group_commit_follower_timeout_duration_is_disabled_or_bounded() {
+        assert_eq!(file_fdatasync_group_commit_follower_timeout_duration(0), Duration::ZERO);
+        assert_eq!(file_fdatasync_group_commit_follower_timeout_duration(250), Duration::from_micros(250));
+        assert_eq!(
+            file_fdatasync_group_commit_follower_timeout_duration(u64::MAX),
+            Duration::from_micros(1_000)
+        );
     }
 
     #[test]
@@ -12268,6 +13388,67 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial(file_sync_probe)]
+    async fn file_fdatasync_group_commit_missing_source_does_not_skip_healthy_waiter() {
+        use std::sync::mpsc;
+        let _group_commit = set_file_fdatasync_group_commit_for_test(true);
+        set_file_fdatasync_group_commit_wait_for_test(0);
+        file_fdatasync_group_commit_override::set_follower_timeout_micros(0);
+        clear_file_fdatasync_group_commit_for_test();
+        let root = tempdir().expect("temporary batch root");
+        let missing = root.path().join("missing");
+        let healthy = root.path().join("healthy");
+        std::fs::create_dir(&missing).expect("create missing source directory");
+        std::fs::create_dir(&healthy).expect("create healthy source directory");
+        std::fs::write(missing.join("part.1"), b"missing").expect("stage disappearing source");
+        std::fs::write(healthy.join("part.1"), b"healthy").expect("stage healthy source");
+        let _probe = file_sync_probe::set_blocking(root.path());
+        file_sync_probe::release();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        file_sync_probe::set_before_group_batch(move || {
+            entered_tx.send(()).expect("signal batch claim barrier");
+            resume_rx.recv_timeout(Duration::from_secs(30)).expect("resume batch claim");
+        });
+        let limiter = file_sync_limiter();
+        let first_limiter = limiter.clone();
+        let first_path = missing.clone();
+        let first = tokio::spawn(async move { sync_dir_files_with_limiter(first_path, first_limiter).await });
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)))
+            .await
+            .expect("join claim barrier waiter")
+            .expect("worker reaches claim barrier");
+        let second_path = healthy.clone();
+        let second = tokio::spawn(async move { sync_dir_files_with_limiter(second_path, limiter).await });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while file_fdatasync_group_commit_counts_for_test().1 != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both source directories enter the same batch");
+        std::fs::remove_file(missing.join("part.1")).expect("remove queued source before native open");
+        resume_tx.send(()).expect("resume physical batch");
+        let first_result = tokio::time::timeout(Duration::from_secs(30), first)
+            .await
+            .expect("missing source finishes")
+            .expect("join missing source");
+        let second_result = tokio::time::timeout(Duration::from_secs(30), second)
+            .await
+            .expect("healthy source finishes")
+            .expect("join healthy source");
+        assert_eq!(first_result.expect_err("missing source must fail").kind(), io::ErrorKind::NotFound);
+        assert!(second_result.is_ok(), "healthy waiter must run its own file sync: {second_result:?}");
+        assert!(
+            fsync_dir_recorder::was_fsynced(&healthy),
+            "healthy source directory is synced before publication"
+        );
+        assert!(!fsync_dir_recorder::was_fsynced(&missing), "failed source must not reach directory fsync");
+        assert_eq!(file_sync_probe::attempts(), 2, "every independent source receives a file-sync attempt");
+        assert_eq!(file_fdatasync_group_commit_counts_for_test(), (0, 0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(file_sync_probe)]
     async fn file_fdatasync_group_commit_failure_fails_all_waiters_before_dir_fsync() {
         use std::sync::mpsc;
 
@@ -12322,6 +13503,7 @@ mod tests {
             .expect("join second grouped file sync")
             .expect_err("second grouped waiter must fail closed");
 
+        assert_eq!(file_sync_probe::attempts(), 1, "a batch I/O failure stops additional disk work");
         assert_eq!(first_err.kind(), io::ErrorKind::Other);
         assert_eq!(second_err.kind(), io::ErrorKind::Other);
         assert_eq!(file_sync_probe::group_batches(), vec![2]);
@@ -12343,15 +13525,19 @@ mod tests {
         let mut limiters = Vec::new();
         for index in 0..MAX_FILE_FDATASYNC_GROUPS {
             let limiter = Arc::new(Semaphore::new(1));
-            let (result_rx, _worker) = FILE_FDATASYNC_GROUP_COMMIT
-                .enqueue(limiter.clone(), vec![PathBuf::from(format!("part-{index}"))])
+            let FileFdatasyncEnqueued {
+                result_rx,
+                worker: _worker,
+                follower: _follower,
+            } = FILE_FDATASYNC_GROUP_COMMIT
+                .enqueue(limiter.clone(), vec![PathBuf::from(format!("part-{index}"))], true)
                 .expect("group below cap should enqueue");
             limiters.push(limiter);
             receivers.push(result_rx);
         }
 
         let overflow_limiter = Arc::new(Semaphore::new(1));
-        let err = match FILE_FDATASYNC_GROUP_COMMIT.enqueue(overflow_limiter, vec![PathBuf::from("overflow")]) {
+        let err = match FILE_FDATASYNC_GROUP_COMMIT.enqueue(overflow_limiter, vec![PathBuf::from("overflow")], true) {
             Ok(_) => panic!("active group max+1 must fail closed"),
             Err(err) => err,
         };
@@ -12371,13 +13557,17 @@ mod tests {
         let limiter = Arc::new(Semaphore::new(1));
         let mut receivers = Vec::new();
         for index in 0..MAX_FILE_FDATASYNC_WAITERS {
-            let (result_rx, _worker) = FILE_FDATASYNC_GROUP_COMMIT
-                .enqueue(limiter.clone(), vec![PathBuf::from(format!("part-{index}"))])
+            let FileFdatasyncEnqueued {
+                result_rx,
+                worker: _worker,
+                follower: _follower,
+            } = FILE_FDATASYNC_GROUP_COMMIT
+                .enqueue(limiter.clone(), vec![PathBuf::from(format!("part-{index}"))], true)
                 .expect("waiter below cap should enqueue");
             receivers.push(result_rx);
         }
 
-        let waiter_err = match FILE_FDATASYNC_GROUP_COMMIT.enqueue(limiter, vec![PathBuf::from("overflow-waiter")]) {
+        let waiter_err = match FILE_FDATASYNC_GROUP_COMMIT.enqueue(limiter, vec![PathBuf::from("overflow-waiter")], true) {
             Ok(_) => panic!("waiter max+1 must fail closed"),
             Err(err) => err,
         };
@@ -12388,17 +13578,22 @@ mod tests {
 
         let mut receivers = Vec::new();
         let file_limit_limiter = Arc::new(Semaphore::new(1));
-        let (result_rx, _worker) = FILE_FDATASYNC_GROUP_COMMIT
+        let FileFdatasyncEnqueued {
+            result_rx,
+            worker: _worker,
+            follower: _follower,
+        } = FILE_FDATASYNC_GROUP_COMMIT
             .enqueue(
                 file_limit_limiter.clone(),
                 (0..MAX_FILE_FDATASYNC_BATCH_FILES)
                     .map(|index| PathBuf::from(format!("part-{index}")))
                     .collect(),
+                true,
             )
             .expect("file count up to cap should enqueue");
         receivers.push(result_rx);
 
-        let file_err = match FILE_FDATASYNC_GROUP_COMMIT.enqueue(file_limit_limiter, vec![PathBuf::from("overflow-file")]) {
+        let file_err = match FILE_FDATASYNC_GROUP_COMMIT.enqueue(file_limit_limiter, vec![PathBuf::from("overflow-file")], true) {
             Ok(_) => panic!("file max+1 must fail closed"),
             Err(err) => err,
         };
@@ -12664,8 +13859,12 @@ mod tests {
 
         let gate = AdaptiveAdmission::new(NonZeroU16::new(1).expect("one unit"), 1);
         let retired = Arc::new(Semaphore::new(1));
-        let (old_rx, old_group) = with_background_resource_unit(gate.acquire().await, async {
-            FILE_FDATASYNC_GROUP_COMMIT.enqueue(retired.clone(), vec![PathBuf::from("retired")])
+        let FileFdatasyncEnqueued {
+            result_rx: old_rx,
+            worker: old_group,
+            follower: _follower,
+        } = with_background_resource_unit(gate.acquire().await, async {
+            FILE_FDATASYNC_GROUP_COMMIT.enqueue(retired.clone(), vec![PathBuf::from("retired")], true)
         })
         .await
         .expect("enqueue retiring producer");
@@ -12673,8 +13872,12 @@ mod tests {
         drop(retired);
 
         let live = Arc::new(Semaphore::new(1));
-        let (new_rx, new_group) = FILE_FDATASYNC_GROUP_COMMIT
-            .enqueue(live, vec![PathBuf::from("successor")])
+        let FileFdatasyncEnqueued {
+            result_rx: new_rx,
+            worker: new_group,
+            follower: _follower,
+        } = FILE_FDATASYNC_GROUP_COMMIT
+            .enqueue(live, vec![PathBuf::from("successor")], true)
             .expect("enqueue new producer");
         let new_worker = run_file_fdatasync_group_worker(new_group.expect("new group"));
         let before_cleanup = FILE_FDATASYNC_GROUP_COMMIT.counts_for_test();
@@ -12700,8 +13903,12 @@ mod tests {
 
         let gate = AdaptiveAdmission::new(NonZeroU16::new(1).expect("one unit"), 1);
         let limiter = Arc::new(Semaphore::new(1));
-        let (rx, group) = with_background_resource_unit(gate.acquire().await, async {
-            FILE_FDATASYNC_GROUP_COMMIT.enqueue(limiter, vec![PathBuf::from("never-dispatched")])
+        let FileFdatasyncEnqueued {
+            result_rx: rx,
+            worker: group,
+            follower: _follower,
+        } = with_background_resource_unit(gate.acquire().await, async {
+            FILE_FDATASYNC_GROUP_COMMIT.enqueue(limiter, vec![PathBuf::from("never-dispatched")], true)
         })
         .await
         .expect("enqueue producer");
@@ -12725,18 +13932,30 @@ mod tests {
     async fn file_fdatasync_stale_idle_cleanup_preserves_the_successor_group() {
         let registry = FileFdatasyncGroupCommit::default();
         let limiter = Arc::new(Semaphore::new(1));
-        let (first_rx, old) = registry
-            .enqueue(limiter.clone(), vec![PathBuf::from("old")])
+        let FileFdatasyncEnqueued {
+            result_rx: first_rx,
+            worker: old,
+            follower: _follower,
+        } = registry
+            .enqueue(limiter.clone(), vec![PathBuf::from("old")], true)
             .expect("first group");
         let old = old.expect("first group starts worker");
-        let first_waiter = old.inner.lock().pending.pop_front().expect("freeze first batch");
+        let first_waiter = {
+            let mut state = old.inner.lock();
+            let slot = state.pending.iter().next().map(|(slot, _)| slot).expect("queued first batch");
+            state.pending.remove(slot)
+        };
         old.inner.lock().pending_files = 0;
         registry.complete_batch(1, 1);
         old.inner.lock().worker_running = false;
         registry.remove_idle_group(&old);
         assert_eq!(registry.counts_for_test(), (0, 0, 0));
-        let (mut next_rx, next) = registry
-            .enqueue(limiter, vec![PathBuf::from("new")])
+        let FileFdatasyncEnqueued {
+            result_rx: mut next_rx,
+            worker: next,
+            follower: _follower,
+        } = registry
+            .enqueue(limiter, vec![PathBuf::from("new")], true)
             .expect("successor group");
         let next = next.expect("successor starts worker");
         assert!(!Arc::ptr_eq(&old, &next));
@@ -12776,8 +13995,12 @@ mod tests {
         let mut receivers = Vec::new();
         let mut group = None;
         for index in 0..2 {
-            let (rx, worker) = with_background_resource_unit(resources[index].acquire().await, async {
-                FILE_FDATASYNC_GROUP_COMMIT.enqueue(limiter.clone(), vec![files[index].clone()])
+            let FileFdatasyncEnqueued {
+                result_rx: rx,
+                worker,
+                follower: _follower,
+            } = with_background_resource_unit(resources[index].acquire().await, async {
+                FILE_FDATASYNC_GROUP_COMMIT.enqueue(limiter.clone(), vec![files[index].clone()], true)
             })
             .await
             .expect("enqueue producer");
@@ -12791,8 +14014,12 @@ mod tests {
         let group = group.expect("first producer starts worker");
         let worker = tokio::spawn(run_file_fdatasync_group_worker(group.clone()));
         file_sync_probe::wait_for_active(1).await;
-        let (queued, new_worker) = with_background_resource_unit(resources[2].acquire().await, async {
-            FILE_FDATASYNC_GROUP_COMMIT.enqueue(limiter.clone(), vec![files[2].clone()])
+        let FileFdatasyncEnqueued {
+            result_rx: queued,
+            worker: new_worker,
+            follower: _follower,
+        } = with_background_resource_unit(resources[2].acquire().await, async {
+            FILE_FDATASYNC_GROUP_COMMIT.enqueue(limiter.clone(), vec![files[2].clone()], true)
         })
         .await
         .expect("enqueue after batch is frozen");
@@ -12816,6 +14043,13 @@ mod tests {
         drop(permit);
         drop(receivers);
         assert_eq!(retained, [1, 1, 0], "native owners survive, queued producer is released");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while resources.each_ref().map(|gate| gate.snapshot().active) != [0; 3] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("native producer resource units must be released after blocking work finishes");
         assert_eq!(resources.each_ref().map(|gate| gate.snapshot().active), [0; 3]);
         assert_eq!(counts, (0, 0, 0), "cancelled worker clears its registry budget");
         assert_eq!((pending, running), (0, false));
@@ -13093,55 +14327,97 @@ mod tests {
         assert_eq!(completed, 257, "yielding must not discard hot-disk jobs");
     }
 
+    fn fsync_idle_test_policies() -> impl Iterator<Item = FsyncWorkerIdlePolicy> {
+        [0, 256, 1024].into_iter().flat_map(|spin_iters| {
+            [false, true].map(|keep_multiple_idle| FsyncWorkerIdlePolicy {
+                spin_iters,
+                keep_multiple_idle,
+            })
+        })
+    }
+
+    #[test]
+    fn disk_blocking_queue_fsync_idle_policy_parses_and_bounds_configuration() {
+        for (spin_value, multiple_value, expected_spins, expected_multiple) in [
+            (None, None, 256, true),
+            (Some("256"), Some("false"), 256, false),
+            (Some("1024"), Some("true"), 1024, true),
+            (Some("0"), Some("false"), 0, false),
+            (Some("1025"), Some("true"), 1024, true),
+            (Some("invalid"), Some("invalid"), 256, true),
+            (Some("-1"), None, 256, true),
+            (Some("184467440737095516160"), None, 256, true),
+        ] {
+            temp_env::with_vars(
+                [
+                    (ENV_FSYNC_WORKER_IDLE_SPIN_ITERS, spin_value),
+                    (ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE, multiple_value),
+                ],
+                || {
+                    assert_eq!(
+                        FsyncWorkerIdlePolicy::from_env(),
+                        FsyncWorkerIdlePolicy {
+                            spin_iters: expected_spins,
+                            keep_multiple_idle: expected_multiple,
+                        },
+                        "unexpected policy for spin={spin_value:?}, multiple={multiple_value:?}",
+                    );
+                },
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn disk_blocking_queue_drains_bursts_across_worker_retirement() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        for lane in [DiskBlockingLane::Foreground, DiskBlockingLane::Fsync] {
-            let queue = DiskBlockingQueue::new();
-            let completed = Arc::new(AtomicUsize::new(0));
-            for _ in 0..8 {
-                let mut producers = tokio::task::JoinSet::new();
+        for policy in fsync_idle_test_policies() {
+            for lane in [DiskBlockingLane::Foreground, DiskBlockingLane::Fsync] {
+                let queue = DiskBlockingQueue::with_fsync_idle_policy(policy);
+                let completed = Arc::new(AtomicUsize::new(0));
                 for _ in 0..8 {
-                    let queue = Arc::clone(&queue);
-                    let completed = Arc::clone(&completed);
-                    producers.spawn(async move {
-                        for _ in 0..64 {
-                            let completed = Arc::clone(&completed);
-                            queue
-                                .run_on_lane(
-                                    lane,
-                                    "burst dispatch failed",
-                                    DiskBlockingQueue::test_stages_for_lane(lane),
-                                    move |_| {
-                                        completed.fetch_add(1, Ordering::Relaxed);
-                                        Ok(())
-                                    },
-                                )
-                                .await?;
-                        }
-                        Ok::<_, io::Error>(())
-                    });
-                }
-                while let Some(result) = producers.join_next().await {
-                    result.expect("producer joined").expect("all jobs drained");
-                }
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        {
-                            let state = queue.lane(lane).state.lock();
-                            if state.active_workers == 0 {
-                                assert!(state.jobs.is_empty());
-                                assert!(!queue.lane(lane).ready.load(Ordering::Relaxed));
-                                break;
+                    let mut producers = tokio::task::JoinSet::new();
+                    for _ in 0..8 {
+                        let queue = Arc::clone(&queue);
+                        let completed = Arc::clone(&completed);
+                        producers.spawn(async move {
+                            for _ in 0..64 {
+                                let completed = Arc::clone(&completed);
+                                queue
+                                    .run_on_lane(
+                                        lane,
+                                        "burst dispatch failed",
+                                        DiskBlockingQueue::test_stages_for_lane(lane),
+                                        move |_| {
+                                            completed.fetch_add(1, Ordering::Relaxed);
+                                            Ok(())
+                                        },
+                                    )
+                                    .await?;
                             }
-                        }
-                        tokio::task::yield_now().await;
+                            Ok::<_, io::Error>(())
+                        });
                     }
-                })
-                .await
-                .expect("idle worker retires without stranded jobs");
+                    while let Some(result) = producers.join_next().await {
+                        result.expect("producer joined").expect("all jobs drained");
+                    }
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            {
+                                let state = queue.lane(lane).state.lock();
+                                if state.active_workers == 0 {
+                                    assert!(state.jobs.is_empty());
+                                    assert!(!queue.lane(lane).ready.load(Ordering::Relaxed));
+                                    break;
+                                }
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("idle worker retires without stranded jobs");
+                }
+                assert_eq!(completed.load(Ordering::Relaxed), 8 * 8 * 64);
             }
-            assert_eq!(completed.load(Ordering::Relaxed), 8 * 8 * 64);
         }
     }
 
@@ -13216,78 +14492,204 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disk_blocking_queue_fsync_idle_policy_retains_selected_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for keep_multiple_idle in [false, true] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let queue = DiskBlockingQueue::with_fsync_idle_policy(FsyncWorkerIdlePolicy {
+                    spin_iters: 256,
+                    keep_multiple_idle,
+                });
+                let idle_entries = Arc::new(AtomicUsize::new(0));
+                let (idle_entered_tx, mut idle_entered_rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut idle_release_txs = Vec::new();
+                let mut idle_release_rxs = VecDeque::new();
+                for _ in 0..2 {
+                    let (tx, rx) = oneshot::channel();
+                    idle_release_txs.push(tx);
+                    idle_release_rxs.push_back(rx);
+                }
+                let idle_release_rxs = Mutex::new(idle_release_rxs);
+                *queue.before_idle_spin.lock() = Some(Arc::new({
+                    let idle_entries = Arc::clone(&idle_entries);
+                    move || {
+                        let release = idle_release_rxs
+                            .lock()
+                            .expect("lock idle releases")
+                            .pop_front()
+                            .expect("only the two controlled workers enter idle");
+                        idle_entries.fetch_add(1, Ordering::SeqCst);
+                        let _ = idle_entered_tx.send(());
+                        // Dropping the test future releases this worker on assertion or timeout.
+                        let _ = release.blocking_recv();
+                    }
+                }));
+
+                let mut job_releases = VecDeque::new();
+                let mut jobs = VecDeque::new();
+                for _ in 0..2 {
+                    let (started_tx, started_rx) = oneshot::channel();
+                    let (release_tx, release_rx) = oneshot::channel();
+                    let worker_queue = Arc::clone(&queue);
+                    jobs.push_back(tokio::spawn(async move {
+                        worker_queue
+                            .run_on_lane(
+                                DiskBlockingLane::Fsync,
+                                "controlled fsync job failed",
+                                DiskBlockingQueue::test_stages_for_lane(DiskBlockingLane::Fsync),
+                                move |_| {
+                                    let _ = started_tx.send(());
+                                    let _ = release_rx.blocking_recv();
+                                    Ok(())
+                                },
+                            )
+                            .await
+                    }));
+                    job_releases.push_back(release_tx);
+                    started_rx.await.expect("controlled worker started");
+                }
+
+                job_releases
+                    .pop_front()
+                    .expect("first job release")
+                    .send(())
+                    .expect("release first job");
+                idle_entered_rx.recv().await.expect("first worker entered idle");
+                job_releases
+                    .pop_front()
+                    .expect("second job release")
+                    .send(())
+                    .expect("release second job");
+                for job in jobs {
+                    job.await
+                        .expect("controlled worker joined")
+                        .expect("controlled job completed");
+                }
+
+                let expected_idle = if keep_multiple_idle { 2 } else { 1 };
+                loop {
+                    {
+                        let state = queue.lane(DiskBlockingLane::Fsync).state.lock();
+                        if state.active_workers == expected_idle
+                            && state.idle_workers == expected_idle
+                            && idle_entries.load(Ordering::SeqCst) == expected_idle
+                        {
+                            assert!(state.jobs.is_empty());
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+
+                *queue.before_idle_spin.lock() = None;
+                for release in idle_release_txs {
+                    let _ = release.send(());
+                }
+                loop {
+                    {
+                        let state = queue.lane(DiskBlockingLane::Fsync).state.lock();
+                        if state.active_workers == 0 {
+                            assert_eq!(state.idle_workers, 0);
+                            assert!(state.jobs.is_empty());
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    queue
+                        .run_on_lane(
+                            DiskBlockingLane::Fsync,
+                            "post-idle fsync job failed",
+                            DiskBlockingQueue::test_stages_for_lane(DiskBlockingLane::Fsync),
+                            |_| Ok(17),
+                        )
+                        .await
+                        .expect("queue restarts after all workers retire"),
+                    17,
+                );
+            })
+            .await
+            .expect("controlled idle policy and restart must complete");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn disk_blocking_queue_fsync_lane_scales_workers_and_retires_idle() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let queue = DiskBlockingQueue::new();
-        let active = Arc::new(AtomicUsize::new(0));
-        let max_seen = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(AtomicUsize::new(0));
-        let (all_entered_tx, all_entered_rx) = oneshot::channel();
-        let all_entered_tx = Arc::new(Mutex::new(Some(all_entered_tx)));
-        let (release_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+        for policy in fsync_idle_test_policies() {
+            let queue = DiskBlockingQueue::with_fsync_idle_policy(policy);
+            let active = Arc::new(AtomicUsize::new(0));
+            let max_seen = Arc::new(AtomicUsize::new(0));
+            let entered = Arc::new(AtomicUsize::new(0));
+            let (all_entered_tx, all_entered_rx) = oneshot::channel();
+            let all_entered_tx = Arc::new(Mutex::new(Some(all_entered_tx)));
+            let (release_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
-        let mut handles = Vec::new();
-        for i in 0..(MAX_FSYNC_WORKERS_PER_DISK + 4) {
-            let q = Arc::clone(&queue);
-            let active = Arc::clone(&active);
-            let max_seen = Arc::clone(&max_seen);
-            let entered = Arc::clone(&entered);
-            let all_entered_tx = Arc::clone(&all_entered_tx);
-            let mut release_rx = release_tx.subscribe();
-            handles.push(tokio::spawn(async move {
-                use_current_runtime_for_fsync();
-                q.run_on_lane(
-                    DiskBlockingLane::Fsync,
-                    "fsync scale test failed",
-                    DiskBlockingQueue::test_stages_for_lane(DiskBlockingLane::Fsync),
-                    move |_| {
-                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_seen.fetch_max(cur, Ordering::SeqCst);
-                        let ord = entered.fetch_add(1, Ordering::SeqCst) + 1;
-                        if ord == MAX_FSYNC_WORKERS_PER_DISK
-                            && let Some(tx) = all_entered_tx.lock().expect("lock completion sender").take()
-                        {
-                            let _ = tx.send(());
-                        }
-                        if ord <= MAX_FSYNC_WORKERS_PER_DISK {
-                            let _ = release_rx.blocking_recv();
-                        }
-                        active.fetch_sub(1, Ordering::SeqCst);
-                        Ok(i)
-                    },
-                )
-                .await
-            }));
-        }
-
-        tokio::time::timeout(std::time::Duration::from_secs(5), all_entered_rx)
-            .await
-            .expect("all fsync workers should enter within timeout")
-            .expect("all_entered channel");
-        let _ = release_tx.send(());
-        for (i, handle) in handles.into_iter().enumerate() {
-            assert_eq!(handle.await.expect("task join").expect("fsync job"), i);
-        }
-        assert_eq!(
-            max_seen.load(Ordering::SeqCst),
-            MAX_FSYNC_WORKERS_PER_DISK,
-            "fsync lane must run MAX_FSYNC_WORKERS_PER_DISK concurrent workers up to its configured bound"
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                {
-                    let state = queue.lane(DiskBlockingLane::Fsync).state.lock();
-                    if state.active_workers == 0 && state.idle_workers == 0 {
-                        assert!(state.jobs.is_empty());
-                        break;
-                    }
-                }
-                tokio::task::yield_now().await;
+            let mut handles = Vec::new();
+            for i in 0..(MAX_FSYNC_WORKERS_PER_DISK + 4) {
+                let q = Arc::clone(&queue);
+                let active = Arc::clone(&active);
+                let max_seen = Arc::clone(&max_seen);
+                let entered = Arc::clone(&entered);
+                let all_entered_tx = Arc::clone(&all_entered_tx);
+                let mut release_rx = release_tx.subscribe();
+                handles.push(tokio::spawn(async move {
+                    use_current_runtime_for_fsync();
+                    q.run_on_lane(
+                        DiskBlockingLane::Fsync,
+                        "fsync scale test failed",
+                        DiskBlockingQueue::test_stages_for_lane(DiskBlockingLane::Fsync),
+                        move |_| {
+                            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_seen.fetch_max(cur, Ordering::SeqCst);
+                            let ord = entered.fetch_add(1, Ordering::SeqCst) + 1;
+                            if ord == MAX_FSYNC_WORKERS_PER_DISK
+                                && let Some(tx) = all_entered_tx.lock().expect("lock completion sender").take()
+                            {
+                                let _ = tx.send(());
+                            }
+                            if ord <= MAX_FSYNC_WORKERS_PER_DISK {
+                                let _ = release_rx.blocking_recv();
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            Ok(i)
+                        },
+                    )
+                    .await
+                }));
             }
-        })
-        .await
-        .expect("all fsync workers must retire with zero idle count");
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), all_entered_rx)
+                .await
+                .expect("all fsync workers should enter within timeout")
+                .expect("all_entered channel");
+            let _ = release_tx.send(());
+            for (i, handle) in handles.into_iter().enumerate() {
+                assert_eq!(handle.await.expect("task join").expect("fsync job"), i);
+            }
+            assert_eq!(
+                max_seen.load(Ordering::SeqCst),
+                MAX_FSYNC_WORKERS_PER_DISK,
+                "fsync lane must run MAX_FSYNC_WORKERS_PER_DISK concurrent workers up to its configured bound"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    {
+                        let state = queue.lane(DiskBlockingLane::Fsync).state.lock();
+                        if state.active_workers == 0 && state.idle_workers == 0 {
+                            assert!(state.jobs.is_empty());
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all fsync workers must retire with zero idle count");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -13358,8 +14760,17 @@ mod tests {
         q_fsync
             .run_fsync_cancellable(|is_cancelled| {
                 assert!(!is_cancelled());
-                if FSYNC_RUNTIME.is_some() {
+                let blocking_threads = rustfs_utils::get_env_usize(
+                    rustfs_config::ENV_FSYNC_BLOCKING_THREADS,
+                    rustfs_config::DEFAULT_FSYNC_BLOCKING_THREADS,
+                );
+                if blocking_threads > 1 {
+                    let runtime = FSYNC_RUNTIME.as_ref().expect("configured dedicated fsync runtime");
                     assert_eq!(std::thread::current().name(), Some("rustfs-fsync"));
+                    let expected = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+                    assert_eq!(runtime.metrics().num_workers(), expected);
+                } else {
+                    assert!(FSYNC_RUNTIME.is_none());
                 }
                 Ok(())
             })
@@ -13921,6 +15332,95 @@ mod native_creation_history_tests {
 mod fd_relative_tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn live_proc_root_fast_path_preserves_three_way_semantics_and_retires_on_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("temporary disk");
+        let root = PublicationRoot::new(temp.path()).expect("pinned root");
+        let io_path = root.io_path().to_path_buf();
+        let proc_alias: PathBuf = io_path.components().collect();
+        let reg = register_native_publication_root(temp.path(), &io_path).expect("register root");
+        let backend: Arc<dyn super::super::local::LocalIoBackend> =
+            Arc::new(super::super::local::StdBackend::new(temp.path().to_path_buf()));
+        let disk_id = uuid::Uuid::new_v4();
+
+        let bucket_a = format!("proc-fast-a-{}", uuid::Uuid::new_v4());
+        let bucket_b = format!("proc-fast-b-{}", uuid::Uuid::new_v4());
+        let witness_a = reg
+            .witness(&bucket_a, disk_id, Arc::clone(&backend))
+            .expect("witness a before publication");
+        let witness_b = reg
+            .witness(&bucket_b, disk_id, Arc::clone(&backend))
+            .expect("witness b before publication");
+
+        let stat_hits = Arc::new(AtomicUsize::new(0));
+        let stat_hits_hook = Arc::clone(&stat_hits);
+        let stat_guard = prepared_publication_test_hooks::install_at(
+            prepared_publication_test_hooks::Stage::NativeRootIdentity,
+            &proc_alias,
+            move || {
+                stat_hits_hook.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        // Root-level path (`path == alias` or `alias/.`) must be a no-op and must not set `unknown` or stat.
+        record_native_publication(&io_path);
+        record_native_publication(&proc_alias);
+        assert_eq!(stat_hits.load(Ordering::SeqCst), 0, "live proc fast path must skip stat");
+        drop(stat_guard);
+        assert!(validate_native_creation_witnesses(std::slice::from_ref(&witness_a)));
+        assert!(validate_native_creation_witnesses(std::slice::from_ref(&witness_b)));
+
+        // Publishing into `bucket_a` marks only `bucket_a` as started without statting or poisoning `bucket_b`.
+        let stat_hits_hook = Arc::clone(&stat_hits);
+        let stat_guard = prepared_publication_test_hooks::install_at(
+            prepared_publication_test_hooks::Stage::NativeRootIdentity,
+            &proc_alias,
+            move || {
+                stat_hits_hook.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        record_native_publication(&io_path.join(&bucket_a).join("object/xl.meta"));
+        assert_eq!(stat_hits.load(Ordering::SeqCst), 0, "live proc fast path must skip stat");
+        drop(stat_guard);
+        assert!(!validate_native_creation_witnesses(std::slice::from_ref(&witness_a)));
+        assert!(validate_native_creation_witnesses(std::slice::from_ref(&witness_b)));
+
+        // Non-Normal component (`..`) sets `unknown = true`, invalidating remaining witnesses on that root.
+        let stat_hits_hook = Arc::clone(&stat_hits);
+        let stat_guard = prepared_publication_test_hooks::install_at(
+            prepared_publication_test_hooks::Stage::NativeRootIdentity,
+            &proc_alias,
+            move || {
+                stat_hits_hook.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        record_native_publication(&io_path.join(&bucket_b).join("../escape"));
+        assert_eq!(stat_hits.load(Ordering::SeqCst), 0, "live proc fast path must skip stat");
+        drop(stat_guard);
+        assert!(!validate_native_creation_witnesses(std::slice::from_ref(&witness_b)));
+
+        // Dropping the last strong owner of the root directory fd retires the live proc entry and falls back to stat.
+        assert!(NATIVE_PUBLICATION_HISTORY.lock().live_proc_roots.contains_key(&proc_alias));
+        drop(root);
+        let stat_hits_hook = Arc::clone(&stat_hits);
+        let _stat_guard = prepared_publication_test_hooks::install_at(
+            prepared_publication_test_hooks::Stage::NativeRootIdentity,
+            &proc_alias,
+            move || {
+                stat_hits_hook.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        record_native_publication(&io_path.join("after-drop"));
+        assert!(!NATIVE_PUBLICATION_HISTORY.lock().live_proc_roots.contains_key(&proc_alias));
+        assert_eq!(
+            stat_hits.load(Ordering::SeqCst),
+            1,
+            "retired proc root must fall back to native_root_identity"
+        );
+    }
 
     #[tokio::test]
     async fn guarded_first_publication_recovers_from_a_concurrent_parent_prune() {

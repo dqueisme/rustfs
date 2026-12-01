@@ -47,7 +47,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
-use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 #[cfg(not(test))]
@@ -76,6 +75,8 @@ pub const STATUS_ENABLED: &str = "enabled";
 pub const STATUS_DISABLED: &str = "disabled";
 
 pub const POLICYNAME: &str = "policy";
+/// Signed subset of the OIDC policy selection granted independently of IAM mappings.
+pub const OIDC_EXPLICIT_POLICIES_CLAIM: &str = "x-rustfs-internal-oidc-explicit-policies";
 pub const PLUGIN_ATTEMPT_CREDENTIAL_CLAIM: &str = "rustfs:plugin-attempt-v1";
 pub const SESSION_POLICY_NAME: &str = "sessionPolicy";
 pub const SESSION_POLICY_NAME_EXTRACTED: &str = "sessionPolicy-extracted";
@@ -127,33 +128,94 @@ async fn resolve_policy_plugin_state() -> PolicyPluginState {
     }
 }
 
-static POLICY_PLUGIN_STATE: OnceLock<Arc<RwLock<PolicyPluginState>>> = OnceLock::new();
+static POLICY_PLUGIN_STATE: OnceLock<arc_swap::ArcSwap<PolicyPluginState>> = OnceLock::new();
 
-fn get_policy_plugin_state() -> Arc<RwLock<PolicyPluginState>> {
-    POLICY_PLUGIN_STATE
-        .get_or_init(|| {
-            let configured = opa::is_configured();
-            let state = Arc::new(RwLock::new(if configured {
-                PolicyPluginState::Initializing
-            } else {
-                PolicyPluginState::Disabled
-            }));
-            if configured {
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let next_state = resolve_policy_plugin_state().await;
-                    *state.write().await = next_state;
-                });
-            }
-            state
-        })
-        .clone()
+fn get_policy_plugin_state() -> &'static arc_swap::ArcSwap<PolicyPluginState> {
+    POLICY_PLUGIN_STATE.get_or_init(|| {
+        let configured = opa::is_configured();
+        let initial = if configured {
+            PolicyPluginState::Initializing
+        } else {
+            PolicyPluginState::Disabled
+        };
+        let state = arc_swap::ArcSwap::from_pointee(initial);
+        if configured {
+            tokio::spawn(async move {
+                let next_state = resolve_policy_plugin_state().await;
+                get_policy_plugin_state().store(Arc::new(next_state));
+            });
+        }
+        state
+    })
 }
 
 #[derive(Clone)]
 pub struct IamSys<T> {
     store: Arc<IamCache<T>>,
     roles_map: HashMap<ARN, String>,
+}
+
+struct ResourcePolicyAuth {
+    identity_policy: Policy,
+    owner: bool,
+    direct_owner: bool,
+    parent_account: Option<String>,
+    boundaries: Vec<Policy>,
+    groups: Option<Vec<String>>,
+}
+
+fn checked_resource_claim_policy_names(claims: &HashMap<String, Value>) -> Result<Vec<String>> {
+    let Some(value) = claims.get(POLICYNAME) else {
+        return Ok(Vec::new());
+    };
+    let value = value.as_str().ok_or(IamError::InvalidArgument)?;
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(str::trim)
+        .map(|name| {
+            if is_safe_claim_policy_name(name) {
+                Ok(name.to_owned())
+            } else {
+                Err(IamError::InvalidArgument)
+            }
+        })
+        .collect()
+}
+
+fn checked_resource_session_policy(claims: &HashMap<String, Value>) -> Result<Option<Policy>> {
+    let encoded = claims
+        .get(SESSION_POLICY_NAME)
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or(IamError::InvalidArgument)
+                .and_then(decode_session_policy)
+        })
+        .transpose()?;
+    let extracted = claims
+        .get(SESSION_POLICY_NAME_EXTRACTED)
+        .map(|value| {
+            let text = value.as_str().ok_or(IamError::InvalidArgument)?;
+            if text.len() > MAX_SVCSESSION_POLICY_SIZE {
+                return Err(IamError::PolicyTooLarge);
+            }
+            let policy = Policy::parse_config(text.as_bytes())?;
+            policy.validate()?;
+            if policy.version.is_empty() {
+                return Err(IamError::InvalidArgument);
+            }
+            Ok(policy)
+        })
+        .transpose()?;
+    if let (Some(encoded), Some(extracted)) = (&encoded, &extracted)
+        && serde_json::to_value(encoded)? != serde_json::to_value(extracted)?
+    {
+        return Err(IamError::InvalidArgument);
+    }
+    Ok(encoded.or(extracted))
 }
 
 #[derive(Clone)]
@@ -171,12 +233,29 @@ enum PreparedServicePolicyMode {
 
 tokio::task_local! {
     static BUCKET_TAG_DELETION: ();
+    static SCOPED_ROOT_CREDENTIALS: Option<Credentials>;
 }
 
 /// Scope authorization to the server's DeleteBucketTagging operation. The IAM action is shared
 /// with PutBucketTagging, so policy arguments and client headers cannot identify this repair path.
 pub async fn with_bucket_tag_deletion<F: std::future::Future>(operation: F) -> F::Output {
     BUCKET_TAG_DELETION.scope((), operation).await
+}
+
+/// Scope IAM root-credential lookup for the duration of `operation` to the
+/// caller's request-scoped server context rather than the process-ambient root
+/// credentials (rustfs/backlog#1469).
+pub async fn with_scoped_root_credentials<F: std::future::Future>(
+    root_credentials: Option<Credentials>,
+    operation: F,
+) -> F::Output {
+    SCOPED_ROOT_CREDENTIALS.scope(root_credentials, operation).await
+}
+
+fn effective_root_credentials() -> Option<Credentials> {
+    SCOPED_ROOT_CREDENTIALS
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| crate::root_credentials::credentials())
 }
 
 #[derive(Clone)]
@@ -216,6 +295,153 @@ pub struct PreparedIamAuth {
 }
 
 impl PreparedIamAuth {
+    /// The effective identity decision, including session and federated intersections.
+    /// None means request-dependent conditions can still change it.
+    pub async fn probe_decision(&self, args: &Args<'_>) -> Option<bool> {
+        use rustfs_policy::policy::probe::policy_probe_decision;
+        fn intersection(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+            if left == Some(false) || right == Some(false) {
+                Some(false)
+            } else if left == Some(true) && right == Some(true) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        async fn session_decision(policy: &PreparedSessionPolicy, args: &Args<'_>) -> Option<bool> {
+            match policy {
+                PreparedSessionPolicy::None => Some(true),
+                PreparedSessionPolicy::DenyAll => Some(false),
+                PreparedSessionPolicy::Policy(policy) => {
+                    let mut args = args.clone();
+                    args.is_owner = false;
+                    policy_probe_decision(policy, &args).await
+                }
+            }
+        }
+        match &self.mode {
+            PreparedIamMode::Opa => None,
+            PreparedIamMode::Owner => Some(true),
+            PreparedIamMode::Deny | PreparedIamMode::TerminalDeny => Some(false),
+            PreparedIamMode::Regular { combined_policy } => policy_probe_decision(combined_policy, args).await,
+            PreparedIamMode::Sts {
+                is_owner,
+                combined_policy,
+                session_policy,
+            }
+            | PreparedIamMode::PluginAttemptSts {
+                is_owner,
+                combined_policy,
+                session_policy,
+            } => {
+                let parent = if *is_owner {
+                    Some(true)
+                } else {
+                    policy_probe_decision(combined_policy, args).await
+                };
+                intersection(parent, session_decision(session_policy, args).await)
+            }
+            PreparedIamMode::ServiceAccount {
+                combined_policy,
+                federated_boundary,
+                mode,
+                session_policy,
+                parent_user,
+                is_owner,
+                bypass_parent_policy,
+            } => {
+                let mut parent_args = args.clone();
+                parent_args.account = parent_user;
+                let parent = if *is_owner || *bypass_parent_policy {
+                    Some(true)
+                } else {
+                    policy_probe_decision(combined_policy, &parent_args).await
+                };
+                let boundary = if let Some(policy) = federated_boundary {
+                    let mut args = args.clone();
+                    args.is_owner = false;
+                    policy_probe_decision(policy, &args).await
+                } else {
+                    Some(true)
+                };
+                let combined = intersection(parent, boundary);
+                if matches!(mode, PreparedServicePolicyMode::SessionBound) {
+                    intersection(combined, session_decision(session_policy, args).await)
+                } else {
+                    combined
+                }
+            }
+        }
+    }
+
+    /// Opaque providers decide exact queries through their existing authorization call.
+    pub fn uses_policy_plugin(&self) -> bool {
+        matches!(self.mode, PreparedIamMode::Opa)
+    }
+
+    /// Whether a relevant local policy still needs operation facts. An OPA provider has no
+    /// local document to inspect; exact queries use its normal read-only evaluator instead.
+    pub async fn has_unknown_probe_conditions(&self, args: &Args<'_>) -> bool {
+        !self.uses_policy_plugin() && self.probe_decision(args).await.is_none()
+    }
+
+    /// Entry-point discoverability only; it does not authorize a resource or bypass a boundary.
+    pub async fn action_potential(&self, args: &Args<'_>) -> bool {
+        use rustfs_policy::policy::probe::policy_action_potential;
+        async fn session_potential(session: &PreparedSessionPolicy, args: &Args<'_>) -> bool {
+            match session {
+                PreparedSessionPolicy::None => true,
+                PreparedSessionPolicy::DenyAll => false,
+                PreparedSessionPolicy::Policy(policy) => policy_action_potential(policy, args).await,
+            }
+        }
+        match &self.mode {
+            PreparedIamMode::Owner => true,
+            PreparedIamMode::Opa => true,
+            PreparedIamMode::Deny | PreparedIamMode::TerminalDeny => false,
+            PreparedIamMode::Regular { combined_policy } => policy_action_potential(combined_policy, args).await,
+            PreparedIamMode::Sts {
+                is_owner,
+                combined_policy,
+                session_policy,
+            }
+            | PreparedIamMode::PluginAttemptSts {
+                is_owner,
+                combined_policy,
+                session_policy,
+            } => {
+                (*is_owner || policy_action_potential(combined_policy, args).await)
+                    && session_potential(session_policy, args).await
+            }
+            PreparedIamMode::ServiceAccount {
+                is_owner,
+                bypass_parent_policy,
+                parent_user,
+                combined_policy,
+                federated_boundary,
+                mode,
+                session_policy,
+            } => {
+                let mut parent_args = args.clone();
+                parent_args.account = parent_user;
+                (*is_owner || *bypass_parent_policy || policy_action_potential(combined_policy, &parent_args).await)
+                    && match federated_boundary {
+                        Some(policy) => policy_action_potential(policy, args).await,
+                        None => true,
+                    }
+                    && (!matches!(mode, PreparedServicePolicyMode::SessionBound) || session_potential(session_policy, args).await)
+            }
+        }
+    }
+
+    /// Whether ordinary S3 authorization may try a bucket policy after an implicit IAM denial.
+    pub fn permits_bucket_policy_probe_fallback(&self) -> bool {
+        !matches!(
+            self.mode,
+            PreparedIamMode::TerminalDeny | PreparedIamMode::PluginAttemptSts { .. } | PreparedIamMode::Opa
+        )
+    }
+
     /// Evaluate whether the already-prepared IAM context needs ExistingObjectTag
     /// conditions for the provided request args.
     pub async fn needs_existing_object_tag_for_args(&self, args: &Args<'_>) -> bool {
@@ -281,9 +507,27 @@ impl<T: Store> IamSys<T> {
     ) -> std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError> {
         crate::delegation::read_active_for_broker(&self.store.api, id, now).await
     }
+    /// Bind a registration request to the actual signing secret and durable owner revision.
+    /// Call before reading the request body; do not obtain a new snapshot on publication failure.
+    ///
+    /// # Errors
+    /// Rejects missing, stale or non-regular signing authority and unavailable/corrupt storage.
+    pub async fn prepare_plugin_delegation_owner(
+        &self,
+        access_key: &str,
+        signing_secret: &str,
+    ) -> std::result::Result<crate::delegation::RegistrationOwner, crate::delegation::DelegationError> {
+        crate::delegation::prepare_owner(&self.store.api, access_key, signing_secret).await
+    }
+    /// Publish restrictions only while the request-bound owner snapshot remains current.
+    /// Consumes the snapshot; failure requires a new authenticated request, never rebinding by name.
+    /// Cancellation or storage failure can leave unreturned immutable records.
+    ///
+    /// # Errors
+    /// Rejects invalid restrictions, changed owner snapshots, and unavailable/corrupt persistence.
     pub async fn create_plugin_delegation(
         &self,
-        owner: &str,
+        owner: crate::delegation::RegistrationOwner,
         restrictions: crate::delegation::Restrictions,
         now: u64,
     ) -> std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError> {
@@ -304,7 +548,8 @@ impl<T: Store> IamSys<T> {
     ) -> std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError> {
         crate::delegation::read_active(&self.store.api, owner, id, now).await
     }
-    /// Reads an owned delegation record for historical lookups, including expired or revoked records.
+    /// Reads an owned delegation record for historical lookups, including expired or explicitly revoked records.
+    /// Owner identity writes invalidate ownership even for historical lookups.
     pub async fn read_owned_plugin_delegation(
         &self,
         owner: &str,
@@ -340,34 +585,54 @@ impl<T: Store> IamSys<T> {
     pub fn sync_metrics_snapshot(&self) -> IamSyncMetricsSnapshot {
         self.store.sync_metrics_snapshot()
     }
+}
 
+impl IamSys<crate::store::object::ObjectStore> {
+    /// Atomically rebind the IAM storage backend to a successor `ECStore`
+    /// generation after a live pool topology hot-reload.
+    pub fn rebind_store(&self, store: Arc<crate::IamStore>) {
+        self.store.api.rebind_store(store);
+    }
+}
+
+impl<T> IamSys<T>
+where
+    T: Store,
+{
     pub async fn set_policy_plugin_client(client: rustfs_policy::policy::opa::AuthZPlugin) {
-        let policy_plugin_state = get_policy_plugin_state();
-        let mut guard = policy_plugin_state.write().await;
-        *guard = PolicyPluginState::Ready(client);
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Ready(client)));
     }
 
     /// Restricted credentials require the built-in parent/session intersection.
     /// External authorization bypasses that path, so only Disabled is supported.
     pub async fn ensure_restricted_credential_vending() -> Result<()> {
-        if matches!(Self::policy_plugin_state().await, PolicyPluginState::Disabled) {
+        if matches!(**get_policy_plugin_state().load(), PolicyPluginState::Disabled) {
             Ok(())
         } else {
             Err(Error::IAMActionNotAllowed)
         }
     }
 
+    /// Lock-free check for whether an external policy plugin (OPA) is active and ready.
+    pub fn is_policy_plugin_ready() -> bool {
+        matches!(**get_policy_plugin_state().load(), PolicyPluginState::Ready(_))
+    }
+
+    /// Lock-free check for whether `access_key` is a cached STS account.
+    pub fn has_sts_account(&self, access_key: &str) -> bool {
+        self.store.cache.snapshot().sts_accounts.contains_key(access_key)
+    }
+
     pub async fn get_policy_plugin_client() -> Option<rustfs_policy::policy::opa::AuthZPlugin> {
-        let policy_plugin_state = get_policy_plugin_state();
-        let guard = policy_plugin_state.read().await;
-        match &*guard {
+        let guard = get_policy_plugin_state().load();
+        match &**guard {
             PolicyPluginState::Ready(client) => Some(client.clone()),
             PolicyPluginState::Disabled | PolicyPluginState::Initializing | PolicyPluginState::Failed => None,
         }
     }
 
     async fn policy_plugin_state() -> PolicyPluginState {
-        get_policy_plugin_state().read().await.clone()
+        (**get_policy_plugin_state().load()).clone()
     }
 
     pub async fn load_group(&self, name: &str) -> Result<()> {
@@ -425,7 +690,7 @@ impl<T: Store> IamSys<T> {
 
     pub async fn info_policy(&self, name: &str) -> Result<rustfs_madmin::PolicyInfo> {
         let d = self.store.get_policy_doc(name).await?;
-        let pdata = serde_json::to_value(&d.policy)?;
+        let pdata = d.policy.to_export_value()?;
 
         Ok(rustfs_madmin::PolicyInfo {
             policy_name: name.to_string(),
@@ -469,6 +734,9 @@ impl<T: Store> IamSys<T> {
     /// replicated edit's source time) instead of the local clock; see
     /// `IamCache::set_policy_at` (backlog#2291).
     pub async fn set_policy_at(&self, name: &str, policy: Policy, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
+        if name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
+            return Err(IamError::InvalidArgument);
+        }
         let updated_at = self.store.set_policy_at(name, policy, updated_at).await?;
 
         if !self.has_watcher() {
@@ -701,8 +969,8 @@ impl<T: Store> IamSys<T> {
     }
 
     /// Publish a SigV4-derived session only while its authenticated parent is
-    /// unchanged. The parent lock spans validation and durable publication, so
-    /// rotation/deletion either precedes this check or observes the new session.
+    /// unchanged. Bind the child to the generation read with the durable secret;
+    /// a rotation racing publication invalidates even a child absent from its sweep.
     /// Canceling the caller does not cancel an admitted storage write or release
     /// its parent lock before publication completes.
     pub async fn set_temp_user_from_parent(
@@ -730,43 +998,59 @@ impl<T: Store> IamSys<T> {
         }
         let parent_lock = self.store.cache.parent_mutation_lock(&cred.parent_user);
         let _parent_guard = parent_lock.lock().await;
-        let parent = if crate::is_root_access_key(&cred.parent_user) {
-            crate::root_credentials::credentials()
+        let (parent, generation) = if crate::is_root_access_key(&cred.parent_user) {
+            (crate::root_credentials::credentials().ok_or(IamError::IAMActionNotAllowed)?, None)
         } else {
-            self.store.get_user(&cred.parent_user).await.map(|user| user.credentials)
+            let (identity, _) = self
+                .store
+                .api
+                .regular_user_revision(&cred.parent_user)
+                .await?
+                .ok_or(IamError::IAMActionNotAllowed)?;
+            (identity.credentials, identity.sts_generation)
         };
-        let Some(parent) = parent else {
-            return Err(IamError::IAMActionNotAllowed);
-        };
-        if !parent.is_valid()
+        if parent.access_key != cred.parent_user
+            || !parent.is_valid()
             || parent.is_temp()
             || parent.is_service_account()
             || !bool::from(parent.secret_key.as_bytes().ct_eq(authenticated_parent.secret_key.as_bytes()))
         {
             return Err(IamError::IAMActionNotAllowed);
         }
-        self.set_temp_user(&cred.access_key, cred, None).await
+        let updated_at = self
+            .store
+            .set_temp_user_with_generation(&cred.access_key, cred, None, generation)
+            .await?;
+        if !crate::is_root_access_key(&cred.parent_user)
+            && !self.regular_parent_accepts_generation(&cred.parent_user, generation).await?
+        {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        self.notify_for_user(&cred.access_key, true).await;
+        Ok(updated_at)
     }
 
     pub async fn is_temp_user(&self, name: &str) -> Result<(bool, String)> {
-        let Some(u) = self.store.get_user(name).await else {
+        let cache = self.store.cache.snapshot();
+        let Some(u) = cache.users.get(name).or_else(|| cache.sts_accounts.get(name)) else {
             return Err(IamError::NoSuchUser(name.to_string()));
         };
         if u.credentials.is_temp() {
-            Ok((true, u.credentials.parent_user))
+            Ok((true, u.credentials.parent_user.clone()))
         } else {
-            Ok((false, "".to_string()))
+            Ok((false, String::new()))
         }
     }
     pub async fn is_service_account(&self, name: &str) -> Result<(bool, String)> {
-        let Some(u) = self.store.get_user(name).await else {
+        let cache = self.store.cache.snapshot();
+        let Some(u) = cache.users.get(name).or_else(|| cache.sts_accounts.get(name)) else {
             return Err(IamError::NoSuchUser(name.to_string()));
         };
 
         if u.credentials.is_service_account() {
-            Ok((true, u.credentials.parent_user))
+            Ok((true, u.credentials.parent_user.clone()))
         } else {
-            Ok((false, "".to_string()))
+            Ok((false, String::new()))
         }
     }
 
@@ -813,8 +1097,22 @@ impl<T: Store> IamSys<T> {
         opts: NewServiceAccountOpts,
         updated_at: OffsetDateTime,
     ) -> Result<(Credentials, OffsetDateTime)> {
+        let cred = Self::service_account_credentials(parent_user, groups, opts)?;
+        let create_at = self.store.add_service_account_at(cred.clone(), updated_at).await?;
+
+        self.notify_for_service_account(&cred.access_key).await;
+
+        Ok((cred, create_at))
+    }
+
+    fn service_account_credentials(
+        parent_user: &str,
+        groups: Option<Vec<String>>,
+        opts: NewServiceAccountOpts,
+    ) -> Result<Credentials> {
         if !opts.access_key.is_empty()
             && (opts.access_key.trim() == "."
+                || opts.access_key.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
                 || opts.access_key.trim() == ".."
                 || opts.access_key.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\')))
         {
@@ -863,13 +1161,25 @@ impl<T: Store> IamSys<T> {
                 Value::String(base64_simd::URL_SAFE_NO_PAD.encode_to_string(&policy_buf)),
             );
             m.insert(iam_policy_claim_name_sa(), Value::String(EMBEDDED_POLICY_TYPE.to_owned()));
+        } else if let Some(encoded) = opts
+            .claims
+            .as_ref()
+            .map(creator_session_policy_from_claims)
+            .transpose()?
+            .flatten()
+        {
+            // Promote a creator's session policy (copied from a bounded caller
+            // or replayed by site replication) into an embedded service-account
+            // policy so the new account cannot escape into inherited mode.
+            m.insert(SESSION_POLICY_NAME.to_owned(), Value::String(encoded));
+            m.insert(iam_policy_claim_name_sa(), Value::String(EMBEDDED_POLICY_TYPE.to_owned()));
         } else {
             m.insert(iam_policy_claim_name_sa(), Value::String(INHERITED_POLICY_TYPE.to_owned()));
         }
 
         if let Some(claims) = opts.claims {
             for (k, v) in claims.iter() {
-                if !m.contains_key(k) {
+                if k != SESSION_POLICY_NAME_EXTRACTED && !m.contains_key(k) {
                     m.insert(k.to_owned(), v.to_owned());
                 }
             }
@@ -899,11 +1209,7 @@ impl<T: Store> IamSys<T> {
         cred.name = opts.name;
         cred.description = opts.description;
 
-        let create_at = self.store.add_service_account_at(cred.clone(), updated_at).await?;
-
-        self.notify_for_service_account(&cred.access_key).await;
-
-        Ok((cred, create_at))
+        Ok(cred)
     }
 
     pub async fn update_service_account(&self, name: &str, opts: UpdateServiceAccountOpts) -> Result<OffsetDateTime> {
@@ -1079,18 +1385,57 @@ impl<T: Store> IamSys<T> {
         crate::manager::extract_jwt_claims_allow_missing_exp(&u)
     }
 
+    pub async fn get_service_account_revision(&self, access_key: &str) -> Result<Option<(Credentials, String)>> {
+        let Some((mut identity, revision)) = self.store.service_account_revision(access_key).await? else {
+            return Ok(None);
+        };
+        identity.credentials.secret_key.clear();
+        identity.credentials.session_token.clear();
+        Ok(Some((identity.credentials, revision)))
+    }
+
     pub async fn delete_service_account(&self, access_key: &str, notify: bool) -> Result<()> {
         self.delete_service_account_with_revision(access_key, notify).await?;
         Ok(())
     }
 
-    pub async fn delete_service_account_with_revision(&self, access_key: &str, notify: bool) -> Result<Option<OffsetDateTime>> {
-        let Some(u) = self.store.get_user(access_key).await else {
-            return Ok(None);
-        };
+    pub async fn delete_service_account_if_revision(
+        &self,
+        access_key: &str,
+        expected_parent: &str,
+        expected_revision: &str,
+        notify: bool,
+    ) -> Result<OffsetDateTime> {
+        let deleted_at = self
+            .store
+            .delete_service_account_matching_revision(access_key, expected_parent, expected_revision)
+            .await?;
 
-        if !u.credentials.is_service_account() {
-            return Ok(None);
+        if notify && !self.has_watcher() {
+            for result in notify_iam_load_service_account(access_key).await {
+                if let Some(err) = result.err {
+                    warn!("notify deleted service account failed: {}", err);
+                }
+            }
+        }
+
+        Ok(deleted_at)
+    }
+
+    pub async fn delete_service_account_with_revision(&self, access_key: &str, notify: bool) -> Result<Option<OffsetDateTime>> {
+        if let Some(u) = self.store.get_user(access_key).await {
+            if !u.credentials.is_service_account() {
+                return Ok(None);
+            }
+        } else {
+            // Cache misses records created on peers or corrupt/undecryptable on-disk records.
+            // Keep confirmed absence and unsupported mocks returning Ok(None) while letting
+            // unrestricted admin cleanup remove corrupt records.
+            match self.store.service_account_revision(access_key).await {
+                Ok(None) | Err(IamError::IamSysNotInitialized) => return Ok(None),
+                Err(IamError::InvalidArgument) => return Err(IamError::InvalidArgument),
+                Ok(Some(_)) | Err(_) => {}
+            }
         }
 
         let deleted_at = self.store.delete_service_account_with_revision(access_key).await?;
@@ -1136,13 +1481,32 @@ impl<T: Store> IamSys<T> {
         args: &AddOrUpdateUserReq,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
+        self.upsert_regular_user(access_key, args, updated_at, true).await
+    }
+
+    /// Create a regular user, or update its credentials without changing the stored account status.
+    pub async fn create_user_preserving_status(&self, access_key: &str, args: &AddOrUpdateUserReq) -> Result<OffsetDateTime> {
+        self.upsert_regular_user(access_key, args, OffsetDateTime::now_utc(), false)
+            .await
+    }
+
+    async fn upsert_regular_user(
+        &self,
+        access_key: &str,
+        args: &AddOrUpdateUserReq,
+        updated_at: OffsetDateTime,
+        allow_status_change: bool,
+    ) -> Result<OffsetDateTime> {
         let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
         let iam = self.clone();
         let access_key = access_key.to_string();
         let args = args.clone();
         #[cfg(test)]
         let notification_probe = crate::LOAD_USER_NOTIFICATION_PROBE.try_with(Arc::clone).ok();
-        let operation = async move { iam.create_user_at_inner(&access_key, &args, updated_at).await };
+        let operation = async move {
+            iam.create_user_at_inner(&access_key, &args, updated_at, allow_status_change)
+                .await
+        };
         #[cfg(test)]
         let task = runtime.spawn(async move {
             if let Some(probe) = notification_probe {
@@ -1160,12 +1524,13 @@ impl<T: Store> IamSys<T> {
         access_key: &str,
         args: &AddOrUpdateUserReq,
         updated_at: OffsetDateTime,
+        allow_status_change: bool,
     ) -> Result<OffsetDateTime> {
         if !is_access_key_valid(access_key) {
             return Err(IamError::InvalidAccessKeyLength);
         }
 
-        if contains_reserved_chars(access_key) {
+        if contains_reserved_chars(access_key) || access_key.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
             return Err(IamError::ContainsReservedChars);
         }
 
@@ -1173,9 +1538,13 @@ impl<T: Store> IamSys<T> {
             return Err(IamError::InvalidSecretKeyLength);
         }
 
+        if args.policy.as_deref().is_some_and(|policy| !policy.is_empty()) {
+            return Err(IamError::InvalidArgument);
+        }
+
         let (updated_at, secret_changed, parent_guard) = self
             .store
-            .add_user_at_with_secret_change(access_key, args, updated_at)
+            .add_user_at_with_secret_change(access_key, args, updated_at, allow_status_change)
             .await?;
         if secret_changed {
             self.revoke_sts_sessions_for_parent(access_key).await?;
@@ -1206,11 +1575,11 @@ impl<T: Store> IamSys<T> {
         access_key: &str,
         secret_key: &str,
     ) -> Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)> {
-        self.rotate_user_secret_key_checked(access_key, secret_key, None).await
+        self.rotate_user_secret_key_checked(access_key, secret_key, None, None).await
     }
 
-    /// Change an enabled regular caller's secret only if its signing secret is
-    /// still current under the parent mutation lock. Status and policies are kept.
+    /// Change an enabled regular user's secret only if the supplied current
+    /// secret still matches under the parent mutation lock. Status and policies are kept.
     /// Persistence and revocation continue after caller cancellation.
     pub async fn change_own_secret_key(
         &self,
@@ -1218,7 +1587,27 @@ impl<T: Store> IamSys<T> {
         expected_secret: &str,
         secret_key: &str,
     ) -> Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)> {
-        self.rotate_user_secret_key_checked(access_key, secret_key, Some(expected_secret))
+        self.rotate_user_secret_key_checked(access_key, secret_key, Some(expected_secret), None)
+            .await
+    }
+
+    /// Change a local IAM password using an authenticated STS session and its parent password.
+    ///
+    /// The parent and session mutation locks protect revalidation through the secret write.
+    /// Persistence and session revocation continue after request cancellation.
+    /// A revocation failure is returned after the new secret has been persisted.
+    ///
+    /// # Errors
+    /// Returns `IAMActionNotAllowed` for inactive sessions, parent mismatches, or an
+    /// incorrect current password. Storage and revocation errors are propagated.
+    pub async fn change_own_secret_key_from_session(
+        &self,
+        access_key: &str,
+        expected_secret: &str,
+        secret_key: &str,
+        session: &Credentials,
+    ) -> Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)> {
+        self.rotate_user_secret_key_checked(access_key, secret_key, Some(expected_secret), Some(session))
             .await
     }
 
@@ -1227,16 +1616,18 @@ impl<T: Store> IamSys<T> {
         access_key: &str,
         secret_key: &str,
         expected_secret: Option<&str>,
+        session: Option<&Credentials>,
     ) -> Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)> {
         let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
         let iam = self.clone();
         let access_key = access_key.to_string();
         let secret_key = secret_key.to_string();
         let expected_secret = expected_secret.map(str::to_string);
+        let session = session.cloned();
         #[cfg(test)]
         let notification_probe = crate::LOAD_USER_NOTIFICATION_PROBE.try_with(Arc::clone).ok();
         let operation = async move {
-            iam.rotate_user_secret_key_inner(&access_key, &secret_key, expected_secret.as_deref())
+            iam.rotate_user_secret_key_inner(&access_key, &secret_key, expected_secret.as_deref(), session.as_ref())
                 .await
         };
         #[cfg(test)]
@@ -1256,6 +1647,7 @@ impl<T: Store> IamSys<T> {
         access_key: &str,
         secret_key: &str,
         expected_secret: Option<&str>,
+        session: Option<&Credentials>,
     ) -> Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)> {
         if !is_access_key_valid(access_key) {
             return Err(IamError::InvalidAccessKeyLength);
@@ -1267,7 +1659,7 @@ impl<T: Store> IamSys<T> {
 
         let (updated_at, status, parent_guard) = self
             .store
-            .update_user_secret_key_with_guard(access_key, secret_key, expected_secret)
+            .update_user_secret_key_with_guard(access_key, secret_key, expected_secret, session)
             .await?;
         let revoked = self.revoke_sts_sessions_for_parent(access_key).await?;
         drop(parent_guard);
@@ -1289,30 +1681,61 @@ impl<T: Store> IamSys<T> {
     }
 
     pub async fn check_key(&self, access_key: &str) -> Result<(Option<UserIdentity>, bool)> {
-        if let Some(sys_cred) = crate::root_credentials::credentials()
-            && sys_cred.access_key == access_key
+        if let Some(sys_cred) = effective_root_credentials()
+            && bool::from(sys_cred.access_key.as_bytes().ct_eq(access_key.as_bytes()))
         {
             return Ok((Some(UserIdentity::new(sys_cred)), true));
         }
 
-        match self.store.get_user(access_key).await {
-            Some(res) => {
-                let ok = res.credentials.is_valid();
-
-                Ok((Some(res), ok))
-            }
+        let identity = match self.store.get_user(access_key).await {
+            Some(user) => user,
             None => {
                 self.store.load_user(access_key).await?;
+                let Some(user) = self.store.get_user(access_key).await else { return Ok((None, false)) };
+                user
+            }
+        };
+        let valid = identity.credentials.is_valid();
+        if !self.sts_generation_is_current(&identity).await? {
+            // Some signature resolvers deliberately ignore the status flag. Do not
+            // return any key material for a revoked generation.
+            return Ok((None, false));
+        }
+        Ok((Some(identity), valid))
+    }
 
-                if let Some(res) = self.store.get_user(access_key).await {
-                    let ok = res.credentials.is_valid();
-
-                    Ok((Some(res), ok))
-                } else {
-                    Ok((None, false))
-                }
+    async fn sts_generation_is_current(&self, identity: &UserIdentity) -> Result<bool> {
+        let cred = &identity.credentials;
+        if cred.session_token.is_empty() {
+            return Ok(true);
+        }
+        if identity.sts_generation.is_none() {
+            let root_cred = effective_root_credentials();
+            if cred.is_service_account()
+                || root_cred
+                    .as_ref()
+                    .is_some_and(|root| bool::from(root.access_key.as_bytes().ct_eq(cred.parent_user.as_bytes())))
+            {
+                return Ok(true);
+            }
+            // OIDC and broker-issued plugin attempts have separate parent authorities.
+            // A freshly published identity may not yet have its decoded claims cached.
+            if let Some(key) = root_cred.map(|root| root.secret_key)
+                && let Ok(claims) = get_claims_from_token_with_secret(&cred.session_token, &key)
+                && claims.get("parent").and_then(Value::as_str) == Some(cred.parent_user.as_str())
+                && (is_verified_or_legacy_federated_session(&claims, &cred.parent_user)
+                    || claims.get(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM) == Some(&Value::Bool(true)))
+            {
+                return Ok(true);
             }
         }
+        self.regular_parent_accepts_generation(&cred.parent_user, identity.sts_generation)
+            .await
+    }
+
+    async fn regular_parent_accepts_generation(&self, name: &str, generation: Option<[u8; 16]>) -> Result<bool> {
+        let parent = self.store.api.regular_user_revision(name).await?;
+        Ok(parent.is_some_and(|(parent, _)| parent.credentials.is_valid() && parent.sts_generation == generation))
     }
 
     /// Current built-in IAM groups for a user or a derived credential's parent.
@@ -1339,7 +1762,7 @@ impl<T: Store> IamSys<T> {
         users: Vec<String>,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
-        if contains_reserved_chars(group) {
+        if contains_reserved_chars(group) || group.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
             return Err(IamError::GroupNameContainsReservedChars);
         }
         let updated_at = self.store.add_users_to_group_at(group, users, updated_at).await?;
@@ -1510,24 +1933,11 @@ impl<T: Store> IamSys<T> {
         parent_user: &str,
         groups: &Option<Vec<String>>,
     ) -> Result<Option<HashMap<String, Value>>> {
-        let Some(policy_names) = self.verified_federated_policy_names(claims, parent_user, groups).await? else {
+        let Some((resolved, _)) = self.verified_federated_policy(claims, parent_user, groups).await? else {
             return Ok(None);
         };
 
-        let (resolved, _) = self.store.merge_policies(&policy_names.join(",")).await;
-        let resolved_names = MappedPolicy::new(&resolved).to_slice();
-        if policy_names.iter().any(|policy_name| !resolved_names.contains(policy_name)) {
-            return Err(IamError::InvalidArgument);
-        }
-
-        let boundary = match claims.get(SESSION_POLICY_NAME) {
-            Some(Value::String(encoded)) => {
-                decode_session_policy(encoded)?;
-                Some(encoded.clone())
-            }
-            Some(_) => return Err(IamError::InvalidArgument),
-            None => None,
-        };
+        let boundary = creator_session_policy_from_claims(claims)?;
 
         let mut verified_claims = HashMap::from([
             (VERIFIED_FEDERATED_POLICY_CLAIM.to_string(), Value::Bool(true)),
@@ -1536,10 +1946,87 @@ impl<T: Store> IamSys<T> {
         if claims.get(OIDC_VIRTUAL_PARENT_CLAIM).and_then(Value::as_str) == Some(parent_user) {
             verified_claims.insert(OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String(parent_user.to_string()));
         }
+        if let Some(explicit) = claims.get(OIDC_EXPLICIT_POLICIES_CLAIM) {
+            verified_claims.insert(OIDC_EXPLICIT_POLICIES_CLAIM.to_owned(), explicit.clone());
+        }
         if let Some(boundary) = boundary {
             verified_claims.insert(FEDERATED_POLICY_BOUNDARY_CLAIM.to_string(), Value::String(boundary));
         }
         Ok(Some(verified_claims))
+    }
+
+    /// Issue a credential for a different local user. Both actions must allow the
+    /// authenticated caller and the same resolved target. Once admitted, the
+    /// write continues if the caller stops waiting.
+    ///
+    /// Returns an error if the caller lacks either grant, the target is missing
+    /// or ineligible, the caller has been revoked, or the key cannot be saved.
+    pub async fn new_service_account_for_user(
+        &self,
+        target: &str,
+        opts: NewServiceAccountOpts,
+        caller: &Credentials,
+        conditions: &HashMap<String, Vec<String>>,
+        authenticated_owner: bool,
+    ) -> Result<(Credentials, OffsetDateTime, HashMap<String, Value>)> {
+        use rustfs_policy::policy::{
+            SVC_TARGET_USER,
+            action::{Action, AdminAction},
+        };
+
+        if target.is_empty() || crate::is_root_access_key(target) || target == caller.access_key || target == caller.parent_user {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        // Bind the policy decision to the identity that will be written.
+        if !conditions
+            .get(SVC_TARGET_USER)
+            .is_some_and(|values| values.len() == 1 && values[0] == target)
+        {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        let mut args = Args {
+            account: &caller.access_key,
+            groups: &caller.groups,
+            action: Action::AdminAction(AdminAction::CreateServiceAccountAdminAction),
+            bucket: "",
+            conditions,
+            is_owner: authenticated_owner,
+            object: "",
+            claims: caller.claims_or_empty(),
+            deny_only: false,
+        };
+        // Both built-in decisions must use the same identity and policy revision.
+        let prepared = self.prepare_auth(&args).await;
+        if !self.eval_prepared(&prepared, &args).await {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        args.action = Action::AdminAction(AdminAction::CreateServiceAccountForUserAdminAction);
+        if !self.eval_prepared(&prepared, &args).await {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        if self.check_key(target).await?.0.is_none() {
+            return Err(IamError::NoSuchUser(target.to_owned()));
+        }
+
+        // A delegated credential belongs entirely to its local target. Only
+        // its requested session policy and expiration constrain that identity.
+        let opts = NewServiceAccountOpts {
+            claims: None,
+            allow_site_replicator_account: false,
+            ..opts
+        };
+        let cred = Self::service_account_credentials(target, None, opts)?;
+        let iam = self.clone();
+        let caller = caller.clone();
+        let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
+        runtime
+            .spawn(async move {
+                let updated_at = iam.store.add_delegated_service_account(&cred, &caller).await?;
+                iam.notify_for_service_account(&cred.access_key).await;
+                Ok((cred, updated_at, HashMap::new()))
+            })
+            .await
+            .map_err(Error::other)?
     }
 
     /// Create within the authenticated caller's scope and current parent revision.
@@ -1572,8 +2059,7 @@ impl<T: Store> IamSys<T> {
         mut opts: NewServiceAccountOpts,
         caller: &Credentials,
     ) -> Result<(Credentials, OffsetDateTime, HashMap<String, Value>)> {
-        if parent_user != caller.access_key && parent_user != caller.parent_user && !crate::is_root_access_key(&caller.access_key)
-        {
+        if parent_user != caller.access_key && parent_user != caller.parent_user {
             return Err(IamError::IAMActionNotAllowed);
         }
 
@@ -1602,7 +2088,8 @@ impl<T: Store> IamSys<T> {
             let Some(current) = self.store.get_user(&caller.access_key).await else {
                 return Err(IamError::IAMActionNotAllowed);
             };
-            if !current.credentials.is_valid()
+            if !self.sts_generation_is_current(&current).await?
+                || !current.credentials.is_valid()
                 || current.credentials.parent_user != parent_user
                 || !bool::from(current.credentials.secret_key.as_bytes().ct_eq(caller.secret_key.as_bytes()))
             {
@@ -1617,6 +2104,16 @@ impl<T: Store> IamSys<T> {
                 .await
                 .map_err(|_| IamError::IAMActionNotAllowed)?
         };
+        // A non-federated caller bounded by a session policy passes that policy
+        // down as the new account's embedded policy; it cannot replace it with
+        // an arbitrary request policy, and a caller carrying a federated
+        // boundary without a live federated policy resolution cannot drop it.
+        if verified_federated_policy.is_none()
+            && claims_have_policy_boundary(caller.claims_or_empty())
+            && (opts.session_policy.is_some() || caller.claims_or_empty().contains_key(FEDERATED_POLICY_BOUNDARY_CLAIM))
+        {
+            return Err(IamError::IAMActionNotAllowed);
+        }
         if let Some(source_claims) = caller.claims.as_ref() {
             merge_derived_service_account_claims(opts.claims.get_or_insert_default(), source_claims, verified_federated_policy)?;
         }
@@ -1644,20 +2141,24 @@ impl<T: Store> IamSys<T> {
         Ok(policy_names)
     }
 
-    fn signed_oidc_policy_names(claims: &HashMap<String, Value>, parent_user: &str) -> Result<Vec<String>> {
-        let policy_names = Self::safe_claim_policy_names(claims, parent_user);
-        if policy_names.is_empty() {
+    async fn resolve_oidc_policy(&self, names: &[String]) -> Result<(String, Policy)> {
+        if names.is_empty() || names.iter().any(|name| !is_safe_claim_policy_name(name)) {
             return Err(IamError::InvalidArgument);
         }
-        Ok(policy_names)
+        let (resolved, policy) = self.store.merge_policies(&names.join(",")).await;
+        let resolved_names = MappedPolicy::new(&resolved).to_slice();
+        if names.iter().any(|name| !resolved_names.contains(name)) {
+            return Err(IamError::InvalidArgument);
+        }
+        Ok((resolved, policy))
     }
 
-    async fn verified_federated_policy_names(
+    async fn verified_federated_policy(
         &self,
         claims: &HashMap<String, Value>,
         parent_user: &str,
         groups: &Option<Vec<String>>,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<(String, Policy)>> {
         if !is_rustfs_oidc_claims(claims) {
             return Ok(None);
         }
@@ -1665,12 +2166,72 @@ impl<T: Store> IamSys<T> {
             return Err(IamError::InvalidArgument);
         }
 
-        let policy_names = if is_verified_federated_session(claims, parent_user) {
-            Self::signed_oidc_policy_names(claims, parent_user)?
-        } else {
-            self.oidc_policy_names(claims, parent_user, groups).await?
+        let explicit = claims.get(OIDC_EXPLICIT_POLICIES_CLAIM);
+        if explicit.is_none() {
+            // Earlier grouped credentials cannot distinguish an explicit Deny from a detached grant.
+            if claims.contains_key("groups") || groups.as_ref().is_some_and(|groups| !groups.is_empty()) {
+                return Err(IamError::InvalidArgument);
+            }
+            if !is_verified_federated_session(claims, parent_user) && !has_verified_federated_policy(claims) {
+                let names = self.oidc_policy_names(claims, parent_user, groups).await?;
+                return self.resolve_oidc_policy(&names).await.map(Some);
+            }
+        }
+        let issued: Vec<String> = claims
+            .get(POLICYNAME)
+            .and_then(Value::as_str)
+            .ok_or(IamError::InvalidArgument)?
+            .split(',')
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect();
+        if issued.iter().any(|name| !is_safe_claim_policy_name(name)) {
+            return Err(IamError::InvalidArgument);
+        }
+        let Some(explicit) = explicit else {
+            return self.resolve_oidc_policy(&issued).await.map(Some);
         };
-        Ok(Some(policy_names))
+        if !is_verified_federated_session(claims, parent_user) {
+            return Err(IamError::InvalidArgument);
+        }
+        let explicit: HashSet<&str> = explicit
+            .as_array()
+            .ok_or(IamError::InvalidArgument)?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|name| issued.iter().any(|n| n == name))
+                    .ok_or(IamError::InvalidArgument)
+            })
+            .collect::<Result<_>>()?;
+        // Use the issuer's signed group list, including on replicated and derived credentials.
+        let signed_groups: Option<Vec<String>> = claims
+            .get("groups")
+            .map(serde::Deserialize::deserialize)
+            .transpose()
+            .map_err(|_| IamError::InvalidArgument)?;
+        if signed_groups.is_none() && groups.as_ref().is_some_and(|groups| !groups.is_empty()) {
+            return Err(IamError::InvalidArgument);
+        }
+        let current = self.store.sts_policy_db_get(parent_user, &signed_groups).await?;
+        let active: Vec<_> = issued
+            .iter()
+            .filter(|name| explicit.contains(name.as_str()) || current.contains(name))
+            .cloned()
+            .collect();
+        let (resolved, mut policy) = self.resolve_oidc_policy(&active).await?;
+        // Later attachments can restrict the credential, but cannot widen its issuance ceiling.
+        let new: Vec<_> = current.into_iter().filter(|name| !issued.contains(name)).collect();
+        if !new.is_empty() {
+            let (_, restrictions) = self.resolve_oidc_policy(&new).await?;
+            policy.statements.extend(
+                restrictions
+                    .statements
+                    .into_iter()
+                    .filter(|s| s.effect == rustfs_policy::policy::Effect::Deny),
+            );
+        }
+        Ok(Some((resolved, policy)))
     }
 
     /// Compatibility wrapper for service-account authorization entry points.
@@ -1688,6 +2249,22 @@ impl<T: Store> IamSys<T> {
     /// 1) know whether policy evaluation may need `s3:ExistingObjectTag`, and
     /// 2) evaluate with final conditions without re-merging identity policies.
     pub async fn prepare_auth(&self, args: &Args<'_>) -> PreparedIamAuth {
+        let session = {
+            let snapshot = self.store.cache.snapshot();
+            if snapshot.sts_accounts.is_empty() {
+                None
+            } else {
+                snapshot.sts_accounts.get(args.account).cloned()
+            }
+        };
+        if let Some(session) = session
+            && !self.sts_generation_is_current(&session).await.unwrap_or(false)
+        {
+            return PreparedIamAuth {
+                needs_existing_object_tag: false,
+                mode: PreparedIamMode::TerminalDeny,
+            };
+        }
         let marked = args.claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
         if args.is_owner && !marked {
             return PreparedIamAuth {
@@ -1700,6 +2277,9 @@ impl<T: Store> IamSys<T> {
         let state = Self::policy_plugin_state().await;
         if marked {
             if args.is_owner
+                // Plugin-attempt sessions are confined to their allowlisted work;
+                // they cannot use a default permission to manage the parent identity.
+                || self_service_deny_check(args)
                 || args.claims.get(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM) != Some(&Value::Bool(true))
                 || !matches!(state, PolicyPluginState::Disabled)
             {
@@ -1763,27 +2343,34 @@ impl<T: Store> IamSys<T> {
     }
 
     async fn prepare_builtin_auth(&self, args: &Args<'_>) -> PreparedIamAuth {
-        let Ok((is_svc, parent_user)) = self.is_service_account(args.account).await else {
-            return PreparedIamAuth {
-                needs_existing_object_tag: false,
-                mode: PreparedIamMode::Deny,
-            };
-        };
-        if is_svc {
-            return self.prepare_service_account_auth(args, &parent_user).await;
+        enum BuiltinAccountKind {
+            ServiceAccount(String),
+            Temp(String),
+            Regular,
         }
 
-        let Ok((is_temp, parent_user)) = self.is_temp_user(args.account).await else {
-            return PreparedIamAuth {
-                needs_existing_object_tag: false,
-                mode: PreparedIamMode::Deny,
+        let kind = {
+            let cache = self.store.cache.snapshot();
+            let Some(u) = cache.users.get(args.account).or_else(|| cache.sts_accounts.get(args.account)) else {
+                return PreparedIamAuth {
+                    needs_existing_object_tag: false,
+                    mode: PreparedIamMode::Deny,
+                };
             };
+            if u.credentials.is_service_account() {
+                BuiltinAccountKind::ServiceAccount(u.credentials.parent_user.clone())
+            } else if u.credentials.is_temp() {
+                BuiltinAccountKind::Temp(u.credentials.parent_user.clone())
+            } else {
+                BuiltinAccountKind::Regular
+            }
         };
-        if is_temp {
-            return self.prepare_sts_auth(args, &parent_user).await;
-        }
 
-        self.prepare_regular_auth(args).await
+        match kind {
+            BuiltinAccountKind::ServiceAccount(parent_user) => self.prepare_service_account_auth(args, &parent_user).await,
+            BuiltinAccountKind::Temp(parent_user) => self.prepare_sts_auth(args, &parent_user).await,
+            BuiltinAccountKind::Regular => self.prepare_regular_auth(args).await,
+        }
     }
 
     pub async fn eval_prepared(&self, prepared: &PreparedIamAuth, args: &Args<'_>) -> bool {
@@ -1848,10 +2435,10 @@ impl<T: Store> IamSys<T> {
                 session_policy,
             } => {
                 let session_ok = evaluate_prepared_session_policy(session_policy, args).await;
-                if let Some(ok) = session_ok {
-                    return Ok(ok && (*is_owner || combined_policy.is_allowed(args).await));
+                if session_ok == Some(false) && is_rustfs_oidc_claims(args.claims) {
+                    return Err(Error::IAMActionNotAllowed);
                 }
-                *is_owner || combined_policy.is_allowed(args).await
+                session_ok != Some(false) && (*is_owner || derived_policy_allowed(combined_policy, args).await?)
             }
             PreparedIamMode::ServiceAccount {
                 is_owner,
@@ -1872,12 +2459,18 @@ impl<T: Store> IamSys<T> {
                     true
                 };
 
+                if !boundary_allowed {
+                    return Err(Error::IAMActionNotAllowed);
+                }
                 let parent_allowed =
-                    (*bypass_parent_policy || *is_owner || combined_policy.is_allowed(&parent_args).await) && boundary_allowed;
+                    *bypass_parent_policy || *is_owner || derived_policy_allowed(combined_policy, &parent_args).await?;
                 match mode {
                     PreparedServicePolicyMode::Inherited => parent_allowed,
                     PreparedServicePolicyMode::SessionBound => {
                         let session_ok = evaluate_prepared_session_policy(session_policy, args).await;
+                        if session_ok == Some(false) && is_rustfs_oidc_claims(args.claims) {
+                            return Err(Error::IAMActionNotAllowed);
+                        }
                         if let Some(ok) = session_ok {
                             return Ok(ok && parent_allowed);
                         }
@@ -1897,9 +2490,24 @@ impl<T: Store> IamSys<T> {
         };
 
         if policies.is_empty() {
+            // The policy lookup also returns an empty set for an inactive user.
+            // Only a live identity gets the default for its own credential changes.
+            let mode = if self_service_deny_check(args)
+                && self
+                    .store
+                    .get_user(args.account)
+                    .await
+                    .is_some_and(|u| u.credentials.is_valid())
+            {
+                PreparedIamMode::Regular {
+                    combined_policy: Policy::default(),
+                }
+            } else {
+                PreparedIamMode::Deny
+            };
             return PreparedIamAuth {
                 needs_existing_object_tag: false,
-                mode: PreparedIamMode::Deny,
+                mode,
             };
         }
 
@@ -1926,24 +2534,19 @@ impl<T: Store> IamSys<T> {
     }
 
     pub(crate) async fn prepare_sts_auth(&self, args: &Args<'_>, parent_user: &str) -> PreparedIamAuth {
-        let federated_policy_names = match self
-            .verified_federated_policy_names(args.claims, parent_user, args.groups)
-            .await
-        {
-            Ok(policy_names) => policy_names,
+        let federated_policy = match self.verified_federated_policy(args.claims, parent_user, args.groups).await {
+            Ok(policy) => policy,
             Err(_) => {
                 return PreparedIamAuth {
                     needs_existing_object_tag: false,
-                    mode: PreparedIamMode::Deny,
+                    mode: PreparedIamMode::TerminalDeny,
                 };
             }
         };
-        let federated_session = federated_policy_names.is_some();
-        let verified_federated_session = is_verified_federated_session(args.claims, parent_user);
         let is_owner = !is_rustfs_oidc_claims(args.claims) && crate::is_root_access_key(parent_user);
         let role_arn = args.get_role_arn();
 
-        let (effective_groups, groups_source, policies) = if federated_session {
+        let (effective_groups, groups_source, mut policy_names) = if federated_policy.is_some() {
             (args.groups.clone(), "oidc_claims", Vec::new())
         } else if is_owner {
             (None, "owner", Vec::new())
@@ -1975,21 +2578,27 @@ impl<T: Store> IamSys<T> {
                     }
                 },
             };
-            let p = self.policy_db_get(parent_user, &effective_groups).await.unwrap_or_default();
+            let p = match self.policy_db_get(parent_user, &effective_groups).await {
+                Ok(policies) => policies,
+                Err(_) if self_service_deny_check(args) => {
+                    return PreparedIamAuth {
+                        needs_existing_object_tag: false,
+                        mode: PreparedIamMode::Deny,
+                    };
+                }
+                Err(_) => Vec::new(),
+            };
             (effective_groups, groups_source, p)
         };
 
-        let mut policy_names = if let Some(policy_names) = federated_policy_names {
-            policy_names
-        } else {
-            policies
-        };
         if !is_owner && policy_names.is_empty() && !is_rustfs_oidc_claims(args.claims) {
             policy_names = Self::safe_claim_policy_names(args.claims, parent_user);
         }
 
         let mut combined_policy = Policy::default();
-        if !is_owner {
+        if let Some((_, policy)) = federated_policy {
+            combined_policy = policy;
+        } else if !is_owner {
             if policy_names.is_empty() {
                 if args.deny_only {
                     combined_policy = Policy::default();
@@ -2008,7 +2617,7 @@ impl<T: Store> IamSys<T> {
                         requested_policies = %requested_policies,
                         "prepare_sts_auth: no STS policy names resolved"
                     );
-                    if args.deny_only && !verified_federated_session {
+                    if args.deny_only && !self_service_deny_check(args) {
                         combined_policy = Policy::default();
                     } else {
                         return PreparedIamAuth {
@@ -2022,7 +2631,7 @@ impl<T: Store> IamSys<T> {
                         .iter()
                         .any(|policy_name| !resolved_policy_names.iter().any(|resolved| resolved == policy_name));
                     if has_unresolved_policy_names {
-                        if verified_federated_session {
+                        if self_service_deny_check(args) {
                             return PreparedIamAuth {
                                 needs_existing_object_tag: false,
                                 mode: PreparedIamMode::Deny,
@@ -2099,14 +2708,14 @@ impl<T: Store> IamSys<T> {
         if is_rustfs_oidc_claims(args.claims) && !has_verified_federated_policy {
             return PreparedIamAuth {
                 needs_existing_object_tag: false,
-                mode: PreparedIamMode::Deny,
+                mode: PreparedIamMode::TerminalDeny,
             };
         }
         let federated_boundary = if has_verified_federated_policy {
             if !is_valid_verified_federated_policy(args.claims, parent_user) {
                 return PreparedIamAuth {
                     needs_existing_object_tag: false,
-                    mode: PreparedIamMode::Deny,
+                    mode: PreparedIamMode::TerminalDeny,
                 };
             }
             match federated_policy_boundary(args.claims) {
@@ -2114,7 +2723,7 @@ impl<T: Store> IamSys<T> {
                 Err(_) => {
                     return PreparedIamAuth {
                         needs_existing_object_tag: false,
-                        mode: PreparedIamMode::Deny,
+                        mode: PreparedIamMode::TerminalDeny,
                     };
                 }
             }
@@ -2133,10 +2742,8 @@ impl<T: Store> IamSys<T> {
         let is_owner = !is_rustfs_oidc_claims(args.claims) && crate::is_root_access_key(parent_user);
         let role_arn = args.get_role_arn();
 
-        let svc_policies = if is_owner || bypass_parent_policy {
+        let svc_policies = if is_owner || bypass_parent_policy || has_verified_federated_policy {
             Vec::new()
-        } else if has_verified_federated_policy {
-            Self::safe_claim_policy_names(args.claims, parent_user)
         } else if role_arn.is_some() {
             let Ok(arn) = ARN::parse(role_arn.unwrap_or_default()) else {
                 tracing::warn!(
@@ -2160,7 +2767,7 @@ impl<T: Store> IamSys<T> {
             policies
         };
 
-        if !is_owner && !bypass_parent_policy && svc_policies.is_empty() {
+        if !is_owner && !bypass_parent_policy && !has_verified_federated_policy && svc_policies.is_empty() {
             return PreparedIamAuth {
                 needs_existing_object_tag: false,
                 mode: PreparedIamMode::Deny,
@@ -2169,12 +2776,17 @@ impl<T: Store> IamSys<T> {
 
         let combined_policy = if is_owner || bypass_parent_policy {
             Policy::default()
+        } else if has_verified_federated_policy {
+            let Ok(Some((_, policy))) = self.verified_federated_policy(args.claims, parent_user, args.groups).await else {
+                return PreparedIamAuth {
+                    needs_existing_object_tag: false,
+                    mode: PreparedIamMode::TerminalDeny,
+                };
+            };
+            policy
         } else {
             let (a, c) = self.store.merge_policies(&svc_policies.join(",")).await;
-            let resolved = MappedPolicy::new(&a).to_slice();
-            if a.is_empty()
-                || has_verified_federated_policy && svc_policies.iter().any(|policy_name| !resolved.contains(policy_name))
-            {
+            if a.is_empty() {
                 return PreparedIamAuth {
                     needs_existing_object_tag: false,
                     mode: PreparedIamMode::Deny,
@@ -2202,6 +2814,319 @@ impl<T: Store> IamSys<T> {
                 session_policy,
             },
         }
+    }
+
+    /// Authorize one concrete S3 Vectors action using identity and resource policies.
+    ///
+    /// The caller supplies a verified access key and claims, current Vector resource
+    /// conditions, and a successfully loaded bucket policy. `None` means the resource
+    /// has no policy. Each additional action must be authorized separately.
+    /// For this entry point, `args.is_owner` is a trusted fact from the owning
+    /// server: the verified identity or its verified parent is that server's root.
+    /// A derived identity still requires its current IAM record and all boundaries.
+    /// Direct root requests have no token claims. Ordinary S3 entry points retain
+    /// their existing interpretation of `Args::is_owner`.
+    /// Explicit denials and applicable session/federation boundaries take precedence
+    /// over either grant. OPA decisions and restricted plugin credentials cannot be
+    /// supplemented by a resource grant. This method does not query ordinary S3 tags.
+    ///
+    /// # Errors
+    /// Returns an error for invalid request shapes, inactive identities or parents,
+    /// unreadable attached policies, malformed claims, and unavailable policy plugins.
+    /// Provider request failures retain the existing OPA `Ok(false)` behavior.
+    pub async fn is_allowed_with_resource_policy(
+        &self,
+        args: &Args<'_>,
+        resource_policy: Option<&rustfs_policy::policy::BucketPolicy>,
+    ) -> Result<bool> {
+        use rustfs_policy::policy::action::{Action, S3VectorsAction};
+        use rustfs_policy::policy::{BucketPolicyArgs, Validator};
+
+        if args.account.is_empty()
+            || args.deny_only
+            || !matches!(args.action, Action::S3VectorsAction(action) if action != S3VectorsAction::AllActions)
+        {
+            return Err(IamError::InvalidArgument);
+        }
+        let shape_args = Args {
+            is_owner: false,
+            deny_only: true,
+            ..args.clone()
+        };
+        if !Policy::default().is_allowed(&shape_args).await {
+            return Err(IamError::InvalidArgument);
+        }
+        if let Some(policy) = resource_policy {
+            policy.is_valid()?;
+        }
+
+        let plugin = Self::policy_plugin_state().await;
+        let marked = args.claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
+        if marked && !matches!(plugin, PolicyPluginState::Disabled) {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        let auth = self
+            .prepare_resource_policy_auth(args, matches!(plugin, PolicyPluginState::Disabled))
+            .await?;
+        if !auth.direct_owner && matches!(plugin, PolicyPluginState::Initializing | PolicyPluginState::Failed) {
+            return Err(IamError::IamSysNotInitialized);
+        }
+        let effective_args = Args {
+            groups: &auth.groups,
+            is_owner: false,
+            ..args.clone()
+        };
+        let bucket_args = BucketPolicyArgs {
+            account: effective_args.account,
+            groups: effective_args.groups,
+            action: effective_args.action,
+            bucket: effective_args.bucket,
+            object: effective_args.object,
+            conditions: effective_args.conditions,
+            is_owner: true,
+        };
+        if let Some(policy) = resource_policy
+            && !policy.is_allowed(&bucket_args).await
+        {
+            return Ok(false);
+        }
+        for boundary in &auth.boundaries {
+            if !boundary.is_allowed(&effective_args).await {
+                return if marked {
+                    Err(IamError::IAMActionNotAllowed)
+                } else {
+                    Ok(false)
+                };
+            }
+        }
+
+        if !auth.direct_owner {
+            match plugin {
+                PolicyPluginState::Ready(client) => return Ok(client.is_allowed(&effective_args).await),
+                PolicyPluginState::Initializing | PolicyPluginState::Failed => return Err(IamError::IamSysNotInitialized),
+                PolicyPluginState::Disabled => {}
+            }
+        }
+
+        let identity_args = Args {
+            account: auth.parent_account.as_deref().unwrap_or(effective_args.account),
+            ..effective_args
+        };
+        if !auth
+            .identity_policy
+            .is_allowed(&Args {
+                deny_only: true,
+                ..identity_args.clone()
+            })
+            .await
+        {
+            return if marked {
+                Err(IamError::IAMActionNotAllowed)
+            } else {
+                Ok(false)
+            };
+        }
+        let identity_allowed = auth.owner || auth.identity_policy.is_allowed(&identity_args).await;
+        if marked && !identity_allowed {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        if identity_allowed {
+            return Ok(true);
+        }
+        let resource_allowed = match resource_policy {
+            Some(policy) => {
+                policy
+                    .is_allowed(&BucketPolicyArgs {
+                        is_owner: false,
+                        ..bucket_args
+                    })
+                    .await
+            }
+            None => false,
+        };
+        Ok(resource_allowed)
+    }
+
+    async fn prepare_resource_policy_auth(&self, args: &Args<'_>, resolve_identity: bool) -> Result<ResourcePolicyAuth> {
+        let current_identity = self.store.get_user(args.account).await;
+        let direct_owner = args.is_owner
+            && args.claims.is_empty()
+            && current_identity.as_ref().is_none_or(|identity| {
+                identity.credentials.parent_user.is_empty()
+                    && !identity.credentials.is_service_account()
+                    && identity.credentials.session_token.is_empty()
+            });
+        if direct_owner {
+            return Ok(ResourcePolicyAuth {
+                identity_policy: Policy::default(),
+                owner: true,
+                direct_owner: true,
+                parent_account: None,
+                boundaries: Vec::new(),
+                groups: self.resource_policy_groups(args.groups, args.account),
+            });
+        }
+        let identity = self.resource_policy_identity(args.account).await?;
+        let credential = identity.credentials;
+        let service_account = credential.is_service_account();
+        let temporary = credential.is_temp() && !service_account;
+        let marked = args.claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
+        if marked && (!temporary || args.claims.get(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM) != Some(&Value::Bool(true))) {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+
+        if !service_account && !temporary {
+            if !credential.parent_user.is_empty() || args.claims.contains_key("parent") {
+                return Err(IamError::InvalidArgument);
+            }
+            if args.is_owner {
+                return Err(IamError::InvalidArgument);
+            }
+            let groups = self.resource_policy_groups(&credential.groups, args.account);
+            let identity_policy = if resolve_identity {
+                let names = self.store.policy_db_get_checked(args.account, &groups).await?;
+                self.store.merge_policies_checked(&names).await?
+            } else {
+                Policy::default()
+            };
+            return Ok(ResourcePolicyAuth {
+                identity_policy,
+                owner: false,
+                direct_owner: false,
+                parent_account: None,
+                boundaries: Vec::new(),
+                groups,
+            });
+        }
+
+        let parent_user = credential.parent_user.as_str();
+        if parent_user.is_empty() || args.claims.get("parent").and_then(Value::as_str) != Some(parent_user) {
+            return Err(IamError::InvalidArgument);
+        }
+        let oidc = is_rustfs_oidc_claims(args.claims);
+        if args.claims.get("iss").and_then(Value::as_str) == Some("rustfs-oidc") && !oidc {
+            return Err(IamError::InvalidArgument);
+        }
+        if !service_account && args.claims.contains_key(VERIFIED_FEDERATED_POLICY_CLAIM) && !oidc {
+            return Err(IamError::InvalidArgument);
+        }
+        let federated = if service_account {
+            if args.claims.contains_key(VERIFIED_FEDERATED_POLICY_CLAIM) || oidc {
+                if !is_valid_verified_federated_policy(args.claims, parent_user) {
+                    return Err(IamError::InvalidArgument);
+                }
+                true
+            } else {
+                false
+            }
+        } else if oidc {
+            if !is_verified_or_legacy_federated_session(args.claims, parent_user) {
+                return Err(IamError::InvalidArgument);
+            }
+            true
+        } else {
+            false
+        };
+        let owner = args.is_owner && !federated;
+        let parent = if federated || owner {
+            None
+        } else {
+            Some(self.resource_policy_identity(parent_user).await?)
+        };
+        let claim_groups = parent
+            .as_ref()
+            .map_or(&credential.groups, |parent| &parent.credentials.groups);
+        let groups = self.resource_policy_groups(claim_groups, parent_user);
+        let mut boundaries = Vec::new();
+        let session_bound = if service_account {
+            match args.claims.get(&iam_policy_claim_name_sa()).and_then(Value::as_str) {
+                Some(INHERITED_POLICY_TYPE) => false,
+                Some(EMBEDDED_POLICY_TYPE) => true,
+                _ => return Err(IamError::InvalidArgument),
+            }
+        } else {
+            true
+        };
+        if session_bound {
+            let session = checked_resource_session_policy(args.claims)?;
+            if (service_account || marked) && session.is_none() {
+                return Err(IamError::InvalidArgument);
+            }
+            boundaries.extend(session);
+        }
+        if service_account && federated {
+            boundaries.extend(federated_policy_boundary(args.claims)?);
+        }
+        let bypass_parent_policy = service_account
+            && args.account == SITE_REPLICATOR_SERVICE_ACCOUNT
+            && args.claims.get(SITE_REPLICATOR_CLAIM).and_then(Value::as_bool) == Some(true)
+            && session_bound;
+        let claim_names = checked_resource_claim_policy_names(args.claims)?;
+        if federated && (service_account || is_verified_federated_session(args.claims, parent_user)) && claim_names.is_empty() {
+            return Err(IamError::InvalidArgument);
+        }
+        let role_arn = match args.claims.get("roleArn") {
+            Some(Value::String(value)) => Some(ARN::parse(value).map_err(|_| IamError::InvalidArgument)?),
+            Some(_) => return Err(IamError::InvalidArgument),
+            None => None,
+        };
+        let identity_policy = if !resolve_identity || owner || bypass_parent_policy {
+            Policy::default()
+        } else {
+            let names = if federated {
+                let names = if service_account || is_verified_federated_session(args.claims, parent_user) {
+                    claim_names
+                } else {
+                    let mapped = self.store.policy_db_get_checked(parent_user, &groups).await?;
+                    if mapped.is_empty() { claim_names } else { mapped }
+                };
+                if names.is_empty() {
+                    return Err(IamError::InvalidArgument);
+                }
+                names
+            } else if let Some(arn) = role_arn {
+                let mapped = self.roles_map.get(&arn).ok_or(IamError::IAMActionNotAllowed)?;
+                let names = MappedPolicy::new(mapped).to_slice();
+                if temporary && names.is_empty() { claim_names } else { names }
+            } else {
+                let mapped = self.store.policy_db_get_checked(parent_user, &groups).await?;
+                if temporary && mapped.is_empty() { claim_names } else { mapped }
+            };
+            self.store.merge_policies_checked(&names).await?
+        };
+        Ok(ResourcePolicyAuth {
+            identity_policy,
+            owner: owner || bypass_parent_policy,
+            direct_owner: false,
+            parent_account: service_account.then(|| parent_user.to_owned()),
+            boundaries,
+            groups,
+        })
+    }
+
+    async fn resource_policy_identity(&self, access_key: &str) -> Result<UserIdentity> {
+        let identity = match self.store.get_user(access_key).await {
+            Some(identity) => identity,
+            None => {
+                self.store.load_user(access_key).await?;
+                self.store.get_user(access_key).await.ok_or(IamError::IAMActionNotAllowed)?
+            }
+        };
+        if !identity.credentials.is_valid() {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        Ok(identity)
+    }
+
+    fn resource_policy_groups(&self, credential_groups: &Option<Vec<String>>, membership_user: &str) -> Option<Vec<String>> {
+        // Local membership is maintained independently of persisted credential claims.
+        // Derived local identities call this with their current parent, so a group
+        // removed after session issuance does not survive through copied STS groups.
+        let mut groups = credential_groups.clone().unwrap_or_default();
+        groups.extend(self.user_group_memberships(membership_user));
+        groups.sort_unstable();
+        groups.dedup();
+        (!groups.is_empty()).then_some(groups)
     }
 
     pub async fn is_allowed(&self, args: &Args<'_>) -> bool {
@@ -2245,8 +3170,28 @@ async fn prepared_session_policy_needs_existing_object_tag_for_args(policy: &Pre
     }
 }
 
+fn self_service_deny_check(args: &Args<'_>) -> bool {
+    use rustfs_policy::policy::action::{Action, AdminAction};
+    args.deny_only
+        && matches!(
+            args.action,
+            Action::AdminAction(
+                AdminAction::ChangeOwnPasswordAdminAction
+                    | AdminAction::CreateUserAdminAction
+                    | AdminAction::ManageOwnMFAAdminAction
+                    | AdminAction::ListServiceAccountsAdminAction
+                    | AdminAction::RemoveServiceAccountAdminAction
+            )
+        )
+}
+
 fn prepare_session_policy(args: &Args<'_>, empty_is_none: bool) -> PreparedSessionPolicy {
     let Some(policy_str) = extract_session_policy_text(args.claims) else {
+        if self_service_deny_check(args)
+            && (args.claims.contains_key(SESSION_POLICY_NAME) || args.claims.contains_key(SESSION_POLICY_NAME_EXTRACTED))
+        {
+            return PreparedSessionPolicy::DenyAll;
+        }
         return PreparedSessionPolicy::None;
     };
 
@@ -2268,17 +3213,54 @@ fn prepare_session_policy(args: &Args<'_>, empty_is_none: bool) -> PreparedSessi
     PreparedSessionPolicy::Policy(sub_policy)
 }
 
-fn decode_session_policy(encoded: &str) -> Result<Policy> {
-    let bytes = base64_simd::URL_SAFE_NO_PAD.decode_to_vec(encoded.as_bytes())?;
+/// Whether `claims` carry a session policy (`sessionPolicy` or
+/// `sessionPolicy-extracted`) that restricts the credential relative to its
+/// parent identity.
+pub fn claims_have_session_policy(claims: &HashMap<String, Value>) -> bool {
+    claims.contains_key(SESSION_POLICY_NAME) || claims.contains_key(SESSION_POLICY_NAME_EXTRACTED)
+}
+
+/// Whether `claims` carry any per-credential policy restriction: either a
+/// session policy or a persisted federated policy boundary.
+pub fn claims_have_policy_boundary(claims: &HashMap<String, Value>) -> bool {
+    claims_have_session_policy(claims) || claims.contains_key(FEDERATED_POLICY_BOUNDARY_CLAIM)
+}
+
+fn validate_session_policy_bytes(bytes: &[u8]) -> Result<Policy> {
     if bytes.len() > MAX_SVCSESSION_POLICY_SIZE {
         return Err(IamError::PolicyTooLarge);
     }
-    let policy = Policy::parse_config(&bytes)?;
+    let policy = Policy::parse_config(bytes)?;
     policy.validate()?;
     if policy.version.is_empty() {
         return Err(IamError::InvalidArgument);
     }
     Ok(policy)
+}
+
+fn decode_session_policy(encoded: &str) -> Result<Policy> {
+    let bytes = base64_simd::URL_SAFE_NO_PAD.decode_to_vec(encoded.as_bytes())?;
+    validate_session_policy_bytes(&bytes)
+}
+
+fn creator_session_policy_from_claims(claims: &HashMap<String, Value>) -> Result<Option<String>> {
+    match claims.get(SESSION_POLICY_NAME) {
+        Some(Value::String(encoded)) => {
+            decode_session_policy(encoded)?;
+            return Ok(Some(encoded.clone()));
+        }
+        Some(_) => return Err(IamError::InvalidArgument),
+        None => {}
+    }
+
+    match claims.get(SESSION_POLICY_NAME_EXTRACTED) {
+        Some(Value::String(raw)) => {
+            validate_session_policy_bytes(raw.as_bytes())?;
+            Ok(Some(base64_simd::URL_SAFE_NO_PAD.encode_to_string(raw.as_bytes())))
+        }
+        Some(_) => Err(IamError::InvalidArgument),
+        None => Ok(None),
+    }
 }
 
 pub fn is_safe_claim_policy_name(policy: &str) -> bool {
@@ -2319,6 +3301,7 @@ pub fn remove_verified_federated_policy(claims: &mut HashMap<String, Value>) -> 
     let removed = claims.remove(VERIFIED_FEDERATED_POLICY_CLAIM).is_some();
     claims.remove(FEDERATED_POLICY_BOUNDARY_CLAIM);
     claims.remove(OIDC_VIRTUAL_PARENT_CLAIM);
+    claims.remove(OIDC_EXPLICIT_POLICIES_CLAIM);
     removed
 }
 
@@ -2327,6 +3310,10 @@ fn merge_derived_service_account_claims(
     source_claims: &HashMap<String, Value>,
     verified_federated_policy: Option<HashMap<String, Value>>,
 ) -> Result<()> {
+    if verified_federated_policy.is_some() {
+        // Only the parent's signed groups may participate in federated policy resolution.
+        target_claims.remove("groups");
+    }
     for (key, value) in source_claims {
         if key != "exp" {
             target_claims.insert(key.clone(), value.clone());
@@ -2393,6 +3380,24 @@ fn extract_session_policy_text(claims: &HashMap<String, Value>) -> Option<String
     String::from_utf8(bytes).ok()
 }
 
+async fn derived_policy_allowed(policy: &Policy, args: &Args<'_>) -> Result<bool> {
+    let allowed = policy.is_allowed(args).await;
+    // A bucket policy may supplement a missing Allow, but not override a live OIDC Deny.
+    if !allowed
+        && is_rustfs_oidc_claims(args.claims)
+        && (args.deny_only
+            || !policy
+                .is_allowed(&Args {
+                    deny_only: true,
+                    ..args.clone()
+                })
+                .await)
+    {
+        return Err(Error::IAMActionNotAllowed);
+    }
+    Ok(allowed)
+}
+
 async fn evaluate_prepared_session_policy(policy: &PreparedSessionPolicy, args: &Args<'_>) -> Option<bool> {
     match policy {
         PreparedSessionPolicy::None => None,
@@ -2400,6 +3405,9 @@ async fn evaluate_prepared_session_policy(policy: &PreparedSessionPolicy, args: 
         PreparedSessionPolicy::Policy(p) => {
             let mut session_policy_args = args.clone();
             session_policy_args.is_owner = false;
+            // Self-service checks ask whether an explicit session-policy Deny
+            // applies. They must not require an unrelated Allow statement.
+            session_policy_args.deny_only = args.deny_only;
             Some(p.is_allowed(&session_policy_args).await)
         }
     }
@@ -2479,7 +3487,7 @@ mod tests {
     use crate::cache::{Cache, CacheEntity};
     use crate::error::Error;
     use crate::manager::get_default_policies;
-    use crate::store::{GroupInfo, MappedPolicy, Store, UserType};
+    use crate::store::{GroupEdit, GroupInfo, MappedPolicy, Store, UserType};
     use rustfs_credentials::{Credentials, init_global_action_credentials};
     use rustfs_policy::auth::{UserIdentity, get_new_credentials_with_metadata};
     use rustfs_policy::policy::Args;
@@ -2501,6 +3509,1007 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    mod vector_resource_policy {
+        use super::*;
+        use futures::FutureExt;
+        use rustfs_policy::policy::BucketPolicy;
+        use rustfs_policy::policy::action::S3VectorsAction;
+        use serde_json::json;
+
+        const ACCOUNT: &str = "sts-empty-parent-policy-test";
+        const POLICY: &str = "vector-resource-policy-test";
+
+        async fn fixture<F, Fut>(run: F)
+        where
+            F: FnOnce(IamSys<StsTestMockStore>) -> Fut,
+            Fut: std::future::Future<Output = ()>,
+        {
+            temp_env::async_with_vars(
+                [
+                    ("RUSTFS_SKIP_BACKGROUND_TASK", Some("1")),
+                    ("NO_PROXY", Some("127.0.0.1,localhost")),
+                    ("no_proxy", Some("127.0.0.1,localhost")),
+                ],
+                async {
+                    let plugin_state = get_policy_plugin_state();
+                    let previous = plugin_state.swap(Arc::new(PolicyPluginState::Disabled));
+                    let result = std::panic::AssertUnwindSafe(async {
+                        let store = StsTestMockStore::new(true);
+                        let iam = IamSys::new(IamCache::new(store).await.expect("initialize Vector IAM fixture"));
+                        run(iam).await;
+                    })
+                    .catch_unwind()
+                    .await;
+                    plugin_state.store(previous);
+                    if let Err(payload) = result {
+                        std::panic::resume_unwind(payload);
+                    }
+                },
+            )
+            .await;
+        }
+
+        fn policy(effect: &str, action: &str) -> Policy {
+            Policy::parse_config(
+                &serde_json::to_vec(&json!({
+                    "Version":"2012-10-17",
+                    "Statement":[{"Effect":effect,"Action":action,"Resource":"*"}]
+                }))
+                .expect("serialize fixture policy"),
+            )
+            .expect("parse fixture policy")
+        }
+
+        fn resource_policy(account: &str, effect: &str) -> BucketPolicy {
+            serde_json::from_value(json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":effect,"Principal":{"AWS":account},
+                    "Action":"s3vectors:*","Resource":"*"}]
+            }))
+            .expect("parse resource policy")
+        }
+
+        fn attach(iam: &IamSys<StsTestMockStore>, account: &str, document: Option<Policy>) {
+            let now = OffsetDateTime::now_utc();
+            if let Some(document) = document {
+                iam.store
+                    .cache
+                    .add_or_update_policy_doc(POLICY, &PolicyDoc::new(document), now);
+                iam.store
+                    .cache
+                    .add_or_update_user_policy(account, &MappedPolicy::new(POLICY), now);
+            } else {
+                iam.store
+                    .cache
+                    .add_or_update_user_policy(account, &MappedPolicy::default(), now);
+            }
+        }
+
+        fn conditions() -> HashMap<String, Vec<String>> {
+            HashMap::from([("RequestedRegion".to_owned(), vec!["us-east-1".to_owned()])])
+        }
+
+        fn args<'a>(
+            account: &'a str,
+            claims: &'a HashMap<String, Value>,
+            conditions: &'a HashMap<String, Vec<String>>,
+        ) -> Args<'a> {
+            Args {
+                account,
+                groups: &None,
+                action: Action::S3VectorsAction(S3VectorsAction::GetVectorsAction),
+                bucket: "vector-bucket",
+                object: "vector-index",
+                conditions,
+                is_owner: false,
+                claims,
+                deny_only: false,
+            }
+        }
+
+        async fn issue_credential(
+            iam: &IamSys<StsTestMockStore>,
+            parent: &str,
+            session: Option<Policy>,
+            service_account: bool,
+            additional_claims: HashMap<String, Value>,
+        ) -> Credentials {
+            let secret = "vector-fixture-signing-secret";
+            let mut metadata = HashMap::from([
+                ("parent".to_owned(), json!(parent)),
+                (
+                    "exp".to_owned(),
+                    json!((OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp()),
+                ),
+            ]);
+            if service_account {
+                metadata.insert(
+                    iam_policy_claim_name_sa(),
+                    json!(if session.is_some() {
+                        EMBEDDED_POLICY_TYPE
+                    } else {
+                        INHERITED_POLICY_TYPE
+                    }),
+                );
+            }
+            if let Some(session) = session {
+                metadata.insert(
+                    SESSION_POLICY_NAME.to_owned(),
+                    json!(
+                        base64_simd::URL_SAFE_NO_PAD
+                            .encode_to_string(serde_json::to_vec(&session).expect("serialize signed session policy"))
+                    ),
+                );
+            }
+            metadata.extend(additional_claims);
+            let mut credential = get_new_credentials_with_metadata(&metadata, secret).expect("issue signed test credential");
+            credential.parent_user = parent.to_owned();
+            credential.claims = Some(
+                get_claims_from_token_with_secret(&credential.session_token, secret).expect("verify signed test credential"),
+            );
+            store_credential(iam, &credential).await;
+            credential
+        }
+
+        async fn store_credential(iam: &IamSys<StsTestMockStore>, credential: &Credentials) {
+            let identity = UserIdentity::from(credential.clone());
+            let user_type = if credential.is_service_account() {
+                UserType::Svc
+            } else {
+                UserType::Sts
+            };
+            iam.store
+                .api
+                .save_user_identity(&credential.access_key, user_type, identity.clone(), None)
+                .await
+                .expect("persist test credential");
+            if user_type == UserType::Svc {
+                iam.store
+                    .cache
+                    .add_or_update_user(&credential.access_key, &identity, OffsetDateTime::now_utc());
+            } else {
+                iam.store
+                    .cache
+                    .add_or_update_sts_account(&credential.access_key, &identity, OffsetDateTime::now_utc());
+            }
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn identity_and_resource_matrix_includes_empty_attachments() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let request = args(ACCOUNT, &claims, &conditions);
+                for (identity, resource, expected) in [
+                    (Some("Allow"), None, true),
+                    (None, Some("Allow"), true),
+                    (Some("Allow"), Some("Allow"), true),
+                    (None, None, false),
+                    (Some("Deny"), Some("Allow"), false),
+                    (Some("Deny"), None, false),
+                    (Some("Allow"), Some("Deny"), false),
+                    (None, Some("Deny"), false),
+                ] {
+                    attach(&iam, ACCOUNT, identity.map(|effect| policy(effect, "s3vectors:*")));
+                    let resource = resource.map(|effect| resource_policy(ACCOUNT, effect));
+                    let result = iam.is_allowed_with_resource_policy(&request, resource.as_ref()).await;
+                    assert!(
+                        matches!(result, Ok(value) if value == expected),
+                        "I={identity:?}, expected={expected}, got {result:?}"
+                    );
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn sts_requires_full_session_allow_with_parent_or_resource_grant() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                for parent_allow in [true, false] {
+                    attach(&iam, ACCOUNT, parent_allow.then(|| policy("Allow", "s3vectors:*")));
+                    for (session, expected) in [
+                        (None, true),
+                        (Some(policy("Allow", "s3vectors:GetVectors")), true),
+                        (Some(policy("Deny", "s3vectors:GetVectors")), false),
+                        (Some(policy("Allow", "s3vectors:GetIndex")), false),
+                    ] {
+                        let credential = issue_credential(&iam, ACCOUNT, session, false, HashMap::new()).await;
+                        let request =
+                            args(&credential.access_key, credential.claims.as_ref().expect("verified claims"), &conditions);
+                        let resource = resource_policy(&credential.access_key, "Allow");
+                        let result = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                        assert!(
+                            matches!(result, Ok(value) if value == expected),
+                            "parent_allow={parent_allow}, expected={expected}, got {result:?}"
+                        );
+                    }
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn service_account_inherited_and_embedded_boundaries() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                for parent_allow in [true, false] {
+                    attach(&iam, ACCOUNT, parent_allow.then(|| policy("Allow", "s3vectors:*")));
+                    for (session, expected) in [
+                        (None, true),
+                        (Some(policy("Allow", "s3vectors:GetVectors")), true),
+                        (Some(policy("Deny", "s3vectors:GetVectors")), false),
+                        (Some(policy("Allow", "s3vectors:GetIndex")), false),
+                    ] {
+                        let credential = issue_credential(&iam, ACCOUNT, session, true, HashMap::new()).await;
+                        let request =
+                            args(&credential.access_key, credential.claims.as_ref().expect("verified claims"), &conditions);
+                        let resource = resource_policy(&credential.access_key, "Allow");
+                        let result = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                        assert!(
+                            matches!(result, Ok(value) if value == expected),
+                            "service parent_allow={parent_allow}, expected={expected}, got {result:?}"
+                        );
+                    }
+                }
+                let inherited = issue_credential(&iam, ACCOUNT, None, true, HashMap::new()).await;
+                let mut claims = inherited.claims.clone().expect("verified inherited claims");
+                claims.insert(SESSION_POLICY_NAME.to_owned(), json!("unused-inherited-field"));
+                let request = args(&inherited.access_key, &claims, &conditions);
+                let resource = resource_policy(&inherited.access_key, "Allow");
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await, Ok(true)));
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn federation_boundary_remains_an_intersection() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:*")));
+                for (action, expected) in [("s3vectors:GetVectors", true), ("s3vectors:GetIndex", false)] {
+                    let boundary = policy("Allow", action);
+                    let claims = HashMap::from([
+                        ("iss".to_owned(), json!("rustfs-oidc")),
+                        ("oidc_provider".to_owned(), json!("fixture-provider")),
+                        ("sub".to_owned(), json!("fixture-subject")),
+                        (OIDC_VIRTUAL_PARENT_CLAIM.to_owned(), json!("virtual-vector-parent")),
+                        (VERIFIED_FEDERATED_POLICY_CLAIM.to_owned(), json!(true)),
+                        (POLICYNAME.to_owned(), json!(POLICY)),
+                        (
+                            FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(),
+                            json!(
+                                base64_simd::URL_SAFE_NO_PAD
+                                    .encode_to_string(serde_json::to_vec(&boundary).expect("serialize federation boundary"))
+                            ),
+                        ),
+                    ]);
+                    let credential = issue_credential(&iam, "virtual-vector-parent", None, true, claims).await;
+                    let request = args(&credential.access_key, credential.claims.as_ref().expect("verified claims"), &conditions);
+                    let resource = resource_policy(&credential.access_key, "Allow");
+                    let result = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                    assert!(matches!(result, Ok(value) if value == expected), "federation {action}, got {result:?}");
+                    let root_hint_request = Args {
+                        is_owner: true,
+                        ..request.clone()
+                    };
+                    let root_hint_result = iam.is_allowed_with_resource_policy(&root_hint_request, Some(&resource)).await;
+                    assert!(
+                        matches!(root_hint_result, Ok(value) if value == expected),
+                        "federation root hint must retain the boundary: {root_hint_result:?}"
+                    );
+                    let mut malformed = credential.claims.clone().expect("verified claims");
+                    malformed.insert(FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(), json!(42));
+                    assert!(
+                        iam.is_allowed_with_resource_policy(
+                            &args(&credential.access_key, &malformed, &conditions),
+                            Some(&resource)
+                        )
+                        .await
+                        .is_err()
+                    );
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn malformed_session_and_missing_embedded_policy_return_errors() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:*")));
+                let credential = issue_credential(&iam, ACCOUNT, None, false, HashMap::new()).await;
+                let resource = resource_policy(&credential.access_key, "Allow");
+                for (key, value) in [
+                    (SESSION_POLICY_NAME, json!("%%%")),
+                    (SESSION_POLICY_NAME, json!(42)),
+                    (SESSION_POLICY_NAME_EXTRACTED, json!(false)),
+                    (SESSION_POLICY_NAME_EXTRACTED, json!("{invalid}")),
+                    (SESSION_POLICY_NAME_EXTRACTED, json!(r#"{"Statement":[]}"#)),
+                ] {
+                    let mut claims = credential.claims.clone().expect("verified claims");
+                    claims.insert(key.to_owned(), value);
+                    let result = iam
+                        .is_allowed_with_resource_policy(&args(&credential.access_key, &claims, &conditions), Some(&resource))
+                        .await;
+                    assert!(result.is_err(), "present invalid {key} must return an error, got {result:?}");
+                }
+                let service = issue_credential(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:*")), true, HashMap::new()).await;
+                let mut claims = service.claims.clone().expect("verified service claims");
+                claims.remove(SESSION_POLICY_NAME);
+                claims.remove(SESSION_POLICY_NAME_EXTRACTED);
+                assert!(
+                    iam.is_allowed_with_resource_policy(
+                        &args(&service.access_key, &claims, &conditions),
+                        Some(&resource_policy(&service.access_key, "Allow"))
+                    )
+                    .await
+                    .is_err()
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn attached_policy_and_mapping_read_errors_cannot_be_supplemented() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let request = args(ACCOUNT, &claims, &conditions);
+                let resource = resource_policy(ACCOUNT, "Allow");
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:*")));
+                iam.store.cache.add_or_update_user_policy(
+                    ACCOUNT,
+                    &MappedPolicy::new(&format!("{POLICY},unreadable-vector-policy")),
+                    OffsetDateTime::now_utc(),
+                );
+                iam.store
+                    .api
+                    .fail_vector_policy_read
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let result = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                assert!(
+                    matches!(result, Err(Error::Io(_))),
+                    "attached document failure must retain its error, got {result:?}"
+                );
+
+                iam.store
+                    .api
+                    .fail_vector_policy_read
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                iam.store.cache.add_or_update_user_policy(
+                    ACCOUNT,
+                    &MappedPolicy::new(&format!("{POLICY},missing-vector-policy")),
+                    OffsetDateTime::now_utc(),
+                );
+                let missing = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                assert!(
+                    matches!(missing, Err(Error::NoSuchPolicy)),
+                    "missing attached policy must return its error: {missing:?}"
+                );
+                attach(&iam, ACCOUNT, None);
+                iam.store.cache.delete_user_policy(ACCOUNT, OffsetDateTime::now_utc());
+                iam.store
+                    .api
+                    .fail_vector_mapping_read
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let result = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                assert!(
+                    matches!(result, Err(Error::Io(_))),
+                    "mapping failure must retain its error, got {result:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn current_group_and_role_policies_are_evaluated_on_every_request() {
+            fixture(|mut iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let request = args(ACCOUNT, &claims, &conditions);
+                let now = OffsetDateTime::now_utc();
+                iam.store
+                    .cache
+                    .add_or_update_group("vector-group", &GroupInfo::new(vec![ACCOUNT.to_owned()]), now);
+                iam.store
+                    .cache
+                    .add_or_update_user_group_membership(ACCOUNT, &HashSet::from(["vector-group".to_owned()]), now);
+                iam.store
+                    .cache
+                    .add_or_update_policy_doc(POLICY, &PolicyDoc::new(policy("Allow", "s3vectors:GetVectors")), now);
+                iam.store
+                    .cache
+                    .add_or_update_group_policy("vector-group", &MappedPolicy::new(POLICY), now);
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
+                iam.store.cache.add_or_update_policy_doc(
+                    POLICY,
+                    &PolicyDoc::new(policy("Deny", "s3vectors:GetVectors")),
+                    OffsetDateTime::now_utc(),
+                );
+                assert!(matches!(
+                    iam.is_allowed_with_resource_policy(&request, Some(&resource_policy(ACCOUNT, "Allow")))
+                        .await,
+                    Ok(false)
+                ));
+                iam.store
+                    .cache
+                    .add_or_update_user_group_membership(ACCOUNT, &HashSet::new(), OffsetDateTime::now_utc());
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(false)));
+
+                iam.store.cache.add_or_update_policy_doc(
+                    POLICY,
+                    &PolicyDoc::new(policy("Allow", "s3vectors:GetVectors")),
+                    OffsetDateTime::now_utc(),
+                );
+                let role = "arn:rustfs:iam:us-east-1::role/vector-test";
+                iam.roles_map
+                    .insert(ARN::parse(role).expect("valid role ARN"), POLICY.to_owned());
+                let session =
+                    issue_credential(&iam, ACCOUNT, None, false, HashMap::from([("roleArn".to_owned(), json!(role))])).await;
+                let request = args(&session.access_key, session.claims.as_ref().expect("verified role claims"), &conditions);
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
+                iam.store.cache.add_or_update_policy_doc(
+                    POLICY,
+                    &PolicyDoc::new(policy("Deny", "s3vectors:GetVectors")),
+                    OffsetDateTime::now_utc(),
+                );
+                assert!(matches!(
+                    iam.is_allowed_with_resource_policy(&request, Some(&resource_policy(&session.access_key, "Allow")))
+                        .await,
+                    Ok(false)
+                ));
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn policy_read_cannot_overwrite_a_completed_policy_update() {
+            fixture(|iam| async move {
+                let iam = Arc::new(iam);
+                let gate = Arc::new(tokio::sync::Barrier::new(2));
+                *iam.store.api.vector_policy_load_gate.lock().expect("policy load gate") = Some(Arc::clone(&gate));
+                {
+                    let mut documents = iam.store.api.vector_policy_documents.lock().expect("fixture policy storage");
+                    documents.insert("vector-loaded-policy".to_owned(), PolicyDoc::new(policy("Allow", "s3vectors:GetVectors")));
+                    documents.insert("vector-pending-policy".to_owned(), PolicyDoc::new(policy("Allow", "s3:GetObject")));
+                }
+                iam.store.cache.add_or_update_user_policy(
+                    ACCOUNT,
+                    &MappedPolicy::new("vector-loaded-policy,vector-pending-policy"),
+                    OffsetDateTime::now_utc(),
+                );
+                let pending_iam = Arc::clone(&iam);
+                let pending = tokio::spawn(async move {
+                    let conditions = conditions();
+                    let claims = HashMap::new();
+                    pending_iam
+                        .is_allowed_with_resource_policy(&args(ACCOUNT, &claims, &conditions), None)
+                        .await
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait())
+                    .await
+                    .expect("second document read started after the first Allow was read");
+                iam.store
+                    .set_policy_at("vector-loaded-policy", policy("Deny", "s3vectors:GetVectors"), OffsetDateTime::now_utc())
+                    .await
+                    .expect("persist and publish the replacement Deny policy");
+                *iam.store.api.vector_policy_load_gate.lock().expect("policy load gate") = None;
+                tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait())
+                    .await
+                    .expect("release the pending read after policy publication");
+                let initial = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+                    .await
+                    .expect("initial request finishes")
+                    .expect("initial request task");
+                assert!(matches!(initial, Ok(true)), "the initial request read the previous policy: {initial:?}");
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let next = iam
+                    .is_allowed_with_resource_policy(&args(ACCOUNT, &claims, &conditions), None)
+                    .await;
+                assert!(
+                    matches!(next, Ok(false)),
+                    "the next request must retain the completed Deny update: {next:?}"
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn current_identity_and_parent_state_cannot_be_supplemented() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:*")));
+                let credential =
+                    issue_credential(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:*")), false, HashMap::new()).await;
+                let resource = resource_policy(&credential.access_key, "Allow");
+                let request = args(&credential.access_key, credential.claims.as_ref().expect("verified claims"), &conditions);
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await, Ok(true)));
+                let mut parent = iam.store.get_user(ACCOUNT).await.expect("current parent exists");
+                parent.credentials.status = "off".to_owned();
+                iam.store
+                    .cache
+                    .add_or_update_user(ACCOUNT, &parent, OffsetDateTime::now_utc());
+                assert!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await.is_err());
+                parent.credentials.status = ACCOUNT_ON.to_owned();
+                iam.store
+                    .cache
+                    .add_or_update_user(ACCOUNT, &parent, OffsetDateTime::now_utc());
+                let mut expired = UserIdentity::from(credential.clone());
+                expired.credentials.expiration = Some(OffsetDateTime::now_utc() - time::Duration::hours(1));
+                iam.store
+                    .cache
+                    .add_or_update_sts_account(&credential.access_key, &expired, OffsetDateTime::now_utc());
+                assert!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await.is_err());
+                assert!(
+                    iam.is_allowed_with_resource_policy(
+                        &args("missing-vector-user", &HashMap::new(), &conditions),
+                        Some(&resource_policy("missing-vector-user", "Allow"))
+                    )
+                    .await
+                    .is_err()
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn owner_and_root_sessions_preserve_resource_denials_and_request_shape() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let root = crate::root_credentials::credentials().expect("test root credentials");
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(&root.access_key, &claims, &conditions);
+                request.is_owner = true;
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
+                let deny = resource_policy(&root.access_key, "Deny");
+                for action in [
+                    S3VectorsAction::GetVectorBucketPolicyAction,
+                    S3VectorsAction::PutVectorBucketPolicyAction,
+                    S3VectorsAction::DeleteVectorBucketPolicyAction,
+                ] {
+                    request.action = Action::S3VectorsAction(action);
+                    request.object = "";
+                    assert!(matches!(iam.is_allowed_with_resource_policy(&request, Some(&deny)).await, Ok(false)));
+                }
+                request.bucket = "";
+                assert!(matches!(
+                    iam.is_allowed_with_resource_policy(&request, None).await,
+                    Err(Error::InvalidArgument)
+                ));
+                let session =
+                    issue_credential(&iam, &root.access_key, Some(policy("Allow", "s3vectors:GetIndex")), false, HashMap::new())
+                        .await;
+                let mut request = args(&session.access_key, session.claims.as_ref().expect("verified root session"), &conditions);
+                request.is_owner = true;
+                let resource = resource_policy(&session.access_key, "Allow");
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await, Ok(false)));
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn server_root_identity_uses_the_verified_owner_fact() {
+            fixture(|iam| async move {
+                ensure_test_global_credentials();
+                let global = crate::root_credentials::credentials().expect("global test root");
+                let server_root = "context-b-vector-root";
+                assert_ne!(global.access_key, server_root);
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let mut request = args(server_root, &claims, &conditions);
+                request.is_owner = true;
+                assert!(iam.store.get_user(server_root).await.is_none());
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
+                assert!(matches!(
+                    iam.is_allowed_with_resource_policy(&request, Some(&resource_policy(server_root, "Deny")))
+                        .await,
+                    Ok(false)
+                ));
+                get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
+                get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
+                request.is_owner = false;
+                assert!(iam.is_allowed_with_resource_policy(&request, None).await.is_err());
+
+                iam.store.cache.add_or_update_user(
+                    &global.access_key,
+                    &UserIdentity::from(global.clone()),
+                    OffsetDateTime::now_utc(),
+                );
+                attach(&iam, &global.access_key, Some(policy("Deny", "s3vectors:GetVectors")));
+                let request = args(&global.access_key, &claims, &conditions);
+                let resource = resource_policy(&global.access_key, "Allow");
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await, Ok(false)));
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":false}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                let result = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                let input = receiver.await.expect("non-owner global name still reaches OPA");
+                assert!(matches!(result, Ok(false)));
+                assert_eq!(input["input"]["identity"]["account"], global.access_key);
+                assert_eq!(input["input"]["identity"]["is_owner"], false);
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn server_root_derived_identities_retain_session_and_current_state() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let parent = "context-b-vector-root";
+                assert!(iam.store.get_user(parent).await.is_none());
+                for service in [false, true] {
+                    for (session, expected) in [
+                        (None, true),
+                        (Some(policy("Allow", "s3vectors:GetVectors")), true),
+                        (Some(policy("Allow", "s3vectors:GetIndex")), false),
+                        (Some(policy("Deny", "s3vectors:GetVectors")), false),
+                    ] {
+                        let credential = issue_credential(&iam, parent, session, service, HashMap::new()).await;
+                        let mut request = args(
+                            &credential.access_key,
+                            credential.claims.as_ref().expect("verified root-derived claims"),
+                            &conditions,
+                        );
+                        request.is_owner = true;
+                        let resource = resource_policy(&credential.access_key, "Allow");
+                        let result = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                        assert!(
+                            matches!(result, Ok(value) if value == expected),
+                            "service={service}, expected={expected}, result={result:?}"
+                        );
+                        if expected {
+                            assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
+                        }
+                        let missing_claims = HashMap::new();
+                        let missing_claims_request = Args {
+                            claims: &missing_claims,
+                            ..request.clone()
+                        };
+                        assert!(
+                            iam.is_allowed_with_resource_policy(&missing_claims_request, Some(&resource))
+                                .await
+                                .is_err()
+                        );
+                        assert!(matches!(
+                            iam.is_allowed_with_resource_policy(&request, Some(&resource_policy(&credential.access_key, "Deny")))
+                                .await,
+                            Ok(false)
+                        ));
+                        let mut disabled = credential.clone();
+                        disabled.status = "off".to_owned();
+                        store_credential(&iam, &disabled).await;
+                        assert!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await.is_err());
+                    }
+                }
+                let marked = HashMap::from([(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM.to_owned(), json!(true))]);
+                for (session, expected) in [
+                    (None, false),
+                    (Some(policy("Allow", "s3vectors:GetVectors")), true),
+                    (Some(policy("Allow", "s3vectors:GetIndex")), false),
+                ] {
+                    let credential = issue_credential(&iam, parent, session, false, marked.clone()).await;
+                    let mut request = args(
+                        &credential.access_key,
+                        credential.claims.as_ref().expect("verified marked root claims"),
+                        &conditions,
+                    );
+                    request.is_owner = true;
+                    let result = iam
+                        .is_allowed_with_resource_policy(&request, Some(&resource_policy(&credential.access_key, "Allow")))
+                        .await;
+                    if expected {
+                        assert!(matches!(result, Ok(true)));
+                    } else {
+                        assert!(result.is_err(), "a root hint cannot replace the mandatory session policy: {result:?}");
+                    }
+                }
+                let malformed_federation = HashMap::from([(VERIFIED_FEDERATED_POLICY_CLAIM.to_owned(), json!(true))]);
+                let credential = issue_credential(&iam, parent, None, false, malformed_federation).await;
+                let mut request = args(
+                    &credential.access_key,
+                    credential.claims.as_ref().expect("signed malformed federation claims"),
+                    &conditions,
+                );
+                request.is_owner = true;
+                assert!(
+                    iam.is_allowed_with_resource_policy(&request, Some(&resource_policy(&credential.access_key, "Allow")))
+                        .await
+                        .is_err()
+                );
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn server_root_derived_identities_still_require_opa() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let parent = "context-b-vector-root";
+                for service in [false, true] {
+                    let credential =
+                        issue_credential(&iam, parent, Some(policy("Allow", "s3vectors:GetVectors")), service, HashMap::new())
+                            .await;
+                    let mut request = args(
+                        &credential.access_key,
+                        credential.claims.as_ref().expect("verified root-derived claims"),
+                        &conditions,
+                    );
+                    request.is_owner = true;
+                    for expected in [false, true] {
+                        let body = if expected {
+                            r#"{"result":true}"#
+                        } else {
+                            r#"{"result":false}"#
+                        };
+                        let (plugin, receiver) = opa_response("200 OK", body).await;
+                        IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                        let result = iam
+                            .is_allowed_with_resource_policy(&request, Some(&resource_policy(&credential.access_key, "Allow")))
+                            .await;
+                        let input = receiver.await.expect("derived root always reaches OPA");
+                        assert!(matches!(result, Ok(value) if value == expected));
+                        assert_eq!(input["input"]["identity"]["account"], credential.access_key);
+                        assert_eq!(input["input"]["identity"]["is_owner"], false);
+                    }
+                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
+                    assert!(matches!(
+                        iam.is_allowed_with_resource_policy(&request, None).await,
+                        Err(Error::IamSysNotInitialized)
+                    ));
+                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn restricted_plugin_credentials_require_their_identity_and_session() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let marked = HashMap::from([(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM.to_owned(), json!(true))]);
+                let credential =
+                    issue_credential(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:GetVectors")), false, marked).await;
+                let request = args(
+                    &credential.access_key,
+                    credential.claims.as_ref().expect("verified marked credential"),
+                    &conditions,
+                );
+                let resource = resource_policy(&credential.access_key, "Allow");
+                assert!(matches!(
+                    iam.is_allowed_with_resource_policy(&request, Some(&resource)).await,
+                    Err(Error::IAMActionNotAllowed)
+                ));
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:GetVectors")));
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await, Ok(true)));
+                get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
+                assert!(matches!(
+                    iam.is_allowed_with_resource_policy(&request, Some(&resource)).await,
+                    Err(Error::IAMActionNotAllowed)
+                ));
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn vector_and_s3_actions_remain_independent() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let claims = HashMap::new();
+                let request = args(ACCOUNT, &claims, &conditions);
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3:*")));
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(false)));
+                attach(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:*")));
+                assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
+                for action in [S3Action::GetObjectAction, S3Action::PutObjectAction] {
+                    let ordinary = Args {
+                        action: Action::S3Action(action),
+                        ..request.clone()
+                    };
+                    assert!(!iam.is_allowed(&ordinary).await, "Vector grant must not authorize {action:?}");
+                    assert!(matches!(
+                        iam.is_allowed_with_resource_policy(&ordinary, None).await,
+                        Err(Error::InvalidArgument)
+                    ));
+                }
+                let wildcard = Args {
+                    action: Action::S3VectorsAction(S3VectorsAction::AllActions),
+                    ..request.clone()
+                };
+                assert!(matches!(
+                    iam.is_allowed_with_resource_policy(&wildcard, None).await,
+                    Err(Error::InvalidArgument)
+                ));
+                let deny_only = Args {
+                    deny_only: true,
+                    ..request
+                };
+                assert!(matches!(
+                    iam.is_allowed_with_resource_policy(&deny_only, None).await,
+                    Err(Error::InvalidArgument)
+                ));
+            })
+            .await;
+        }
+
+        async fn opa_response(status: &str, body: &str) -> (opa::AuthZPlugin, tokio::task::JoinHandle<Value>) {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind Vector OPA fixture");
+            let url = format!("http://{}/decision", listener.local_addr().expect("fixture address"));
+            let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let receiver = tokio::spawn(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    let (stream, _) = listener.accept().await.expect("accept Vector OPA request");
+                    let mut stream = BufReader::new(stream);
+                    let mut length = None;
+                    loop {
+                        let mut line = String::new();
+                        assert!(stream.read_line(&mut line).await.expect("read OPA header") > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = Some(value.trim().parse::<usize>().expect("OPA content length"));
+                        }
+                    }
+                    let mut bytes = vec![0; length.expect("OPA body length")];
+                    stream.read_exact(&mut bytes).await.expect("read OPA body");
+                    stream
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .expect("send OPA response");
+                    serde_json::from_slice(&bytes).expect("OPA JSON input")
+                })
+                .await
+                .expect("OPA fixture request completed")
+            });
+            (
+                opa::AuthZPlugin::new(opa::Args {
+                    url,
+                    auth_token: String::new(),
+                }),
+                receiver,
+            )
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn opa_uses_vector_facts_and_its_denials_cannot_be_supplemented() {
+            fixture(|iam| async move {
+                let mut conditions = conditions();
+                conditions.insert("VectorBucketTag/team".to_owned(), vec!["science".to_owned()]);
+                conditions.insert("ResourceTag/project".to_owned(), vec!["search".to_owned()]);
+                let claims = HashMap::new();
+                let request = args(ACCOUNT, &claims, &conditions);
+                let resource = resource_policy(ACCOUNT, "Allow");
+                for (status, body, expected) in [
+                    ("200 OK", r#"{"result":true}"#, true),
+                    ("200 OK", r#"{"result":false}"#, false),
+                    ("503 Service Unavailable", "unavailable", false),
+                    ("200 OK", "invalid-json", false),
+                ] {
+                    let (plugin, receiver) = opa_response(status, body).await;
+                    IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                    let result = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                    assert!(matches!(result, Ok(value) if value == expected), "OPA {status}/{body}: {result:?}");
+                    let input = receiver.await.expect("join OPA fixture");
+                    assert_eq!(input["input"]["resource"]["bucket"], "vector-bucket");
+                    assert_eq!(
+                        input["input"]["resource"]["arn"],
+                        "arn:aws:s3vectors:us-east-1::bucket/vector-bucket/index/vector-index"
+                    );
+                    assert_eq!(input["input"]["action"], "s3vectors:GetVectors");
+                    assert_eq!(input["input"]["context"]["conditions"]["VectorBucketTag/team"], json!(["science"]));
+                    assert_eq!(input["input"]["context"]["conditions"]["ResourceTag/project"], json!(["search"]));
+                }
+                for state in [PolicyPluginState::Initializing, PolicyPluginState::Failed] {
+                    get_policy_plugin_state().store(Arc::new(state));
+                    assert!(matches!(
+                        iam.is_allowed_with_resource_policy(&request, Some(&resource)).await,
+                        Err(Error::IamSysNotInitialized)
+                    ));
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn opa_group_inputs_follow_current_membership_for_users_and_sessions() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let mut parent = iam.store.get_user(ACCOUNT).await.expect("fixture parent");
+                parent.credentials.groups = Some(vec!["claim-group".to_owned()]);
+                iam.store
+                    .cache
+                    .add_or_update_user(ACCOUNT, &parent, OffsetDateTime::now_utc());
+                iam.store.cache.add_or_update_group(
+                    "current-group",
+                    &GroupInfo::new(vec![ACCOUNT.to_owned()]),
+                    OffsetDateTime::now_utc(),
+                );
+                let mut session = issue_credential(&iam, ACCOUNT, None, false, HashMap::new()).await;
+                session.groups = Some(vec!["stale-issued-group".to_owned()]);
+                store_credential(&iam, &session).await;
+                let empty_claims = HashMap::new();
+                for (members, expected) in [
+                    (HashSet::from(["current-group".to_owned()]), vec!["claim-group", "current-group"]),
+                    (HashSet::new(), vec!["claim-group"]),
+                ] {
+                    iam.store
+                        .cache
+                        .add_or_update_user_group_membership(ACCOUNT, &members, OffsetDateTime::now_utc());
+                    for credential in [&parent.credentials, &session] {
+                        let request = Args {
+                            groups: &credential.groups,
+                            ..args(&credential.access_key, credential.claims.as_ref().unwrap_or(&empty_claims), &conditions)
+                        };
+                        let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                        IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                        let result = iam.is_allowed_with_resource_policy(&request, None).await;
+                        let input = receiver.await.expect("OPA group input receiver");
+                        assert!(matches!(result, Ok(true)), "OPA group request must be allowed: {result:?}");
+                        assert_eq!(input["input"]["identity"]["account"], credential.access_key);
+                        assert_eq!(input["input"]["identity"]["groups"], json!(expected));
+                    }
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn opa_allow_still_requires_session_and_resource_boundaries() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                let session =
+                    issue_credential(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:GetIndex")), false, HashMap::new()).await;
+                let resource = resource_policy(&session.access_key, "Allow");
+                let request = args(&session.access_key, session.claims.as_ref().expect("verified claims"), &conditions);
+                let (plugin, receiver) = opa_response("200 OK", r#"{"result":true}"#).await;
+                IamSys::<StsTestMockStore>::set_policy_plugin_client(plugin).await;
+                let denied_session = iam.is_allowed_with_resource_policy(&request, Some(&resource)).await;
+                let claims = HashMap::new();
+                let request = args(ACCOUNT, &claims, &conditions);
+                let denied_resource = iam
+                    .is_allowed_with_resource_policy(&request, Some(&resource_policy(ACCOUNT, "Deny")))
+                    .await;
+                let allowed = iam.is_allowed_with_resource_policy(&request, None).await;
+                receiver.await.expect("OPA fixture only receives the unrestricted request");
+                assert!(
+                    matches!(denied_session, Ok(false)),
+                    "OPA allow must retain session boundary: {denied_session:?}"
+                );
+                assert!(
+                    matches!(denied_resource, Ok(false)),
+                    "OPA allow must retain resource deny: {denied_resource:?}"
+                );
+                assert!(matches!(allowed, Ok(true)), "OPA remains the identity authority: {allowed:?}");
+            })
+            .await;
+        }
+    }
+
     #[test]
     fn test_combined_policy_for_view_returns_regular_policy() {
         let policy = Policy {
@@ -2514,6 +4523,137 @@ mod tests {
 
         let resolved = prepared.combined_policy_for_view();
         assert_eq!(resolved.map(|p| p.version.as_str()), Some("2012-10-17"));
+    }
+
+    #[tokio::test]
+    async fn permission_probe_potential_respects_session_and_federated_boundaries() {
+        let write = Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]}"#).expect("write policy");
+        let read = Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"}]}"#).expect("read policy");
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args = Args {
+            account: "caller",
+            groups: &None,
+            action: Action::S3Action(rustfs_policy::policy::action::S3Action::PutObjectAction),
+            bucket: "bucket",
+            object: "",
+            conditions: &conditions,
+            claims: &claims,
+            is_owner: false,
+            deny_only: false,
+        };
+        let sts = PreparedIamAuth {
+            needs_existing_object_tag: false,
+            mode: PreparedIamMode::Sts {
+                is_owner: false,
+                combined_policy: write.clone(),
+                session_policy: PreparedSessionPolicy::Policy(read.clone()),
+            },
+        };
+        assert!(
+            !sts.action_potential(&args).await,
+            "read-only session cannot advertise a parent write grant"
+        );
+        let service = PreparedIamAuth {
+            needs_existing_object_tag: false,
+            mode: PreparedIamMode::ServiceAccount {
+                is_owner: false,
+                bypass_parent_policy: false,
+                parent_user: "parent".into(),
+                combined_policy: write,
+                federated_boundary: Some(read),
+                mode: PreparedServicePolicyMode::Inherited,
+                session_policy: PreparedSessionPolicy::None,
+            },
+        };
+        assert!(
+            !service.action_potential(&args).await,
+            "federated boundary cannot be omitted from discoverability"
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_probe_detects_unknown_conditions_in_session_policy() {
+        let write = Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*"}]}"#).expect("write policy");
+        let session = Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}]}"#).expect("conditional session policy");
+        let prepared = PreparedIamAuth {
+            needs_existing_object_tag: false,
+            mode: PreparedIamMode::Sts {
+                is_owner: false,
+                combined_policy: write,
+                session_policy: PreparedSessionPolicy::Policy(session),
+            },
+        };
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args = Args {
+            account: "caller",
+            groups: &None,
+            action: Action::S3Action(rustfs_policy::policy::action::S3Action::PutObjectAction),
+            bucket: "bucket",
+            object: "object",
+            conditions: &conditions,
+            claims: &claims,
+            is_owner: false,
+            deny_only: false,
+        };
+        assert!(prepared.has_unknown_probe_conditions(&args).await);
+    }
+
+    #[tokio::test]
+    async fn permission_probe_known_parent_denial_resolves_unknown_session_allow() {
+        let read = Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"}]}"#).expect("read policy");
+        let unknown = Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}}]}"#).expect("unknown session");
+        let prepared = PreparedIamAuth {
+            needs_existing_object_tag: false,
+            mode: PreparedIamMode::Sts {
+                is_owner: false,
+                combined_policy: read,
+                session_policy: PreparedSessionPolicy::Policy(unknown),
+            },
+        };
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args = Args {
+            account: "caller",
+            groups: &None,
+            action: Action::S3Action(rustfs_policy::policy::action::S3Action::PutObjectAction),
+            bucket: "bucket",
+            object: "object",
+            conditions: &conditions,
+            claims: &claims,
+            is_owner: false,
+            deny_only: false,
+        };
+        assert_eq!(prepared.probe_decision(&args).await, Some(false));
+        assert!(!prepared.has_unknown_probe_conditions(&args).await);
+    }
+
+    #[tokio::test]
+    async fn permission_probe_does_not_disable_opaque_policy_provider_authorization() {
+        let prepared = PreparedIamAuth {
+            needs_existing_object_tag: false,
+            mode: PreparedIamMode::Opa,
+        };
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args = Args {
+            account: "caller",
+            groups: &None,
+            action: Action::S3Action(rustfs_policy::policy::action::S3Action::PutObjectAction),
+            bucket: "bucket",
+            object: "object",
+            conditions: &conditions,
+            claims: &claims,
+            is_owner: false,
+            deny_only: false,
+        };
+        assert!(prepared.uses_policy_plugin());
+        assert!(
+            !prepared.has_unknown_probe_conditions(&args).await,
+            "exact provider queries run the existing read-only evaluator"
+        );
+        assert!(prepared.action_potential(&args).await, "unknown targets keep an advisory entry hint");
     }
 
     #[test]
@@ -2571,7 +4711,7 @@ mod tests {
             claims: &marked_claims,
             deny_only: false,
         };
-        *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
         let denied = iam.prepare_auth(&args).await;
         let disabled_terminal = matches!(iam.try_eval_prepared(&denied, &args).await, Err(Error::IAMActionNotAllowed));
         let inside = Args {
@@ -2611,13 +4751,13 @@ mod tests {
         // The captured Disabled preparation stays on built-in intersection even
         // if an external policy client becomes ready before evaluation.
         let captured_still_terminal = matches!(iam.try_eval_prepared(&denied, &args).await, Err(Error::IAMActionNotAllowed));
-        *get_policy_plugin_state().write().await = PolicyPluginState::Initializing;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Initializing));
         let pending = iam.prepare_auth(&args).await;
         let initializing_terminal = matches!(iam.try_eval_prepared(&pending, &args).await, Err(Error::IAMActionNotAllowed));
-        *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
         let failed = iam.prepare_auth(&args).await;
         let failed_terminal = matches!(iam.try_eval_prepared(&failed, &args).await, Err(Error::IAMActionNotAllowed));
-        *get_policy_plugin_state().write().await = previous;
+        get_policy_plugin_state().store(Arc::new(previous));
         assert!(public_allows, "C07_PUBLIC_BUCKET_CONTROL: real public policy permits outside object");
         assert!(
             disabled_terminal && captured_still_terminal,
@@ -2634,6 +4774,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_account_self_service_deny_check_allows_active_policyless_user_only() {
+        let iam_sys = test_iam_sys().await;
+        let now = OffsetDateTime::now_utc();
+        let active_user = UserIdentity::from(Credentials {
+            access_key: "policyless-enabled".to_string(),
+            secret_key: "longenoughsecret".to_string(),
+            status: ACCOUNT_ON.to_string(),
+            ..Default::default()
+        });
+        let inactive_user = UserIdentity::from(Credentials {
+            access_key: "policyless-disabled".to_string(),
+            secret_key: "longenoughsecret".to_string(),
+            status: rustfs_policy::auth::ACCOUNT_OFF.to_string(),
+            ..Default::default()
+        });
+        iam_sys.store.cache.with_write_lock(|cache| {
+            cache.add_or_update_user("policyless-enabled", &active_user, now);
+            cache.add_or_update_user("policyless-disabled", &inactive_user, now);
+        });
+
+        let groups = None;
+        let claims = HashMap::new();
+        let conditions = HashMap::new();
+        for action in [
+            AdminAction::ListServiceAccountsAdminAction,
+            AdminAction::RemoveServiceAccountAdminAction,
+        ] {
+            let active_self_args = Args {
+                account: "policyless-enabled",
+                groups: &groups,
+                action: Action::AdminAction(action),
+                bucket: "",
+                conditions: &conditions,
+                is_owner: false,
+                object: "",
+                claims: &claims,
+                deny_only: true,
+            };
+            assert!(
+                iam_sys.is_allowed(&active_self_args).await,
+                "active policyless user must retain self-service for {action:?}"
+            );
+
+            let active_full_args = Args {
+                deny_only: false,
+                ..active_self_args.clone()
+            };
+            assert!(
+                !iam_sys.is_allowed(&active_full_args).await,
+                "active policyless user must not satisfy deny_only=false for {action:?}"
+            );
+
+            let inactive_self_args = Args {
+                account: "policyless-disabled",
+                ..active_self_args
+            };
+            assert!(
+                !iam_sys.is_allowed(&inactive_self_args).await,
+                "inactive policyless user must be denied for {action:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn plugin_attempt_sts_is_terminally_denied_for_service_account_self_service_checks() {
+        ensure_test_global_credentials();
+        let iam = IamSys::new(IamCache::new(StsTestMockStore::new(false)).await.unwrap());
+        let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
+        let signing_key = crate::root_credentials::token_signing_key().expect("test signing key");
+        let mut metadata = HashMap::from([
+            ("parent".into(), Value::String("sts-fallback-test-parent".into())),
+            (
+                "exp".into(),
+                serde_json::json!((OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp()),
+            ),
+            (
+                SESSION_POLICY_NAME.into(),
+                Value::String(base64_simd::URL_SAFE_NO_PAD.encode_to_string(
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::mybucket/inside"]}]}"#,
+                )),
+            ),
+        ]);
+        metadata.insert(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM.into(), Value::Bool(true));
+        let mut marked = get_new_credentials_with_metadata(&metadata, &signing_key).unwrap();
+        marked.parent_user = "sts-fallback-test-parent".into();
+        let marked_claims: HashMap<String, Value> = rustfs_policy::utils::extract_claims(&marked.session_token, &signing_key)
+            .expect("signed test credentials must decode")
+            .claims;
+        iam.store.cache.add_or_update_sts_account(
+            &marked.access_key,
+            &UserIdentity::from(marked.clone()),
+            OffsetDateTime::now_utc(),
+        );
+
+        metadata.remove(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
+        let mut ordinary = get_new_credentials_with_metadata(&metadata, &signing_key).unwrap();
+        ordinary.parent_user = marked.parent_user.clone();
+        let ordinary_claims: HashMap<String, Value> = rustfs_policy::utils::extract_claims(&ordinary.session_token, &signing_key)
+            .expect("signed test credentials must decode")
+            .claims;
+        iam.store.cache.add_or_update_sts_account(
+            &ordinary.access_key,
+            &UserIdentity::from(ordinary.clone()),
+            OffsetDateTime::now_utc(),
+        );
+
+        let groups = None;
+        let conditions = HashMap::new();
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
+        let mut results = Vec::new();
+        for action in [
+            AdminAction::ListServiceAccountsAdminAction,
+            AdminAction::RemoveServiceAccountAdminAction,
+        ] {
+            let marked_args = Args {
+                account: &marked.access_key,
+                groups: &groups,
+                action: Action::AdminAction(action),
+                bucket: "",
+                conditions: &conditions,
+                is_owner: false,
+                object: "",
+                claims: &marked_claims,
+                deny_only: true,
+            };
+            let prepared_marked = iam.prepare_auth(&marked_args).await;
+            let terminal = matches!(prepared_marked.mode, PreparedIamMode::TerminalDeny)
+                && matches!(
+                    iam.try_eval_prepared(&prepared_marked, &marked_args).await,
+                    Err(Error::IAMActionNotAllowed)
+                )
+                && !iam.is_allowed(&marked_args).await;
+
+            let ordinary_args = Args {
+                account: &ordinary.access_key,
+                claims: &ordinary_claims,
+                ..marked_args.clone()
+            };
+            let ordinary_allowed = iam.is_allowed(&ordinary_args).await;
+            results.push((action, terminal, ordinary_allowed));
+        }
+        get_policy_plugin_state().store(Arc::new(previous));
+
+        for (action, terminal, ordinary_allowed) in results {
+            assert!(
+                terminal,
+                "plugin-attempt STS with S3-only session policy must receive TerminalDeny on deny_only self-service check for {action:?}"
+            );
+            assert!(
+                ordinary_allowed,
+                "unmarked STS session whose parent has no explicit admin deny retains self-service fallback for {action:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     #[serial]
     async fn restricted_vending_rejects_actual_external_policy_plugin_state() {
         let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
@@ -2645,19 +4942,19 @@ mod tests {
         let active_rejected = IamSys::<StsTestMockStore>::ensure_restricted_credential_vending()
             .await
             .is_err();
-        *get_policy_plugin_state().write().await = PolicyPluginState::Initializing;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Initializing));
         let initializing_rejected = IamSys::<StsTestMockStore>::ensure_restricted_credential_vending()
             .await
             .is_err();
-        *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
         let failed_rejected = IamSys::<StsTestMockStore>::ensure_restricted_credential_vending()
             .await
             .is_err();
-        *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
         let disabled_allowed = IamSys::<StsTestMockStore>::ensure_restricted_credential_vending()
             .await
             .is_ok();
-        *get_policy_plugin_state().write().await = previous;
+        get_policy_plugin_state().store(Arc::new(previous));
         assert!(
             active_rejected && initializing_rejected && failed_rejected,
             "C07_EXTERNAL_POLICY_BOUND: external authorization cannot bypass minted session scope"
@@ -2736,7 +5033,7 @@ mod tests {
                 outcomes.push((service_account, spoofed_oidc_claims, enabled, correct));
             }
         }
-        *get_policy_plugin_state().write().await = previous;
+        get_policy_plugin_state().store(Arc::new(previous));
         for (service_account, spoofed_oidc_claims, enabled, correct) in outcomes {
             assert!(
                 correct,
@@ -2775,7 +5072,7 @@ mod tests {
         let prepared = iam_sys.prepare_auth(&args).await;
         let needs_initial_tags = prepared.needs_existing_object_tag;
         let needs_secondary_tags = prepared.needs_existing_object_tag_for_args(&args).await;
-        *get_policy_plugin_state().write().await = previous_state;
+        get_policy_plugin_state().store(Arc::new(previous_state));
 
         assert!(needs_initial_tags, "OPA mode must request existing object tags before evaluation");
         assert!(needs_secondary_tags, "OPA mode must request existing object tags for secondary actions");
@@ -3020,7 +5317,7 @@ mod tests {
                     assert!(!iam.is_allowed(&args).await, "ordinary PutBucketTagging must not bypass unreadable tags");
                     outcomes.push(with_bucket_tag_deletion(iam.is_allowed(&args)).await);
                 }
-                *get_policy_plugin_state().write().await = previous;
+                get_policy_plugin_state().store(Arc::new(previous));
                 (outcomes, error, denied)
             },
         )
@@ -3069,7 +5366,14 @@ mod tests {
         /// When true, parent user has no groups and no mapped policies (empty `policy_db_get`).
         empty_policies: bool,
         bucket_tags: Arc<Mutex<Result<HashMap<String, String>>>>,
+        policy_load_barrier: Option<Arc<tokio::sync::Barrier>>,
+        fail_vector_policy_read: Arc<std::sync::atomic::AtomicBool>,
+        fail_vector_mapping_read: Arc<std::sync::atomic::AtomicBool>,
+        vector_policy_documents: Arc<Mutex<HashMap<String, PolicyDoc>>>,
+        vector_policy_load_gate: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
         saved_sts_users: Arc<Mutex<HashMap<String, UserIdentity>>>,
+        saved_svc_policies: Arc<Mutex<HashMap<String, MappedPolicy>>>,
+        svc_revisions: Arc<Mutex<HashMap<String, u64>>>,
         saved_service_account_count: Arc<Mutex<usize>>,
         fail_delete: Arc<std::sync::atomic::AtomicBool>,
         deleted_mapped_policies: Arc<Mutex<Vec<(String, UserType)>>>,
@@ -3077,22 +5381,82 @@ mod tests {
         delete_started: Arc<tokio::sync::Notify>,
         release_delete: Arc<tokio::sync::Notify>,
         block_regular_save: Arc<std::sync::atomic::AtomicBool>,
+        fail_regular_read: Arc<std::sync::atomic::AtomicBool>,
         regular_save_started: Arc<tokio::sync::Notify>,
         release_regular_save: Arc<tokio::sync::Notify>,
         block_derived_save: Arc<std::sync::atomic::AtomicBool>,
         derived_save_started: Arc<tokio::sync::Notify>,
         release_derived_save: Arc<tokio::sync::Notify>,
         block_group_save: Arc<std::sync::atomic::AtomicBool>,
+        group_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+        saved_groups: Arc<Mutex<HashMap<String, GroupInfo>>>,
         group_save_started: Arc<tokio::sync::Notify>,
         group_save_release: Arc<tokio::sync::Notify>,
     }
 
+    struct MockGroupEdit {
+        store: StsTestMockStore,
+        name: String,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl GroupEdit for MockGroupEdit {
+        async fn save(&self, group: &GroupInfo) -> Result<()> {
+            self.store.save_group_info(&self.name, group.clone()).await
+        }
+
+        async fn delete_empty(&self) -> Result<()> {
+            self.store.delete_mapped_policy(&self.name, UserType::Reg, true).await?;
+            self.store.delete_group_info(&self.name).await
+        }
+    }
+
     impl StsTestMockStore {
+        fn revision(identity: &UserIdentity) -> String {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            serde_json::to_vec(identity)
+                .expect("encode fixture identity")
+                .hash(&mut hasher);
+            hasher.finish().to_string()
+        }
+
+        fn hydrate_service_account(mut identity: UserIdentity) -> Result<Option<UserIdentity>> {
+            if identity.credentials.claims.is_none() && !identity.credentials.session_token.is_empty() {
+                identity.credentials.claims = Some(crate::manager::extract_jwt_claims_allow_missing_exp(&identity)?);
+            }
+            Ok(identity.credentials.is_service_account().then_some(identity))
+        }
+
         fn new(empty_policies: bool) -> Self {
             Self {
                 empty_policies,
+                policy_load_barrier: None,
+                fail_vector_policy_read: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fail_vector_mapping_read: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                vector_policy_documents: Arc::new(Mutex::new(HashMap::new())),
+                vector_policy_load_gate: Arc::new(Mutex::new(None)),
                 bucket_tags: Arc::new(Mutex::new(Err(Error::other("bucket metadata unavailable")))),
-                saved_sts_users: Arc::new(Mutex::new(HashMap::new())),
+                saved_sts_users: Arc::new(Mutex::new({
+                    let name = if empty_policies {
+                        "sts-empty-parent-policy-test"
+                    } else {
+                        "sts-fallback-test-parent"
+                    };
+                    HashMap::from([(
+                        name.to_owned(),
+                        UserIdentity::new(Credentials {
+                            access_key: name.to_owned(),
+                            secret_key: "longenoughsecret".into(),
+                            status: ACCOUNT_ON.into(),
+                            groups: (!empty_policies).then(|| vec!["testgroup".into()]),
+                            ..Default::default()
+                        }),
+                    )])
+                })),
+                saved_svc_policies: Arc::new(Mutex::new(HashMap::new())),
+                svc_revisions: Arc::new(Mutex::new(HashMap::new())),
                 saved_service_account_count: Arc::new(Mutex::new(0)),
                 fail_delete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 deleted_mapped_policies: Arc::new(Mutex::new(Vec::new())),
@@ -3100,12 +5464,19 @@ mod tests {
                 delete_started: Arc::new(tokio::sync::Notify::new()),
                 release_delete: Arc::new(tokio::sync::Notify::new()),
                 block_regular_save: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fail_regular_read: Default::default(),
                 regular_save_started: Arc::new(tokio::sync::Notify::new()),
                 release_regular_save: Arc::new(tokio::sync::Notify::new()),
                 block_derived_save: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 derived_save_started: Arc::new(tokio::sync::Notify::new()),
                 release_derived_save: Arc::new(tokio::sync::Notify::new()),
                 block_group_save: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                group_locks: Default::default(),
+                saved_groups: Arc::new(Mutex::new(if empty_policies {
+                    HashMap::new()
+                } else {
+                    HashMap::from([("testgroup".to_owned(), GroupInfo::new(vec!["sts-fallback-test-parent".to_owned()]))])
+                })),
                 group_save_started: Arc::new(tokio::sync::Notify::new()),
                 group_save_release: Arc::new(tokio::sync::Notify::new()),
             }
@@ -3175,6 +5546,9 @@ mod tests {
                     .saved_service_account_count
                     .lock()
                     .expect("saved_service_account_count mutex poisoned") += 1;
+                let mut revisions = self.svc_revisions.lock().expect("svc_revisions mutex poisoned");
+                let next = revisions.get(name).copied().unwrap_or(0) + 1;
+                revisions.insert(name.to_string(), next);
             }
             self.saved_sts_users
                 .lock()
@@ -3195,6 +5569,68 @@ mod tests {
                 .lock()
                 .expect("saved_sts_users mutex poisoned")
                 .remove(name);
+            Ok(())
+        }
+
+        async fn service_account_revision(&self, name: &str) -> Result<Option<(UserIdentity, String)>> {
+            let entry = {
+                let saved = self.saved_sts_users.lock().expect("saved_sts_users mutex poisoned");
+                let revisions = self.svc_revisions.lock().expect("svc_revisions mutex poisoned");
+                saved
+                    .get(name)
+                    .map(|user| (user.clone(), revisions.get(name).copied().unwrap_or(0)))
+            };
+            let Some((user, rev)) = entry else {
+                return Ok(None);
+            };
+            let raw_rev = format!("{}:{rev}", Self::revision(&user));
+            Ok(Self::hydrate_service_account(user)?.map(|hydrated| (hydrated, raw_rev)))
+        }
+
+        async fn delete_service_account_revision(&self, name: &str, revision: &str) -> Result<()> {
+            let mut saved = self.saved_sts_users.lock().expect("saved_sts_users mutex poisoned");
+            let revisions = self.svc_revisions.lock().expect("svc_revisions mutex poisoned");
+            let Some(current) = saved.get(name).cloned() else {
+                return Err(Error::NoSuchServiceAccount(name.to_owned()));
+            };
+            let raw_rev = format!("{}:{}", Self::revision(&current), revisions.get(name).copied().unwrap_or(0));
+            if Self::hydrate_service_account(current)?.is_none() {
+                return Err(Error::NoSuchServiceAccount(name.to_owned()));
+            }
+            if raw_rev != revision {
+                return Err(Error::IAMActionNotAllowed);
+            }
+            saved.remove(name);
+            drop(revisions);
+            drop(saved);
+            self.saved_svc_policies
+                .lock()
+                .expect("saved_svc_policies mutex poisoned")
+                .remove(name);
+            Ok(())
+        }
+
+        async fn regular_user_revision(&self, name: &str) -> Result<Option<(UserIdentity, String)>> {
+            if self.fail_regular_read.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::other("fixture parent read unavailable")));
+            }
+            let saved = self.saved_sts_users.lock().expect("saved identities");
+            Ok(saved
+                .get(name)
+                .filter(|user| user.credentials.session_token.is_empty())
+                .map(|user| (user.clone(), Self::revision(user))))
+        }
+
+        async fn save_regular_user_revision(&self, name: &str, user: &UserIdentity, revision: Option<&str>) -> Result<()> {
+            if self.block_regular_save.load(std::sync::atomic::Ordering::SeqCst) {
+                self.regular_save_started.notify_one();
+                self.release_regular_save.notified().await;
+            }
+            let mut saved = self.saved_sts_users.lock().expect("saved identities");
+            if saved.get(name).map(Self::revision).as_deref() != revision {
+                return Err(Error::IAMActionNotAllowed);
+            }
+            saved.insert(name.to_owned(), user.clone());
             Ok(())
         }
 
@@ -3248,15 +5684,36 @@ mod tests {
             Err(Error::InvalidArgument)
         }
 
-        async fn save_group_info(&self, _name: &str, _item: GroupInfo) -> Result<()> {
+        async fn begin_group_edit(&self, name: &str) -> Result<(Box<dyn GroupEdit>, Option<GroupInfo>)> {
+            let lock = self
+                .group_locks
+                .lock()
+                .expect("group locks")
+                .entry(name.to_owned())
+                .or_default()
+                .clone();
+            let guard = lock.lock_owned().await;
+            Ok((
+                Box::new(MockGroupEdit {
+                    store: self.clone(),
+                    name: name.to_owned(),
+                    _guard: guard,
+                }),
+                self.saved_groups.lock().expect("saved groups").get(name).cloned(),
+            ))
+        }
+
+        async fn save_group_info(&self, name: &str, item: GroupInfo) -> Result<()> {
             if self.block_group_save.load(std::sync::atomic::Ordering::SeqCst) {
                 self.group_save_started.notify_one();
                 self.group_save_release.notified().await;
             }
+            self.saved_groups.lock().expect("saved groups").insert(name.to_owned(), item);
             Ok(())
         }
 
-        async fn delete_group_info(&self, _name: &str) -> Result<()> {
+        async fn delete_group_info(&self, name: &str) -> Result<()> {
+            self.saved_groups.lock().expect("saved groups").remove(name);
             Ok(())
         }
 
@@ -3271,8 +5728,14 @@ mod tests {
             Err(Error::InvalidArgument)
         }
 
-        async fn save_policy_doc(&self, _name: &str, _item: rustfs_policy::policy::PolicyDoc) -> Result<()> {
-            Err(Error::InvalidArgument)
+        async fn save_policy_doc(&self, name: &str, item: rustfs_policy::policy::PolicyDoc) -> Result<()> {
+            let mut documents = self.vector_policy_documents.lock().expect("Vector policy storage");
+            if let Some(stored) = documents.get_mut(name) {
+                *stored = item;
+                Ok(())
+            } else {
+                Err(Error::InvalidArgument)
+            }
         }
 
         async fn delete_policy_doc(&self, _name: &str) -> Result<()> {
@@ -3283,7 +5746,39 @@ mod tests {
             Err(Error::InvalidArgument)
         }
 
-        async fn load_policy_doc(&self, _name: &str, _m: &mut HashMap<String, rustfs_policy::policy::PolicyDoc>) -> Result<()> {
+        async fn load_policy_doc(&self, name: &str, docs: &mut HashMap<String, PolicyDoc>) -> Result<()> {
+            if self.fail_vector_policy_read.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::other("Vector policy read failed")));
+            }
+            if name == "missing-vector-policy" {
+                return Err(Error::NoSuchPolicy);
+            }
+            let document = self
+                .vector_policy_documents
+                .lock()
+                .expect("Vector policy storage")
+                .get(name)
+                .cloned();
+            if let Some(document) = document {
+                let gate = if name == "vector-pending-policy" {
+                    self.vector_policy_load_gate.lock().expect("Vector policy gate").clone()
+                } else {
+                    None
+                };
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                    gate.wait().await;
+                }
+                docs.insert(name.to_owned(), document);
+                return Ok(());
+            }
+            if let Some(barrier) = &self.policy_load_barrier {
+                // merge_policies has already captured the cached policy documents.
+                barrier.wait().await;
+                barrier.wait().await;
+                docs.insert(name.to_owned(), PolicyDoc::new(Policy::default()));
+                return Ok(());
+            }
             Err(Error::InvalidArgument)
         }
 
@@ -3293,20 +5788,37 @@ mod tests {
 
         async fn save_mapped_policy(
             &self,
-            _name: &str,
-            _user_type: UserType,
-            _is_group: bool,
-            _item: MappedPolicy,
+            name: &str,
+            user_type: UserType,
+            is_group: bool,
+            item: MappedPolicy,
             _ttl: Option<usize>,
         ) -> Result<()> {
+            if user_type == UserType::Svc && !is_group {
+                self.saved_svc_policies
+                    .lock()
+                    .expect("saved_svc_policies mutex poisoned")
+                    .insert(name.to_owned(), item);
+                return Ok(());
+            }
             Err(Error::InvalidArgument)
         }
 
-        async fn delete_mapped_policy(&self, name: &str, user_type: UserType, _is_group: bool) -> Result<()> {
+        async fn delete_mapped_policy(&self, name: &str, user_type: UserType, is_group: bool) -> Result<()> {
             self.deleted_mapped_policies
                 .lock()
                 .expect("deleted_mapped_policies mutex poisoned")
                 .push((name.to_string(), user_type));
+            if is_group {
+                return Ok(());
+            }
+            if user_type == UserType::Svc {
+                self.saved_svc_policies
+                    .lock()
+                    .expect("saved_svc_policies mutex poisoned")
+                    .remove(name);
+                return Ok(());
+            }
             Err(Error::InvalidArgument)
         }
 
@@ -3317,6 +5829,22 @@ mod tests {
             is_group: bool,
             m: &mut HashMap<String, MappedPolicy>,
         ) -> Result<()> {
+            if self.fail_vector_mapping_read.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::other("Vector mapping read failed")));
+            }
+            if user_type == UserType::Svc && !is_group {
+                if let Some(policy) = self
+                    .saved_svc_policies
+                    .lock()
+                    .expect("saved_svc_policies mutex poisoned")
+                    .get(name)
+                    .cloned()
+                {
+                    m.insert(name.to_owned(), policy);
+                } else {
+                    return Err(Error::NoSuchPolicy);
+                }
+            }
             if user_type == UserType::Reg && !is_group && name == "notify-user" {
                 m.insert(name.to_string(), MappedPolicy::new("readwrite"));
             }
@@ -3356,31 +5884,9 @@ mod tests {
             }
 
             if self.empty_policies {
-                const PARENT_USER: &str = "sts-empty-parent-policy-test";
-                let creds = Credentials {
-                    access_key: PARENT_USER.to_string(),
-                    secret_key: "longenoughsecret".to_string(),
-                    session_token: String::new(),
-                    expiration: None,
-                    status: "on".to_string(),
-                    parent_user: String::new(),
-                    groups: None,
-                    claims: None,
-                    name: None,
-                    description: None,
-                };
-                let parent_identity = UserIdentity {
-                    version: 1,
-                    credentials: creds,
-                    update_at: Some(OffsetDateTime::now_utc()),
-                };
-                let mut users = HashMap::new();
-                users.insert(PARENT_USER.to_string(), parent_identity);
-                users.extend(saved_users);
-
                 cache.with_write_lock(|cache| {
                     cache.replace_policy_docs(CacheEntity::new(policy_docs));
-                    cache.replace_users(CacheEntity::new(users));
+                    cache.replace_users(CacheEntity::new(saved_users));
                     cache.replace_groups(CacheEntity::default());
                     cache.replace_group_policies(CacheEntity::default());
                     cache.replace_user_policies(CacheEntity::default());
@@ -3391,33 +5897,9 @@ mod tests {
                 return Ok(());
             }
 
-            const PARENT_USER: &str = "sts-fallback-test-parent";
             const GROUP_NAME: &str = "testgroup";
 
-            let creds = Credentials {
-                access_key: PARENT_USER.to_string(),
-                secret_key: "longenoughsecret".to_string(),
-                session_token: String::new(),
-                expiration: None,
-                status: "on".to_string(),
-                parent_user: String::new(),
-                groups: Some(vec![GROUP_NAME.to_string()]),
-                claims: None,
-                name: None,
-                description: None,
-            };
-            let parent_identity = UserIdentity {
-                version: 1,
-                credentials: creds,
-                update_at: Some(OffsetDateTime::now_utc()),
-            };
-            let mut users = HashMap::new();
-            users.insert(PARENT_USER.to_string(), parent_identity);
-            users.extend(saved_users);
-
-            let group = GroupInfo::new(vec![PARENT_USER.to_string()]);
-            let mut groups = HashMap::new();
-            groups.insert(GROUP_NAME.to_string(), group);
+            let groups = self.saved_groups.lock().expect("saved groups").clone();
 
             let group_policy = MappedPolicy::new("readwrite");
             let mut group_policies = HashMap::new();
@@ -3425,7 +5907,7 @@ mod tests {
 
             cache.with_write_lock(|cache| {
                 cache.replace_policy_docs(CacheEntity::new(policy_docs));
-                cache.replace_users(CacheEntity::new(users));
+                cache.replace_users(CacheEntity::new(saved_users));
                 cache.replace_groups(CacheEntity::new(groups));
                 cache.replace_group_policies(CacheEntity::new(group_policies));
                 cache.replace_user_policies(CacheEntity::default());
@@ -3448,6 +5930,82 @@ mod tests {
         let store = StsTestMockStore::new(false);
         let cache = IamCache::new(store).await.expect("IAM cache should initialize");
         IamSys::new(cache)
+    }
+
+    async fn shared_iam_caches() -> (StsTestMockStore, Arc<IamCache<StsTestMockStore>>, Arc<IamCache<StsTestMockStore>>) {
+        let store = StsTestMockStore::new(false);
+        let (first, second) = temp_env::async_with_vars([("RUSTFS_SKIP_BACKGROUND_TASK", Some("1"))], async {
+            (
+                IamCache::new(store.clone()).await.expect("first cache"),
+                IamCache::new(store.clone()).await.expect("second cache"),
+            )
+        })
+        .await;
+        (store, first, second)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn group_edit_status_and_removal_survive_shared_backend_reload() {
+        let (store, first, second) = shared_iam_caches().await;
+        let group = "testgroup";
+        let member = "sts-fallback-test-parent";
+        second
+            .add_users_to_group("unrelated", vec![member.to_owned()])
+            .await
+            .expect("seed unrelated membership");
+        store.block_group_save.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut removal = Box::pin(first.remove_users_from_group(group, vec![member.to_owned()]));
+        assert!(futures::poll!(&mut removal).is_pending());
+        store.block_group_save.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut status = Box::pin(second.set_group_status(group, false));
+        assert!(futures::poll!(&mut status).is_pending(), "status must wait for the other writer");
+        store.group_save_release.notify_one();
+        removal.await.expect("commit removal");
+        status.await.expect("commit status");
+
+        store.load_all(&first.cache).await.expect("reload durable groups");
+        for node in [&first, &second] {
+            let state = node.cache.snapshot();
+            assert!(state.groups[group].members.is_empty());
+            assert_eq!(state.groups[group].status, "disabled");
+            assert_eq!(state.user_group_memberships[member], HashSet::from(["unrelated".to_owned()]));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn group_edit_delete_orders_emptiness_check_with_add() {
+        let (store, first, second) = shared_iam_caches().await;
+        let group = "testgroup";
+        let member = "sts-fallback-test-parent";
+        second
+            .remove_users_from_group(group, vec![member.to_owned()])
+            .await
+            .expect("empty group");
+        store.block_group_save.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut add = Box::pin(first.add_users_to_group(group, vec![member.to_owned()]));
+        assert!(futures::poll!(&mut add).is_pending());
+        let mut delete = Box::pin(second.remove_users_from_group(group, vec![]));
+        assert!(futures::poll!(&mut delete).is_pending(), "delete must wait before checking emptiness");
+        store.group_save_release.notify_one();
+        add.await.expect("restore membership");
+        assert!(matches!(delete.await, Err(Error::GroupNotEmpty)));
+        assert!(store.deleted_mapped_policies.lock().expect("policy deletions").is_empty());
+        store.block_group_save.store(false, std::sync::atomic::Ordering::SeqCst);
+        second.set_group_status(group, false).await.expect("refresh from peer add");
+        assert!(second.cache.snapshot().user_group_memberships[member].contains(group));
+        first
+            .remove_users_from_group(group, vec![member.to_owned()])
+            .await
+            .expect("empty group");
+        second
+            .remove_users_from_group(group, vec![])
+            .await
+            .expect("delete empty group");
+        assert!(matches!(first.set_group_status(group, true).await, Err(Error::NoSuchGroup(_))));
+        assert!(!second.cache.snapshot().user_group_memberships.contains_key(member));
+        assert!(!store.saved_groups.lock().expect("durable groups").contains_key(group));
     }
 
     async fn assert_group_write_during_reload_is_published(remove: bool) {
@@ -3526,6 +6084,7 @@ mod tests {
         let member = "group-stamp-member";
         let identity = UserIdentity {
             version: 1,
+            sts_generation: None,
             credentials: Credentials {
                 access_key: member.to_string(),
                 secret_key: "longenoughsecret".to_string(),
@@ -3646,6 +6205,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_account_rejects_storage_directory_suffix() {
+        let iam = test_iam_sys().await;
+        let key = format!("example{}", rustfs_utils::path::GLOBAL_DIR_SUFFIX);
+        let err = iam
+            .new_service_account("parent", None, service_account_opts(&key, "test-secret"))
+            .await
+            .expect_err("directory marker cannot identify an IAM account");
+        assert_eq!(err, Error::InvalidArgument);
+    }
+
+    #[tokio::test]
     async fn new_service_account_rejects_parent_access_key() {
         ensure_test_global_credentials();
 
@@ -3744,6 +6314,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_account_if_revision_rejects_replacement_and_suppresses_notification() {
+        ensure_test_global_credentials();
+
+        let (store, node_a, node_b) = shared_iam_caches().await;
+        let iam_a = IamSys::new(node_a);
+        let iam_b = IamSys::new(node_b);
+        let access_key = "SVCREVISIONRACEKEY1";
+
+        iam_a
+            .new_service_account("alice", None, service_account_opts(access_key, "aliceSecret123"))
+            .await
+            .expect("create initial service account");
+        let (cred1, rev1) = iam_a
+            .get_service_account_revision(access_key)
+            .await
+            .expect("lookup initial revision")
+            .expect("service account exists");
+        assert_eq!(cred1.parent_user, "alice");
+
+        // Second node replaces the service account under the same key and attaches a mapped policy.
+        iam_b
+            .store
+            .delete_service_account_with_revision(access_key)
+            .await
+            .expect("peer delete");
+        iam_b
+            .new_service_account("bob", None, service_account_opts(access_key, "bobSecret123"))
+            .await
+            .expect("peer recreate service account");
+        store
+            .save_mapped_policy(access_key, UserType::Svc, false, MappedPolicy::new("readonly"), None)
+            .await
+            .expect("peer attach mapped policy");
+
+        let notifications = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let err = crate::LOAD_SERVICE_ACCOUNT_NOTIFICATION_PROBE
+            .scope(
+                Arc::clone(&notifications),
+                iam_a.delete_service_account_if_revision(access_key, "alice", &rev1, true),
+            )
+            .await
+            .expect_err("stale revision delete must be rejected");
+        assert!(matches!(err, IamError::IAMActionNotAllowed), "got {err:?}");
+        assert!(
+            notifications.lock().expect("notifications mutex").is_empty(),
+            "rejected delete must not emit notifications"
+        );
+
+        let (surviving, rev2) = iam_b
+            .get_service_account_revision(access_key)
+            .await
+            .expect("lookup replacement")
+            .expect("replacement identity must survive");
+        assert_eq!(surviving.parent_user, "bob");
+        let mut policies = HashMap::new();
+        store
+            .load_mapped_policy(access_key, UserType::Svc, false, &mut policies)
+            .await
+            .expect("replacement mapped policy must survive");
+        assert_eq!(policies[access_key].policies, "readonly");
+
+        crate::LOAD_SERVICE_ACCOUNT_NOTIFICATION_PROBE
+            .scope(
+                Arc::clone(&notifications),
+                iam_b.delete_service_account_if_revision(access_key, "bob", &rev2, true),
+            )
+            .await
+            .expect("matching revision delete should succeed");
+        assert_eq!(notifications.lock().expect("notifications mutex").as_slice(), &[access_key]);
+        assert!(
+            iam_b
+                .get_service_account_revision(access_key)
+                .await
+                .expect("verify deleted")
+                .is_none()
+        );
+        assert!(matches!(
+            store
+                .load_mapped_policy(access_key, UserType::Svc, false, &mut HashMap::new())
+                .await,
+            Err(Error::NoSuchPolicy)
+        ));
+    }
+
+    #[tokio::test]
     async fn duplicate_service_account_returns_access_key_already_exists() {
         ensure_test_global_credentials();
 
@@ -3835,6 +6490,11 @@ mod tests {
             policy: None,
             status: rustfs_madmin::AccountStatus::Enabled,
         };
+        let virtual_parent = base64_simd::URL_SAFE_NO_PAD.encode_to_string([42; 32]);
+        assert!(matches!(
+            iam.create_user(&virtual_parent, &args).await,
+            Err(IamError::AccessKeyAlreadyExists)
+        ));
         for service in [false, true] {
             for expired in [false, true] {
                 let key = format!("collision-{service}-{expired}");
@@ -3874,7 +6534,12 @@ mod tests {
                     Error::AccessKeyAlreadyExists
                 );
                 assert_eq!(
-                    iam.get_user(&key).await.expect("preserved identity").credentials.secret_key,
+                    iam.store
+                        .get_user(&key)
+                        .await
+                        .expect("preserved cached identity")
+                        .credentials
+                        .secret_key,
                     child.secret_key
                 );
                 assert_eq!(
@@ -3896,6 +6561,20 @@ mod tests {
         iam.create_user("regular-update", &args)
             .await
             .expect("regular user update remains supported");
+    }
+
+    #[tokio::test]
+    async fn create_user_rejects_invalid_storage_component() {
+        let iam = test_iam_sys().await;
+        let args = AddOrUpdateUserReq {
+            secret_key: "exampleSecret123".to_string(),
+            policy: None,
+            status: rustfs_madmin::AccountStatus::Enabled,
+        };
+        for key in ["bad\0key", "not/a/component", "not\\a\\component"] {
+            assert!(matches!(iam.create_user(key, &args).await, Err(Error::InvalidArgument)));
+        }
+        iam.create_user("valid-key", &args).await.expect("ordinary key");
     }
 
     #[tokio::test]
@@ -3934,6 +6613,275 @@ mod tests {
             iam.set_temp_user_from_parent(&child, &authenticated).await,
             Err(Error::IAMActionNotAllowed)
         ));
+    }
+
+    #[tokio::test]
+    async fn sts_generation_fences_peer_publication_across_rotation() {
+        use std::sync::atomic::Ordering;
+        let (store, a, b) = shared_iam_caches().await;
+        let issuer = IamSys::new(a);
+        let writer = IamSys::new(b);
+        let name = "shared-rotation-parent";
+        let args = AddOrUpdateUserReq {
+            secret_key: "first-fixture-secret".into(),
+            status: rustfs_madmin::AccountStatus::Enabled,
+            policy: None,
+        };
+        issuer.create_user(name, &args).await.expect("create shared parent");
+        let authenticated = issuer.get_user(name).await.expect("parent").credentials;
+        let issued = rotation_test_session(name, "session-before-rotation");
+        issuer
+            .set_temp_user_from_parent(&issued, &authenticated)
+            .await
+            .expect("publish current generation");
+        assert!(issuer.check_key(&issued.access_key).await.expect("current session").1);
+        store.fail_regular_read.store(true, Ordering::SeqCst);
+        assert!(issuer.check_key(&issued.access_key).await.is_err());
+        assert!(
+            issuer
+                .set_temp_user_from_parent(&rotation_test_session(name, "unavailable-session"), &authenticated)
+                .await
+                .is_err()
+        );
+        store.fail_regular_read.store(false, Ordering::SeqCst);
+
+        // Node A has validated the old durable parent, but has not committed this child.
+        store.block_derived_save.store(true, Ordering::SeqCst);
+        let pending = {
+            let issuer = issuer.clone();
+            let authenticated = authenticated.clone();
+            tokio::spawn(async move {
+                issuer
+                    .set_temp_user_from_parent(&rotation_test_session(name, "pending-session"), &authenticated)
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), store.derived_save_started.notified())
+            .await
+            .expect("issuer reached durable child write");
+        let (_, _, swept) = writer
+            .rotate_user_secret_key(name, "second-fixture-secret")
+            .await
+            .expect("rotate on independent cache");
+        assert_eq!(swept, 0, "writer has no cached children to sweep");
+        store.block_derived_save.store(false, Ordering::SeqCst);
+        store.release_derived_save.notify_one();
+        assert!(matches!(pending.await.expect("publisher task"), Err(Error::IAMActionNotAllowed)));
+        for key in [&issued.access_key[..], "pending-session"] {
+            assert!(issuer.store.get_user(key).await.is_some(), "peer still caches child");
+            assert!(matches!(issuer.check_key(key).await, Ok((None, false))));
+            assert!(
+                matches!(writer.check_key(key).await, Ok((None, false))),
+                "cold lookup checks the persisted binding"
+            );
+            let args = Args {
+                account: key,
+                groups: &None,
+                claims: &HashMap::new(),
+                conditions: &HashMap::new(),
+                action: Action::S3Action(S3Action::GetObjectAction),
+                bucket: "fixture",
+                object: "object",
+                is_owner: false,
+                deny_only: false,
+            };
+            assert!(matches!(issuer.prepare_auth(&args).await.mode, PreparedIamMode::TerminalDeny));
+        }
+        assert!(matches!(
+            issuer
+                .set_temp_user_from_parent(&rotation_test_session(name, "late-session"), &authenticated)
+                .await,
+            Err(Error::IAMActionNotAllowed)
+        ));
+        let fresh = writer.get_user(name).await.expect("new parent").credentials;
+        let next = rotation_test_session(name, "new-generation-session");
+        issuer
+            .set_temp_user_from_parent(&next, &fresh)
+            .await
+            .expect("fresh parent accepted despite stale cache");
+        assert!(issuer.check_key(&next.access_key).await.expect("fresh session").1);
+        let probe = IamSys::<StsTestMockStore>::load_user_notification_probe(0, false, false);
+        crate::LOAD_USER_NOTIFICATION_PROBE
+            .scope(probe, writer.create_user(name, &args))
+            .await
+            .expect("restore original secret via upsert");
+        assert!(
+            matches!(issuer.check_key(&issued.access_key).await, Ok((None, false))),
+            "secret reuse cannot restore an old generation"
+        );
+    }
+
+    #[tokio::test]
+    async fn sts_generation_legacy_parent_is_valid_only_until_rotation() {
+        let (_, a, b) = shared_iam_caches().await;
+        let issuer = IamSys::new(a);
+        let writer = IamSys::new(b);
+        let name = "sts-fallback-test-parent";
+        let legacy = rotation_test_session(name, "unversioned-session");
+        issuer
+            .set_temp_user(&legacy.access_key, &legacy, None)
+            .await
+            .expect("store pre-upgrade session");
+        assert!(issuer.check_key(&legacy.access_key).await.expect("legacy parent and child").1);
+        writer
+            .rotate_user_secret_key(name, "new-fixture-secret")
+            .await
+            .expect("upgrade parent generation atomically");
+        assert!(matches!(issuer.check_key(&legacy.access_key).await, Ok((None, false))));
+    }
+
+    #[tokio::test]
+    async fn own_secret_change_revalidates_the_presenting_session_under_the_parent_lock() {
+        ensure_test_global_credentials();
+        for mutation in ["revoke", "expire", "disable", "parent", "secret", "token", "generation"] {
+            let store = StsTestMockStore::new(false);
+            let iam = Arc::new(IamSys::new(IamCache::new(store.clone()).await.expect("IAM")));
+            let parent = "session-change-parent";
+            let password = "currentParentSecret123";
+            iam.create_user(
+                parent,
+                &AddOrUpdateUserReq {
+                    secret_key: password.to_string(),
+                    policy: None,
+                    status: rustfs_madmin::AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create parent");
+            let session = rotation_test_session(parent, "password-session");
+            let owner = iam.get_user(parent).await.expect("parent").credentials;
+            iam.set_temp_user_from_parent(&session, &owner)
+                .await
+                .expect("publish session");
+
+            let guard = iam.store.cache.parent_mutation_lock(parent).lock_owned().await;
+            let pending = {
+                let iam = Arc::clone(&iam);
+                let session = session.clone();
+                tokio::spawn(async move {
+                    iam.change_own_secret_key_from_session(parent, password, "replacementParentSecret123", &session)
+                        .await
+                })
+            };
+            if mutation == "revoke" {
+                iam.delete_temp_account(&session.access_key, false)
+                    .await
+                    .expect("revoke presenting session");
+            } else {
+                let mut saved = store.saved_sts_users.lock().expect("saved identities");
+                let current = saved.get_mut(&session.access_key).expect("durable session");
+                match mutation {
+                    "expire" => current.credentials.expiration = Some(OffsetDateTime::UNIX_EPOCH),
+                    "disable" => current.credentials.status = "off".to_string(),
+                    "parent" => current.credentials.parent_user = "another-parent".to_string(),
+                    "secret" => current.credentials.secret_key = "replacementSessionSecret123".to_string(),
+                    "token" => current.credentials.session_token = "replacement-token".to_string(),
+                    "generation" => {
+                        assert!(current.sts_generation.take().is_some());
+                    }
+                    _ => unreachable!("known fixture mutation"),
+                }
+            }
+            drop(guard);
+            let error = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+                .await
+                .expect("queued rotation finishes")
+                .expect("rotation task")
+                .expect_err("stale session must fail");
+            assert_eq!(error, Error::IAMActionNotAllowed, "{mutation}");
+            let saved = store.saved_sts_users.lock().expect("saved identities");
+            assert_eq!(saved.get(parent).expect("parent survives").credentials.secret_key, password, "{mutation}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_secret_change_uses_the_durable_parent_password_with_a_stale_cache() {
+        let iam = test_iam_sys().await;
+        let parent = "stale-password-parent";
+        iam.create_user(
+            parent,
+            &AddOrUpdateUserReq {
+                secret_key: "cachedParentSecret123".to_string(),
+                policy: None,
+                status: rustfs_madmin::AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create parent");
+        let session = rotation_test_session(parent, "fresh-password-session");
+        let owner = iam.get_user(parent).await.expect("cached parent").credentials;
+        iam.set_temp_user_from_parent(&session, &owner)
+            .await
+            .expect("publish session");
+        iam.store
+            .api
+            .saved_sts_users
+            .lock()
+            .expect("saved identities")
+            .get_mut(parent)
+            .expect("durable parent")
+            .credentials
+            .secret_key = "durableParentSecret123".to_string();
+        assert_eq!(
+            iam.store
+                .get_user(parent)
+                .await
+                .expect("stale cached parent")
+                .credentials
+                .secret_key,
+            "cachedParentSecret123"
+        );
+        let probe = IamSys::<StsTestMockStore>::load_user_notification_probe(0, false, false);
+        crate::LOAD_USER_NOTIFICATION_PROBE
+            .scope(
+                probe,
+                iam.change_own_secret_key_from_session(parent, "durableParentSecret123", "replacementParentSecret123", &session),
+            )
+            .await
+            .expect("durable current password authorizes the change");
+        assert_eq!(
+            iam.get_user(parent).await.expect("updated parent").credentials.secret_key,
+            "replacementParentSecret123"
+        );
+    }
+
+    #[tokio::test]
+    async fn current_session_can_change_its_parent_secret_and_revoke_itself() {
+        let iam = test_iam_sys().await;
+        let parent = "current-session-parent";
+        let password = "currentParentSecret123";
+        iam.create_user(
+            parent,
+            &AddOrUpdateUserReq {
+                secret_key: password.to_string(),
+                policy: None,
+                status: rustfs_madmin::AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create parent");
+        let session = rotation_test_session(parent, "current-password-session");
+        let owner = iam.get_user(parent).await.expect("parent").credentials;
+        iam.set_temp_user_from_parent(&session, &owner)
+            .await
+            .expect("publish session");
+        let probe = IamSys::<StsTestMockStore>::load_user_notification_probe(0, false, false);
+        let (_, _, revoked) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::LOAD_USER_NOTIFICATION_PROBE.scope(
+                probe,
+                iam.change_own_secret_key_from_session(parent, password, "replacementParentSecret123", &session),
+            ),
+        )
+        .await
+        .expect("rotation must release its session lock before revocation")
+        .expect("rotate current session");
+        assert_eq!(revoked, 1);
+        assert!(iam.get_user(&session.access_key).await.is_none());
+        assert_eq!(
+            iam.get_user(parent).await.expect("rotated parent").credentials.secret_key,
+            "replacementParentSecret123"
+        );
     }
 
     #[tokio::test]
@@ -4111,6 +7059,68 @@ mod tests {
                 Err(Error::IAMActionNotAllowed)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn delegated_service_account_holds_both_parents_and_session_through_publication() {
+        use std::sync::atomic::Ordering;
+        ensure_test_global_credentials();
+        let store = StsTestMockStore::new(false);
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("initialize IAM"));
+        let caller_parent = "operator";
+        let target = "backup";
+        for user in [caller_parent, target] {
+            iam.create_user(
+                user,
+                &AddOrUpdateUserReq {
+                    secret_key: "originalSecret123".into(),
+                    status: rustfs_madmin::AccountStatus::Enabled,
+                    policy: None,
+                },
+            )
+            .await
+            .expect("create local user");
+        }
+        let session = rotation_test_session(caller_parent, "operator-console-session");
+        let operator = iam.get_user(caller_parent).await.expect("operator").credentials;
+        iam.set_temp_user_from_parent(&session, &operator)
+            .await
+            .expect("publish STS session");
+        store.block_derived_save.store(true, Ordering::SeqCst);
+        let pending = IamSys::<StsTestMockStore>::service_account_credentials(target, None, NewServiceAccountOpts::default())
+            .expect("prepare credential");
+        let creation = {
+            let iam = iam.clone();
+            let session = session.clone();
+            tokio::spawn(async move { iam.store.add_delegated_service_account(&pending, &session).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), store.derived_save_started.notified())
+            .await
+            .expect("credential write started");
+        for principal in [caller_parent, target] {
+            assert!(iam.store.cache.parent_mutation_lock(principal).try_lock().is_err());
+        }
+        assert!(
+            iam.store
+                .cache
+                .sts_account_mutation_lock(&session.access_key)
+                .try_lock()
+                .is_err()
+        );
+        store.block_derived_save.store(false, Ordering::SeqCst);
+        store.release_derived_save.notify_one();
+        creation.await.expect("join writer").expect("publish credential");
+
+        iam.set_user_status(target, rustfs_madmin::AccountStatus::Disabled)
+            .await
+            .expect("disable target");
+        let pending = IamSys::<StsTestMockStore>::service_account_credentials(target, None, NewServiceAccountOpts::default())
+            .expect("prepare credential for disabled user");
+        assert!(matches!(
+            iam.store.add_delegated_service_account(&pending, &session).await,
+            Err(Error::IAMActionNotAllowed)
+        ));
+        assert_eq!(store.saved_service_account_count(), 1);
     }
 
     #[tokio::test]
@@ -4346,7 +7356,7 @@ mod tests {
             session_token: "temporary-session-token".to_string(),
             expiration: Some(OffsetDateTime::now_utc() + time::Duration::hours(1)),
             status: ACCOUNT_ON.to_string(),
-            parent_user: "sts-parent-user".to_string(),
+            parent_user: "sts-fallback-test-parent".to_string(),
             ..Default::default()
         };
 
@@ -5055,6 +8065,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegated_service_account_requires_both_actions_in_one_policy_revision() {
+        use rustfs_policy::policy::SVC_TARGET_USER;
+
+        ensure_test_global_credentials();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut store = StsTestMockStore::new(true);
+        store.policy_load_barrier = Some(barrier.clone());
+        let cache = temp_env::async_with_vars([("RUSTFS_SKIP_BACKGROUND_TASK", Some("1"))], IamCache::new(store.clone()))
+            .await
+            .expect("initialize IAM");
+        let iam = IamSys::new(cache);
+        let operator = "backup-operator";
+        let target = "backup-user";
+        for name in [operator, target] {
+            iam.create_user(
+                name,
+                &AddOrUpdateUserReq {
+                    secret_key: "testSecret123".into(),
+                    status: rustfs_madmin::AccountStatus::Enabled,
+                    policy: None,
+                },
+            )
+            .await
+            .expect("create local user");
+        }
+        let caller = iam.get_user(operator).await.expect("operator exists").credentials;
+        let set_grant = |action: &str| {
+            let policy = serde_json::json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": action}]});
+            let policy = Policy::parse_config(policy.to_string().as_bytes()).expect("parse administrator policy");
+            iam.store
+                .cache
+                .add_or_update_policy_doc("operator-grant", &PolicyDoc::new(policy), OffsetDateTime::now_utc());
+        };
+        set_grant("admin:CreateServiceAccount");
+        iam.store.cache.add_or_update_user_policy(
+            operator,
+            &MappedPolicy::new("operator-grant,uncached-policy"),
+            OffsetDateTime::now_utc(),
+        );
+        let conditions = HashMap::from([(SVC_TARGET_USER.to_owned(), vec![target.to_owned()])]);
+        let create = iam.new_service_account_for_user(target, NewServiceAccountOpts::default(), &caller, &conditions, false);
+        let replace = async {
+            barrier.wait().await;
+            set_grant("admin:CreateServiceAccountForUser");
+            barrier.wait().await;
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(create, replace) })
+            .await
+            .expect("finish lookup and concurrent policy replacement");
+        assert!(matches!(result, Err(Error::IAMActionNotAllowed)));
+        assert_eq!(store.saved_service_account_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn delegated_service_account_distinguishes_missing_target_from_storage_failure() {
+        use rustfs_policy::policy::SVC_TARGET_USER;
+
+        ensure_test_global_credentials();
+        let store = StsTestMockStore::new(true);
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("initialize IAM"));
+        let caller = crate::root_credentials::credentials().expect("root credentials");
+        for target in ["missing-target", "load-failure-user"] {
+            let conditions = HashMap::from([(SVC_TARGET_USER.to_owned(), vec![target.to_owned()])]);
+            let error = iam
+                .new_service_account_for_user(target, NewServiceAccountOpts::default(), &caller, &conditions, true)
+                .await
+                .expect_err("cannot publish without a target");
+            match target {
+                "missing-target" => assert!(matches!(error, Error::NoSuchUser(name) if name == target)),
+                _ => assert!(matches!(error, Error::Io(_))),
+            }
+        }
+        assert_eq!(store.saved_service_account_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn delegated_service_account_uses_local_target_permissions_and_requires_live_oidc_session() {
+        use rustfs_policy::policy::{
+            SVC_TARGET_USER,
+            action::{Action, AdminAction, S3Action},
+        };
+
+        ensure_test_global_credentials();
+        // This fixture seeds a policy mapping in memory. Its mock reload only
+        // persists identities and would replace the mapping with its seed data.
+        let cache =
+            temp_env::async_with_vars([("RUSTFS_SKIP_BACKGROUND_TASK", Some("1"))], IamCache::new(StsTestMockStore::new(true)))
+                .await
+                .expect("initialize IAM");
+        let iam = IamSys::new(cache);
+        let target = "backup-user";
+        iam.create_user(
+            target,
+            &AddOrUpdateUserReq {
+                secret_key: "backupUserSecret123".into(),
+                status: rustfs_madmin::AccountStatus::Enabled,
+                policy: None,
+            },
+        )
+        .await
+        .expect("create backup user");
+        iam.store
+            .cache
+            .add_or_update_user_policy(target, &MappedPolicy::new("readonly"), OffsetDateTime::now_utc());
+
+        let mut caller = rotation_test_session("oidc-admin-parent", "oidc-console-session");
+        caller.claims = Some(HashMap::from([
+            ("iss".into(), Value::from("rustfs-oidc")),
+            ("oidc_provider".into(), Value::from("default")),
+            ("sub".into(), Value::from("operator")),
+            ("parent".into(), Value::from(caller.parent_user.clone())),
+            (OIDC_VIRTUAL_PARENT_CLAIM.into(), Value::from(caller.parent_user.clone())),
+            (POLICYNAME.into(), Value::from("consoleAdmin")),
+            ("exp".into(), Value::from(caller.expiration.expect("session expiration").unix_timestamp())),
+        ]));
+        caller.session_token = rustfs_policy::auth::jwt_sign(
+            caller.claims_or_empty(),
+            &crate::root_credentials::token_signing_key().expect("fixture signing key"),
+        )
+        .expect("sign OIDC session");
+        iam.set_temp_user(&caller.access_key, &caller, None)
+            .await
+            .expect("publish OIDC session");
+        let conditions = HashMap::from([(SVC_TARGET_USER.to_owned(), vec![target.to_owned()])]);
+        let (created, _, replicated_claims) = iam
+            .new_service_account_for_user(target, NewServiceAccountOpts::default(), &caller, &conditions, false)
+            .await
+            .expect("delegate to local user");
+        assert_eq!(created.parent_user, target);
+        assert!(replicated_claims.is_empty());
+        let key = iam
+            .get_user(&created.access_key)
+            .await
+            .expect("published service account")
+            .credentials;
+        assert!(!is_rustfs_oidc_claims(key.claims_or_empty()));
+        let mut args = Args {
+            account: &key.access_key,
+            groups: &key.groups,
+            action: Action::S3Action(S3Action::GetObjectAction),
+            bucket: "backups",
+            object: "archive",
+            conditions: &HashMap::new(),
+            claims: key.claims_or_empty(),
+            is_owner: false,
+            deny_only: false,
+        };
+        assert!(iam.is_allowed(&args).await);
+        args.action = Action::S3Action(S3Action::PutObjectAction);
+        assert!(!iam.is_allowed(&args).await);
+        args.action = Action::AdminAction(AdminAction::CreateServiceAccountForUserAdminAction);
+        assert!(!iam.is_allowed(&args).await);
+
+        iam.store
+            .delete_user(&caller.access_key, UserType::Sts)
+            .await
+            .expect("revoke session");
+        let pending = IamSys::<StsTestMockStore>::service_account_credentials(target, None, NewServiceAccountOpts::default())
+            .expect("prepare credential");
+        assert!(matches!(
+            iam.store.add_delegated_service_account(&pending, &caller).await,
+            Err(Error::IAMActionNotAllowed)
+        ));
+        assert!(iam.store.get_user(&pending.access_key).await.is_none());
+    }
+
+    #[tokio::test]
     async fn oidc_service_account_uses_verified_policy_and_persisted_boundary() {
         ensure_test_global_credentials();
         let iam_sys = IamSys::new(IamCache::new(StsTestMockStore::new(true)).await.unwrap());
@@ -5145,6 +8322,241 @@ mod tests {
         );
     }
 
+    /// Build a live, session-policy-bounded STS caller parented to root and
+    /// register it in `iam_sys` so `new_service_account_from_caller` executes
+    /// the full live-caller validation path.
+    async fn register_session_policy_bounded_root_caller(
+        iam_sys: &IamSys<StsTestMockStore>,
+        access_key: &str,
+        claims: HashMap<String, Value>,
+    ) -> Credentials {
+        let root = crate::root_credentials::credentials().expect("global action (root) credentials should be initialized");
+        let expiration = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let caller = Credentials {
+            access_key: access_key.to_string(),
+            secret_key: "boundedSessionCallerSecret123".to_string(),
+            session_token: "signed-session-token".to_string(),
+            status: ACCOUNT_ON.to_string(),
+            expiration: Some(expiration),
+            parent_user: root.access_key,
+            claims: Some(claims),
+            ..Default::default()
+        };
+        iam_sys
+            .set_temp_user(&caller.access_key, &caller, None)
+            .await
+            .expect("register bounded STS caller");
+        caller
+    }
+
+    #[tokio::test]
+    async fn session_policy_bounded_caller_passes_its_policy_to_service_account() {
+        ensure_test_global_credentials();
+        let iam_sys = IamSys::new(IamCache::new(StsTestMockStore::new(true)).await.expect("initialize IAM"));
+        let root = crate::root_credentials::credentials().expect("root credentials");
+        let encoded_policy = base64_simd::URL_SAFE_NO_PAD.encode_to_string(CUSTOM_STS_CLAIM_POLICY_JSON.as_bytes());
+        let exp = (OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp();
+
+        let cases = [
+            (
+                "BOUNDEDSESSIONCALLER1",
+                "BOUNDEDSERVICEACCOUNT1",
+                HashMap::from([
+                    ("parent".to_string(), Value::String(root.access_key.clone())),
+                    (SESSION_POLICY_NAME.to_string(), Value::String(encoded_policy)),
+                    (
+                        SESSION_POLICY_NAME_EXTRACTED.to_string(),
+                        Value::String(CUSTOM_STS_CLAIM_POLICY_JSON.to_string()),
+                    ),
+                    ("exp".to_string(), Value::Number(exp.into())),
+                ]),
+            ),
+            (
+                "BOUNDEDEXTRACTEDCALLER1",
+                "BOUNDEDSERVICEACCOUNT1B",
+                HashMap::from([
+                    ("parent".to_string(), Value::String(root.access_key.clone())),
+                    (
+                        SESSION_POLICY_NAME_EXTRACTED.to_string(),
+                        Value::String(CUSTOM_STS_CLAIM_POLICY_JSON.to_string()),
+                    ),
+                    ("exp".to_string(), Value::Number(exp.into())),
+                ]),
+            ),
+        ];
+
+        for (caller_ak, svc_ak, caller_claims) in cases {
+            let caller = register_session_policy_bounded_root_caller(&iam_sys, caller_ak, caller_claims).await;
+            let parent_user = caller.parent_user.clone();
+
+            let (credential, _, replication_claims) = iam_sys
+                .new_service_account_from_caller(
+                    &parent_user,
+                    None,
+                    NewServiceAccountOpts {
+                        access_key: svc_ak.to_string(),
+                        secret_key: "boundedServiceAccountSecret123".to_string(),
+                        ..Default::default()
+                    },
+                    &caller,
+                )
+                .await
+                .expect("service account without a request policy should be created");
+            assert!(
+                claims_have_session_policy(&replication_claims),
+                "replication claims must retain the creator's session policy for {svc_ak}"
+            );
+            let claims = iam_sys
+                .get_claims_for_svc_acc(&credential.access_key)
+                .await
+                .expect("stored service-account claims should decode");
+            assert_eq!(
+                claims.get(&iam_policy_claim_name_sa()),
+                Some(&Value::String(EMBEDDED_POLICY_TYPE.to_string())),
+                "creator's session policy must be embedded rather than inherited for {svc_ak}"
+            );
+            assert!(
+                claims.contains_key(SESSION_POLICY_NAME),
+                "stored service account must carry encoded sessionPolicy for {svc_ak}"
+            );
+            let groups = None;
+            let conditions = HashMap::new();
+
+            for (action, allowed) in [(S3Action::GetObjectAction, true), (S3Action::PutObjectAction, false)] {
+                let args = Args {
+                    account: &credential.access_key,
+                    groups: &groups,
+                    action: Action::S3Action(action),
+                    bucket: CUSTOM_STS_CLAIM_BUCKET,
+                    conditions: &conditions,
+                    is_owner: false,
+                    object: "allowed/object.txt",
+                    claims: &claims,
+                    deny_only: false,
+                };
+                assert_eq!(
+                    iam_sys.is_allowed(&args).await,
+                    allowed,
+                    "service account created by bounded caller {caller_ak} must stay within its session policy"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_policy_bounded_caller_cannot_choose_service_account_policy() {
+        ensure_test_global_credentials();
+        let iam_sys = IamSys::new(IamCache::new(StsTestMockStore::new(true)).await.expect("initialize IAM"));
+        let root = crate::root_credentials::credentials().expect("root credentials");
+        let encoded_policy = base64_simd::URL_SAFE_NO_PAD.encode_to_string(CUSTOM_STS_CLAIM_POLICY_JSON.as_bytes());
+        let exp = (OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp();
+        let wider_policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}"#,
+        )
+        .expect("wider policy should parse");
+
+        let cases = [
+            (
+                "BOUNDEDSESSIONCALLER2",
+                "BOUNDEDSERVICEACCOUNT2A",
+                HashMap::from([
+                    ("parent".to_string(), Value::String(root.access_key.clone())),
+                    (SESSION_POLICY_NAME.to_string(), Value::String(encoded_policy.clone())),
+                    ("exp".to_string(), Value::Number(exp.into())),
+                ]),
+                Some(wider_policy.clone()),
+            ),
+            (
+                "BOUNDEDEXTRACTEDCALLER2",
+                "BOUNDEDSERVICEACCOUNT2B",
+                HashMap::from([
+                    ("parent".to_string(), Value::String(root.access_key.clone())),
+                    (
+                        SESSION_POLICY_NAME_EXTRACTED.to_string(),
+                        Value::String(CUSTOM_STS_CLAIM_POLICY_JSON.to_string()),
+                    ),
+                    ("exp".to_string(), Value::Number(exp.into())),
+                ]),
+                Some(wider_policy.clone()),
+            ),
+            (
+                "BOUNDEDFEDERATEDCALLER2",
+                "BOUNDEDSERVICEACCOUNT2C",
+                HashMap::from([
+                    ("parent".to_string(), Value::String(root.access_key.clone())),
+                    (FEDERATED_POLICY_BOUNDARY_CLAIM.to_string(), Value::String(encoded_policy)),
+                    ("exp".to_string(), Value::Number(exp.into())),
+                ]),
+                None,
+            ),
+        ];
+
+        for (caller_ak, svc_ak, caller_claims, request_policy) in cases {
+            let caller = register_session_policy_bounded_root_caller(&iam_sys, caller_ak, caller_claims).await;
+            let parent_user = caller.parent_user.clone();
+
+            let err = iam_sys
+                .new_service_account_from_caller(
+                    &parent_user,
+                    None,
+                    NewServiceAccountOpts {
+                        access_key: svc_ak.to_string(),
+                        secret_key: "boundedServiceAccountSecret123".to_string(),
+                        session_policy: request_policy,
+                        ..Default::default()
+                    },
+                    &caller,
+                )
+                .await
+                .expect_err("a bounded caller must not bypass or replace its policy boundary");
+            assert!(matches!(err, IamError::IAMActionNotAllowed), "for {caller_ak}: {err}");
+            assert!(iam_sys.get_claims_for_svc_acc(svc_ak).await.is_err());
+        }
+    }
+
+    #[test]
+    fn service_account_credentials_rejects_malformed_creator_session_policy_claims() {
+        ensure_test_global_credentials();
+        for bad_claims in [
+            HashMap::from([(SESSION_POLICY_NAME.to_string(), Value::Bool(true))]),
+            HashMap::from([(SESSION_POLICY_NAME.to_string(), Value::String("not-valid-base64!!!".to_string()))]),
+            HashMap::from([(SESSION_POLICY_NAME_EXTRACTED.to_string(), Value::Number(42.into()))]),
+            HashMap::from([(SESSION_POLICY_NAME_EXTRACTED.to_string(), Value::String("{}".to_string()))]),
+        ] {
+            let result = IamSys::<StsTestMockStore>::service_account_credentials(
+                "alice",
+                None,
+                NewServiceAccountOpts {
+                    access_key: "MALFORMEDCREATORSA1".to_string(),
+                    secret_key: "malformedCreatorSecret123".to_string(),
+                    claims: Some(bad_claims),
+                    ..Default::default()
+                },
+            );
+            assert!(result.is_err(), "malformed creator sessionPolicy claims must fail closed");
+        }
+    }
+
+    #[test]
+    fn claims_have_policy_boundary_recognizes_session_and_federated_boundary_claims() {
+        let empty = HashMap::new();
+        assert!(!claims_have_session_policy(&empty));
+        assert!(!claims_have_policy_boundary(&empty));
+
+        let with_encoded = HashMap::from([(SESSION_POLICY_NAME.to_string(), Value::String("e30".to_string()))]);
+        assert!(claims_have_session_policy(&with_encoded));
+        assert!(claims_have_policy_boundary(&with_encoded));
+
+        let with_extracted = HashMap::from([(SESSION_POLICY_NAME_EXTRACTED.to_string(), Value::String("{}".to_string()))]);
+        assert!(claims_have_session_policy(&with_extracted));
+        assert!(claims_have_policy_boundary(&with_extracted));
+
+        let with_federated_boundary =
+            HashMap::from([(FEDERATED_POLICY_BOUNDARY_CLAIM.to_string(), Value::String("e30".to_string()))]);
+        assert!(!claims_have_session_policy(&with_federated_boundary));
+        assert!(claims_have_policy_boundary(&with_federated_boundary));
+    }
+
     #[tokio::test]
     async fn oidc_group_policy_applies_to_sts_and_service_account() {
         ensure_test_global_credentials();
@@ -5157,13 +8569,15 @@ mod tests {
             ("sub".to_string(), Value::String("subject-123".to_string())),
             ("parent".to_string(), Value::String(parent_user.to_string())),
             (OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String(parent_user.to_string())),
-            (POLICYNAME.to_string(), Value::String("readwrite".to_string())),
+            (POLICYNAME.to_string(), Value::String("readwrite,readonly".to_string())),
+            (OIDC_EXPLICIT_POLICIES_CLAIM.to_string(), serde_json::json!(["readonly"])),
+            ("groups".to_string(), serde_json::json!(["testgroup"])),
         ]);
         let conditions = HashMap::new();
         let sts_args = Args {
             account: "OIDCGROUPCALLER01",
             groups: &groups,
-            action: Action::S3Action(S3Action::GetObjectAction),
+            action: Action::S3Action(S3Action::PutObjectAction),
             bucket: "bucket",
             conditions: &conditions,
             is_owner: false,
@@ -5198,7 +8612,10 @@ mod tests {
             .await
             .expect("group-authorized OIDC caller should create a service account");
         assert_eq!(replication_claims.get(VERIFIED_FEDERATED_POLICY_CLAIM), Some(&Value::Bool(true)));
-        assert_eq!(replication_claims.get(POLICYNAME), Some(&Value::String("readwrite".to_string())));
+        assert_eq!(
+            replication_claims.get(OIDC_EXPLICIT_POLICIES_CLAIM),
+            claims.get(OIDC_EXPLICIT_POLICIES_CLAIM)
+        );
 
         let service_claims = iam_sys
             .get_claims_for_svc_acc(&service_account.access_key)
@@ -5214,6 +8631,83 @@ mod tests {
             iam_sys.is_allowed(&service_args).await,
             "OIDC service account must resolve the policy names selected at STS issuance"
         );
+
+        let now = OffsetDateTime::now_utc();
+        let deny_read = Policy::parse_config(br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"}]}"#).expect("parse Deny");
+        iam_sys
+            .store
+            .cache
+            .add_or_update_policy_doc("deny-read", &PolicyDoc::new(deny_read), now);
+        for (mapping, enabled, read, write) in [
+            ("", true, true, false),
+            ("readwrite", false, true, false),
+            ("readwrite,deny-read", true, false, true),
+            ("readwrite,missing-deny", true, false, false),
+        ] {
+            if mapping.is_empty() {
+                iam_sys.store.cache.delete_group_policy("testgroup", now);
+            } else {
+                iam_sys
+                    .store
+                    .cache
+                    .add_or_update_group_policy("testgroup", &MappedPolicy::new(mapping), now);
+            }
+            let mut group = GroupInfo::new(Vec::new());
+            if !enabled {
+                group.status = STATUS_DISABLED.to_owned();
+            }
+            iam_sys.store.cache.add_or_update_group("testgroup", &group, now);
+            for (action, expected) in [(S3Action::GetObjectAction, read), (S3Action::PutObjectAction, write)] {
+                let sts = Args {
+                    action: Action::S3Action(action),
+                    ..sts_args.clone()
+                };
+                let service = Args {
+                    action: sts.action,
+                    ..service_args.clone()
+                };
+                let prepared = iam_sys.prepare_sts_auth(&sts, parent_user).await;
+                assert_eq!(
+                    iam_sys.eval_prepared(&prepared, &sts).await,
+                    expected,
+                    "STS: {mapping}, enabled={enabled}"
+                );
+                assert_eq!(
+                    iam_sys.is_allowed(&service).await,
+                    expected,
+                    "service account: {mapping}, enabled={enabled}"
+                );
+                if mapping == "readwrite,deny-read" && action == S3Action::GetObjectAction {
+                    let child = iam_sys.prepare_service_account_auth(&service, parent_user).await;
+                    for (prepared, args) in [(&prepared, &sts), (&child, &service)] {
+                        assert!(
+                            matches!(iam_sys.try_eval_prepared(prepared, args).await, Err(Error::IAMActionNotAllowed)),
+                            "a newly mapped Deny must stop bucket policy fallback"
+                        );
+                    }
+                }
+            }
+        }
+        iam_sys.store.cache.delete_group_policy("testgroup", now);
+        for (source, account) in [(&claims, sts_args.account), (&service_claims, service_args.account)] {
+            let mut legacy = source.clone();
+            legacy.remove(OIDC_EXPLICIT_POLICIES_CLAIM);
+            let args = Args {
+                claims: &legacy,
+                account,
+                deny_only: true,
+                ..sts_args.clone()
+            };
+            let prepared = if account == sts_args.account {
+                iam_sys.prepare_sts_auth(&args, parent_user).await
+            } else {
+                iam_sys.prepare_service_account_auth(&args, parent_user).await
+            };
+            assert!(
+                !iam_sys.eval_prepared(&prepared, &args).await,
+                "ambiguous legacy grouped credentials must be reissued"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5241,6 +8735,8 @@ mod tests {
             ("parent".to_string(), Value::String(parent_user.to_string())),
             (OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String(parent_user.to_string())),
             (POLICYNAME.to_string(), Value::String("readonly,deny-delete".to_string())),
+            (OIDC_EXPLICIT_POLICIES_CLAIM.to_string(), serde_json::json!(["readonly", "deny-delete"])),
+            ("groups".to_string(), serde_json::json!(["testgroup"])),
         ]);
         let groups = Some(vec!["testgroup".to_string()]);
         let conditions = HashMap::new();
@@ -5445,7 +8941,7 @@ mod tests {
 
         let prepared = iam_sys.prepare_sts_auth(&args, parent_user).await;
 
-        assert!(matches!(prepared.mode, PreparedIamMode::Deny));
+        assert!(matches!(prepared.mode, PreparedIamMode::TerminalDeny));
         assert!(!iam_sys.eval_prepared(&prepared, &args).await);
     }
 
@@ -6770,5 +10266,79 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(IamError::InvalidArgument)));
+    }
+
+    #[tokio::test]
+    async fn create_user_rejects_non_empty_policy_field_fail_closed() {
+        let iam_sys = IamSys::new(
+            IamCache::new(StsTestMockStore::new(true))
+                .await
+                .expect("IAM cache should initialize"),
+        );
+
+        let err = iam_sys
+            .create_user(
+                "alice-policy-reject",
+                &AddOrUpdateUserReq {
+                    secret_key: "secret-key-123456".to_string(),
+                    policy: Some("readwrite".to_string()),
+                    status: rustfs_madmin::AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect_err("non-empty AddOrUpdateUserReq.policy must fail closed");
+        assert!(matches!(err, IamError::InvalidArgument), "unexpected error: {err:?}");
+        assert!(
+            iam_sys.get_user("alice-policy-reject").await.is_none(),
+            "rejected user creation must not leave a user in cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_key_respects_scoped_root_credentials() {
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some("ambient-root".to_string()),
+            Some("ambient-root-secret".to_string()),
+        );
+        let ambient_root = crate::root_credentials::credentials().expect("global action credentials should be initialized");
+        let iam_sys = IamSys::new(
+            IamCache::new(StsTestMockStore::new(true))
+                .await
+                .expect("IAM cache should initialize"),
+        );
+
+        let scoped_root = Credentials {
+            access_key: "scoped-server-b-root".to_string(),
+            secret_key: "scoped-server-b-secret".to_string(),
+            status: "on".to_string(),
+            ..Default::default()
+        };
+
+        let (ambient_in_b, ambient_valid) =
+            with_scoped_root_credentials(Some(scoped_root.clone()), iam_sys.check_key(&ambient_root.access_key))
+                .await
+                .expect("check_key should succeed cleanly");
+        assert!(
+            ambient_in_b.is_none() && !ambient_valid,
+            "process-ambient root key must not authenticate inside a different scoped root context"
+        );
+
+        let (scoped_in_b, scoped_valid) =
+            with_scoped_root_credentials(Some(scoped_root.clone()), iam_sys.check_key(&scoped_root.access_key))
+                .await
+                .expect("check_key should succeed cleanly");
+        assert!(scoped_valid);
+        assert_eq!(
+            scoped_in_b.expect("scoped root must resolve").credentials.access_key,
+            scoped_root.access_key
+        );
+
+        let (none_in_b, none_valid) = with_scoped_root_credentials(None, iam_sys.check_key(&ambient_root.access_key))
+            .await
+            .expect("check_key should succeed cleanly");
+        assert!(
+            none_in_b.is_none() && !none_valid,
+            "empty scoped root credentials must fail closed instead of falling back to ambient root"
+        );
     }
 }

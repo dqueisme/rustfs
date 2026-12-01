@@ -21,10 +21,10 @@
 //! wraps unchanged.
 //! Not responsible for: any S3 semantics. Trailers, checksums, aws-chunked
 //! framing and read limits belong to the layers that own them, never to this
-//! type. The s3s conversions live in `crate::compat_s3s`.
+//! type.
 //! Upstream: `bytes`, `futures-core`, `http-body`, `http-body-util`. Downstream:
-//! the outbound client crates (`rustfs-s3-client`), the Swift handlers in
-//! `rustfs-protocols`, and the legacy edge through `compat_s3s`.
+//! the outbound client crates (`rustfs-s3-client`), and the Swift handlers in
+//! `rustfs-protocols`.
 
 use crate::StdError;
 use bytes::Bytes;
@@ -65,8 +65,7 @@ impl Body {
     }
 
     /// Wraps any `Bytes` body, keeping its frames, errors and size hint.
-    #[cfg(any(test, feature = "compat-s3s"))]
-    pub(crate) fn from_http_body<B>(body: B) -> Self
+    pub fn from_http_body<B>(body: B) -> Self
     where
         B: http_body::Body<Data = Bytes> + Send + Sync + 'static,
         B::Error: Into<StdError>,
@@ -80,17 +79,40 @@ impl Body {
     /// `max_len` bytes have arrived so an oversized payload is rejected before
     /// it is buffered in full. A transport error ends the read with that error.
     pub async fn store_all_limited(&mut self, max_len: usize) -> Result<Bytes, StdError> {
-        let mut buf = bytes::BytesMut::new();
+        let mut first_chunk: Option<Bytes> = None;
+        let mut buf: Option<bytes::BytesMut> = None;
         while let Some(frame) = self.0.frame().await {
             let Ok(data) = frame?.into_data() else {
                 continue;
             };
-            if buf.len() + data.len() > max_len {
-                return Err(BodyTooLarge { max_len }.into());
+            if data.is_empty() {
+                continue;
             }
-            buf.extend_from_slice(&data);
+            if let Some(buf) = &mut buf {
+                if buf.len() + data.len() > max_len {
+                    return Err(BodyTooLarge { max_len }.into());
+                }
+                buf.extend_from_slice(&data);
+            } else if let Some(first) = first_chunk.take() {
+                if first.len() + data.len() > max_len {
+                    return Err(BodyTooLarge { max_len }.into());
+                }
+                let mut combined = bytes::BytesMut::with_capacity(first.len() + data.len());
+                combined.extend_from_slice(&first);
+                combined.extend_from_slice(&data);
+                buf = Some(combined);
+            } else {
+                if data.len() > max_len {
+                    return Err(BodyTooLarge { max_len }.into());
+                }
+                first_chunk = Some(data);
+            }
         }
-        Ok(buf.freeze())
+        Ok(match (buf, first_chunk) {
+            (Some(buf), _) => buf.freeze(),
+            (None, Some(first)) => first,
+            (None, None) => Bytes::new(),
+        })
     }
 }
 

@@ -46,6 +46,24 @@ impl BootstrapLocalTarget {
         Arc::ptr_eq(&self.ctx, &store.ctx)
     }
 
+    pub fn is_startup_formats_ready(&self) -> bool {
+        self.ctx.is_startup_formats_ready()
+    }
+
+    /// Wake the standby pool-join loop immediately once `pool.bin` has been committed.
+    pub fn notify_pool_join_wakeup(&self) {
+        self.ctx.notify_pool_join_wakeup();
+    }
+
+    /// Atomically publish a format control file on this bootstrap instance.
+    ///
+    /// # Errors
+    /// Returns a disk error for an unsupported path, unavailable local endpoint,
+    /// publication failure, or failed durability barrier.
+    pub async fn write_local_format_control(&self, disk_ref: &str, path: &str, data: bytes::Bytes) -> DiskResult<()> {
+        write_local_format_control_with_ctx(&self.ctx, disk_ref, path, data).await
+    }
+
     pub async fn rename_local_data(
         &self,
         disk_ref: &str,
@@ -85,10 +103,19 @@ fn validate_bootstrap_volume(volume: &str) -> DiskResult<()> {
 }
 
 impl ECStore {
+    /// Atomically publish a format control file on this storage instance.
+    ///
+    /// # Errors
+    /// Returns a disk error for an unsupported path, unavailable local endpoint,
+    /// publication failure, or failed durability barrier.
+    pub async fn write_local_format_control(&self, disk_ref: &str, path: &str, data: bytes::Bytes) -> DiskResult<()> {
+        write_local_format_control_with_ctx(&self.ctx, disk_ref, path, data).await
+    }
+
     /// Resolve a quota lease against this request's captured storage instance.
     pub async fn quota_mutation_fence_disk(&self, disk_ref: &str) -> DiskResult<DiskStore> {
         let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
-        let _owner = admit_local_disk(&self.ctx, &disk, id, false).await?;
+        let _owner = admit_local_disk(&self.ctx, &disk, id, false, None).await?;
         Ok(disk)
     }
 
@@ -106,7 +133,7 @@ impl ECStore {
         let path = target.1.to_owned();
         self.run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
             let (disk, id) = local_disk_candidate(&store.ctx, &disk_ref).await?;
-            let _owner = admit_local_disk(&store.ctx, &disk, id, true).await?;
+            let _owner = admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await?;
             disk.write_metadata("", &volume, &path, fi).await.map_err(Into::into)
         })
         .await
@@ -127,7 +154,7 @@ impl ECStore {
         let path = target.1.to_owned();
         self.run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
             let (disk, id) = local_disk_candidate(&store.ctx, &disk_ref).await?;
-            let owner = admit_local_disk(&store.ctx, &disk, id, true).await?;
+            let owner = admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await?;
             let scope = super::bucket_heal_scope(&volume).ok_or_else(|| StorageError::other("missing bucket heal scope"))?;
             scope.check()?;
             disk.delete_with_namespace_owner(&volume, &path, opts, Some(Arc::new((scope, owner))))
@@ -159,7 +186,7 @@ impl ECStore {
                 .map_err(|error| DiskError::other(error.to_string()))?,
         );
         let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
-        let owner = admit_local_disk(&self.ctx, &disk, id, true).await?;
+        let owner = admit_local_disk(&self.ctx, &disk, id, true, Some(target.0)).await?;
         if fence.is_lock_lost() {
             return Err(DiskError::other("bucket heal incarnation fence was lost"));
         }
@@ -243,6 +270,7 @@ impl ECStore {
     }
 
     /// Execute on this instance's active local disk through the physical owner.
+    /// A verified scanner publication uses the receiver's background disk admission.
     pub async fn rename_local_data(
         &self,
         disk_ref: &str,
@@ -260,7 +288,7 @@ impl ECStore {
         } else {
             None
         };
-        rename_local_data_with_ctx(
+        let rename = rename_local_data_with_ctx(
             &self.ctx,
             disk_ref,
             source,
@@ -269,10 +297,14 @@ impl ECStore {
             RenameDataGuards {
                 scanner_publication_lease_token: scanner_token,
                 external_guard,
-                namespace_owner: None,
+                ..Default::default()
             },
-        )
-        .await
+        );
+        if scanner_token.is_some() {
+            crate::disk::with_background_disk_io(tokio_util::sync::CancellationToken::new(), rename).await
+        } else {
+            rename.await
+        }
     }
 
     /// Recovery stays bound to this admitted instance even after RPC cancellation.
@@ -283,7 +315,7 @@ impl ECStore {
     ) -> DiskResult<crate::disk::multipart_source::MultipartSourceResponse> {
         request.validate()?;
         let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
-        let owner = admit_local_disk(&self.ctx, &disk, id, request.operation.is_mutation()).await?;
+        let owner = admit_local_disk(&self.ctx, &disk, id, request.operation.is_mutation(), None).await?;
         let Disk::Local(wrapper) = disk.as_ref() else {
             return Err(DiskError::DiskNotFound);
         };
@@ -307,11 +339,37 @@ impl ECStore {
 }
 
 // The optional ID is a cold lookup to cache only after final admission.
+async fn write_local_format_control_with_ctx(
+    ctx: &Arc<InstanceContext>,
+    disk_ref: &str,
+    path: &str,
+    data: bytes::Bytes,
+) -> DiskResult<()> {
+    crate::disk::validate_format_control_path(path)?;
+    let (disk, id) = local_disk_candidate(ctx, disk_ref).await?;
+    let _owner = admit_local_disk(ctx, &disk, id, false, None).await?;
+    disk.write_format_control(path, data).await
+}
+
 async fn local_disk_candidate(ctx: &Arc<InstanceContext>, disk_ref: &str) -> DiskResult<(DiskStore, Option<Uuid>)> {
+    local_disk_candidate_with_admission(ctx, disk_ref, RpcDiskAdmission::Immediate).await
+}
+
+#[derive(Clone, Copy)]
+enum RpcDiskAdmission {
+    Immediate,
+    ScannerPreflight,
+}
+
+async fn local_disk_candidate_with_admission(
+    ctx: &Arc<InstanceContext>,
+    disk_ref: &str,
+    admission: RpcDiskAdmission,
+) -> DiskResult<(DiskStore, Option<Uuid>)> {
     let map = ctx.local_disk_map();
     let path_disk = map.read().await.get(disk_ref).and_then(Option::as_ref).cloned();
     if let Some(disk) = path_disk {
-        admit_rpc_disk(&disk)?;
+        admit_rpc_disk(&disk, admission).await?;
         return Ok((disk, None));
     }
     let disk_id = Uuid::parse_str(disk_ref).map_err(|_| DiskError::DiskNotFound)?;
@@ -321,7 +379,7 @@ async fn local_disk_candidate(ctx: &Arc<InstanceContext>, disk_ref: &str) -> Dis
         if let Some(disk) = cached_disk
             && matches!(disk.as_ref(), Disk::Local(_))
         {
-            admit_rpc_disk(&disk)?;
+            admit_rpc_disk(&disk, admission).await?;
             if disk.get_disk_id().await? == Some(disk_id) {
                 return Ok((disk, None));
             }
@@ -340,13 +398,24 @@ async fn local_disk_candidate(ctx: &Arc<InstanceContext>, disk_ref: &str) -> Dis
     Err(DiskError::DiskNotFound)
 }
 
-fn admit_rpc_disk(disk: &DiskStore) -> DiskResult<()> {
+async fn local_scanner_disk_candidate(ctx: &Arc<InstanceContext>, disk_ref: &str) -> DiskResult<(DiskStore, Option<Uuid>)> {
+    let (disk, id) = local_disk_candidate_with_admission(ctx, disk_ref, RpcDiskAdmission::ScannerPreflight).await?;
+    // A queued preflight must not resume on a replaced or quarantined attachment.
+    admit_local_disk(ctx, &disk, id, false, None).await?;
+    Ok((disk, id))
+}
+
+async fn admit_rpc_disk(disk: &DiskStore, admission: RpcDiskAdmission) -> DiskResult<()> {
     use crate::disk::remote_io_admission;
     if remote_io_admission::active() {
         let binding = disk
             .physical_admission()
             .ok_or_else(|| DiskError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock)))?;
-        remote_io_admission::admit(&binding).map_err(DiskError::Io)?;
+        match admission {
+            RpcDiskAdmission::Immediate => remote_io_admission::admit(&binding),
+            RpcDiskAdmission::ScannerPreflight => remote_io_admission::admit_scanner_preflight(&binding).await,
+        }
+        .map_err(DiskError::Io)?;
     }
     Ok(())
 }
@@ -356,6 +425,7 @@ async fn admit_local_disk(
     disk: &DiskStore,
     disk_id: Option<Uuid>,
     mutates_namespace: bool,
+    bucket: Option<&str>,
 ) -> DiskResult<Option<Arc<NamespaceCommitGuard>>> {
     if !matches!(disk.as_ref(), Disk::Local(_)) {
         return Err(DiskError::DiskNotFound);
@@ -378,7 +448,10 @@ async fn admit_local_disk(
     }
     // Admission linearizes under the registry read: replacement/quarantine
     // before this point rejects; later changes do not revoke physical I/O.
-    Ok(mutates_namespace.then(|| ctx.begin_namespace_commit()))
+    Ok(mutates_namespace.then(|| match bucket {
+        Some(bucket) => ctx.begin_namespace_commit_for_bucket(bucket),
+        None => ctx.begin_namespace_commit(),
+    }))
 }
 
 async fn rename_local_data_with_ctx(
@@ -398,7 +471,18 @@ async fn rename_local_data_with_ctx(
     }
     let mutates_namespace = !is_meta_bucketname(source.0) || !is_meta_bucketname(destination.0);
     let admit_started = rustfs_io_metrics::put_stage_timer();
-    let owner = admit_local_disk(ctx, &disk, disk_id, mutates_namespace).await?;
+    let owner = admit_local_disk(
+        ctx,
+        &disk,
+        disk_id,
+        mutates_namespace,
+        Some(if !is_meta_bucketname(destination.0) {
+            destination.0
+        } else {
+            source.0
+        }),
+    )
+    .await?;
     if source.0 == crate::disk::RUSTFS_META_MULTIPART_BUCKET {
         let Disk::Local(wrapper) = disk.as_ref() else {
             return Err(DiskError::DiskNotFound);
@@ -444,7 +528,7 @@ async fn undo_local_write_with_ctx(
         return Err(DiskError::other("target undo requires undo_write"));
     }
     let (disk, disk_id) = local_disk_candidate(ctx, disk_ref).await?;
-    let owner = admit_local_disk(ctx, &disk, disk_id, !is_meta_bucketname(volume)).await?;
+    let owner = admit_local_disk(ctx, &disk, disk_id, !is_meta_bucketname(volume), Some(volume)).await?;
     let physical_owner = owner.as_ref().map(|owner| owner.clone() as Arc<dyn Send + Sync>);
     let result = disk
         .undo_write_with_namespace_owner(volume, path, fi, opts, physical_owner)
@@ -522,6 +606,25 @@ pub async fn find_local_disk_by_ref_for_rpc(disk_ref: &str) -> DiskResult<Option
     Ok(Some(disk))
 }
 
+/// Resolve an authenticated namespace scan before its storage locks, waiting for
+/// initial background capacity. The caller must bound the wait with a deadline.
+/// Cancellation returns queued capacity; unknown or replaced targets are rejected.
+pub async fn find_local_disk_by_ref_for_scanner_rpc(disk_ref: &str) -> DiskResult<Option<DiskStore>> {
+    if !crate::disk::remote_io_admission::active() {
+        return Ok(find_local_disk_by_ref(disk_ref).await);
+    }
+    let (disk, _) = local_scanner_disk_candidate(&crate::runtime::global::current_ctx(), disk_ref).await?;
+    Ok(Some(disk))
+}
+
+/// Resolve the target from the verified listener's instance and acquire any background admission.
+#[cfg(feature = "internode-transport")]
+pub async fn external_rpc_disk(ctx: &Arc<InstanceContext>, disk_ref: &str) -> DiskResult<DiskStore> {
+    let (disk, id) = local_disk_candidate(ctx, disk_ref).await?;
+    admit_local_disk(ctx, &disk, id, false, None).await?;
+    Ok(disk)
+}
+
 pub async fn all_local_disk_path() -> Vec<String> {
     runtime_sources::local_disk_paths().await
 }
@@ -582,7 +685,16 @@ pub async fn init_local_disks_with_instance_ctx(
     runtime_sources::initialize_local_disk_maps(instance_ctx, endpoint_pools, opt).await
 }
 
-pub fn init_lock_clients(endpoint_pools: EndpointServerPools) {
+/// Refresh local disks for a live topology hot-reload without running
+/// destructive startup cleanup on active disks.
+pub async fn refresh_local_disks_for_topology_reload(
+    instance_ctx: &Arc<InstanceContext>,
+    endpoint_pools: EndpointServerPools,
+) -> Result<()> {
+    runtime_sources::refresh_local_disk_maps_for_reload(instance_ctx, endpoint_pools).await
+}
+
+fn build_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<String, Arc<dyn LockClient>> {
     let mut unique_endpoints: HashMap<String, &Endpoint> = HashMap::new();
 
     for pool_eps in endpoint_pools.as_ref().iter() {
@@ -592,34 +704,48 @@ pub fn init_lock_clients(endpoint_pools: EndpointServerPools) {
     }
 
     let mut clients = HashMap::new();
-    let mut first_local_client_set = false;
+    let existing_map = runtime_sources::global_lock_clients();
+    let existing_local = runtime_sources::global_lock_client();
+    let mut local_client_handle = existing_local.clone();
 
     for (key, endpoint) in unique_endpoints {
         if endpoint.is_local {
-            let local_client = Arc::new(LocalClient::new()) as Arc<dyn LockClient>;
+            let local_client = local_client_handle
+                .get_or_insert_with(|| Arc::new(LocalClient::new()) as Arc<dyn LockClient>)
+                .clone();
 
-            // Store the first LocalClient globally for use by other modules
-            if !first_local_client_set {
-                if let Err(e) = runtime_sources::set_primary_lock_client(local_client.clone()) {
-                    // If already set, ignore the error (another thread may have set it)
-                    debug!(
-                        event = EVENT_LOCK_CLIENT_INITIALIZATION_FAILED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_DISK_STARTUP,
-                        error = ?e,
-                        reason = "global_lock_client_already_set",
-                        "Skipped global lock client publication"
-                    );
-                } else {
-                    first_local_client_set = true;
-                }
+            if existing_local.is_none()
+                && let Err(e) = runtime_sources::set_primary_lock_client(local_client.clone())
+            {
+                debug!(
+                    event = EVENT_LOCK_CLIENT_INITIALIZATION_FAILED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_DISK_STARTUP,
+                    error = ?e,
+                    reason = "global_lock_client_already_set",
+                    "Skipped global lock client publication"
+                );
             }
 
             clients.insert(key, local_client);
+        } else if let Some(existing_remote) = existing_map.as_ref().and_then(|map| map.get(&key)).cloned() {
+            clients.insert(key, existing_remote);
         } else {
             clients.insert(key, Arc::new(RemoteClient::new(endpoint.url.to_string())) as Arc<dyn LockClient>);
         }
     }
+
+    clients
+}
+
+/// Build a staged lock-client map for `endpoint_pools` without mutating
+/// the active lock-client registry until atomic hot-reload cutover.
+pub(super) fn build_staged_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<String, Arc<dyn LockClient>> {
+    build_lock_clients_map(endpoint_pools)
+}
+
+pub fn init_lock_clients(endpoint_pools: EndpointServerPools) {
+    let clients = build_lock_clients_map(&endpoint_pools);
 
     // Store the lock clients map globally
     if runtime_sources::set_lock_clients(clients).is_err() {
@@ -631,6 +757,14 @@ pub fn init_lock_clients(endpoint_pools: EndpointServerPools) {
             "Failed to initialize lock clients"
         );
     }
+}
+
+/// Atomically refresh the global lock clients map during a live topology reload,
+/// preserving the existing primary `LocalClient` so active local locks remain
+/// visible across the topology transition.
+pub fn refresh_lock_clients(endpoint_pools: EndpointServerPools) {
+    let clients = build_lock_clients_map(&endpoint_pools);
+    runtime_sources::replace_lock_clients(clients);
 }
 
 fn endpoint_rpc_authority(endpoint: &Endpoint) -> Option<String> {
@@ -646,30 +780,28 @@ fn endpoint_rpc_authority(endpoint: &Endpoint) -> Option<String> {
     })
 }
 
-pub(super) async fn init_local_peer(endpoint_pools: &EndpointServerPools, host: &String, port: &String) {
-    let mut peer_set = Vec::new();
-    endpoint_pools.as_ref().iter().for_each(|endpoints| {
-        endpoints.endpoints.as_ref().iter().for_each(|endpoint| {
+pub(super) fn resolve_local_peer_name(endpoint_pools: &EndpointServerPools, host: &str, port: &str) -> String {
+    for endpoints in endpoint_pools.as_ref() {
+        for endpoint in endpoints.endpoints.as_ref() {
             if endpoint.get_type() == EndpointType::Url
                 && endpoint.is_local
                 && let Some(authority) = endpoint_rpc_authority(endpoint)
             {
-                peer_set.push(authority);
+                return authority;
             }
-        });
-    });
-
-    if peer_set.is_empty() {
-        if !host.is_empty() {
-            runtime_sources::set_local_node_name(format!("{host}:{port}")).await;
-            return;
         }
-
-        runtime_sources::set_local_node_name(format!("127.0.0.1:{port}")).await;
-        return;
     }
 
-    runtime_sources::set_local_node_name(peer_set[0].clone()).await;
+    if !host.is_empty() {
+        return format!("{host}:{port}");
+    }
+
+    format!("127.0.0.1:{port}")
+}
+
+pub(super) async fn init_local_peer(endpoint_pools: &EndpointServerPools, host: &str, port: &str) {
+    let resolved = resolve_local_peer_name(endpoint_pools, host, port);
+    runtime_sources::set_local_node_name(resolved).await;
 }
 
 pub async fn get_disk_infos(disks: &[Option<DiskStore>]) -> Vec<Option<DiskInfo>> {
@@ -706,6 +838,26 @@ mod tests {
             cmd_line: "instance-ctx-disk-registry-test".to_string(),
             platform: "test".to_string(),
         }])
+    }
+
+    #[cfg(feature = "internode-transport")]
+    #[tokio::test]
+    async fn peer_transport_only_resolves_the_listeners_own_storage() {
+        let first = Arc::new(InstanceContext::new());
+        let second = Arc::new(InstanceContext::new());
+        let dir = tempfile::tempdir().expect("local disk");
+        let id = Uuid::new_v4();
+        let disk = target_disk(&first, dir.path(), id).await;
+        for reference in [disk.endpoint().to_string(), id.to_string()] {
+            let found = super::external_rpc_disk(&first, &reference)
+                .await
+                .expect("first instance owns the disk");
+            assert!(Arc::ptr_eq(&found, &disk));
+            assert!(matches!(
+                super::external_rpc_disk(&second, &reference).await,
+                Err(DiskError::DiskNotFound)
+            ));
+        }
     }
 
     async fn target_disk(ctx: &Arc<InstanceContext>, root: &std::path::Path, id: Uuid) -> DiskStore {
@@ -874,7 +1026,7 @@ mod tests {
             }
             drop(entries);
             assert!(
-                matches!(admit_local_disk(&ctx, &disk, None, true).await, Err(DiskError::DiskNotFound)),
+                matches!(admit_local_disk(&ctx, &disk, None, true, None).await, Err(DiskError::DiskNotFound)),
                 "{state}"
             );
             assert!(!ctx.namespace_commits_pending());
@@ -966,6 +1118,123 @@ mod tests {
             [Some(1), Some(1)],
             "identity checks alone are not work completion"
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_target_lookup_waits_for_busy_preflight_capacity() {
+        use crate::disk::{RemoteBackgroundIo, with_remote_background_io};
+        use rustfs_concurrency::adaptive::{
+            AdaptiveAdmission, FeedbackController, FeedbackObservation, NodeAdmission, ResourcePressure,
+        };
+        use std::num::NonZeroU16;
+
+        let ctx = Arc::new(InstanceContext::new());
+        let root = tempfile::tempdir().expect("scanner target directory");
+        let disk = target_disk(&ctx, root.path(), Uuid::new_v4()).await;
+        let gate = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+        disk.physical_admission()
+            .expect("local binding")
+            .set_test_capacity(vec![gate.clone()])
+            .expect("physical device");
+        let node = NodeAdmission::new(NonZeroU16::MIN);
+        node.update(
+            &mut FeedbackController::new(),
+            Some(FeedbackObservation {
+                generation: 1,
+                max_concurrency: 1,
+                pressure: ResourcePressure::Unknown,
+                completed_units: None,
+            }),
+        );
+        let held = gate.try_acquire().expect("concurrent scanner operation");
+        let path = disk.endpoint().to_string();
+        with_remote_background_io(Some(RemoteBackgroundIo::new(node.clone())), async {
+            let lookup = local_scanner_disk_candidate(&ctx, &path);
+            tokio::pin!(lookup);
+            assert!(
+                futures_util::poll!(lookup.as_mut()).is_pending(),
+                "a namespace preflight must wait for busy capacity before storage locks, not fail the bucket"
+            );
+            assert_eq!(node.snapshot().active, 0, "waiting for the disk must not reserve node capacity");
+            drop(held);
+            let (selected, _) = tokio::time::timeout(std::time::Duration::from_secs(5), lookup)
+                .await
+                .expect("capacity release wakes namespace preflight")
+                .expect("namespace target admission");
+            assert!(Arc::ptr_eq(&selected, &disk));
+            assert_eq!([node.snapshot().active, gate.snapshot().active], [1, 1]);
+        })
+        .await;
+        assert_eq!([node.snapshot().active, gate.snapshot().active], [0, 0]);
+        assert_eq!([node.completed(), gate.completed()], [Some(0), Some(0)]);
+    }
+
+    #[tokio::test]
+    async fn namespace_target_wait_rejects_quarantined_or_replaced_disk() {
+        use crate::disk::{RemoteBackgroundIo, with_remote_background_io};
+        use rustfs_concurrency::adaptive::{
+            AdaptiveAdmission, FeedbackController, FeedbackObservation, NodeAdmission, ResourcePressure,
+        };
+        use std::num::NonZeroU16;
+
+        for replace in [false, true] {
+            let ctx = Arc::new(InstanceContext::new());
+            let root = tempfile::tempdir().expect("target directory");
+            let id = Uuid::new_v4();
+            let disk = target_disk(&ctx, root.path(), id).await;
+            assert!(record_local_disk_id_if_active(&ctx, &disk, id).await);
+            let replacement = if replace {
+                let replacement = target_disk(&ctx, root.path(), id).await;
+                ctx.local_disk_map()
+                    .write()
+                    .await
+                    .insert(disk.endpoint().to_string(), Some(disk.clone()));
+                Some(replacement)
+            } else {
+                None
+            };
+            let gate = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+            disk.physical_admission()
+                .expect("local binding")
+                .set_test_capacity(vec![gate.clone()])
+                .expect("physical device");
+            let node = NodeAdmission::new(NonZeroU16::MIN);
+            node.update(
+                &mut FeedbackController::new(),
+                Some(FeedbackObservation {
+                    generation: 1,
+                    max_concurrency: 1,
+                    pressure: ResourcePressure::Unknown,
+                    completed_units: None,
+                }),
+            );
+            let held = gate.try_acquire().expect("busy disk");
+            // Both lookup forms must revalidate the registry after queueing.
+            let disk_ref = if replace {
+                id.to_string()
+            } else {
+                disk.endpoint().to_string()
+            };
+            with_remote_background_io(Some(RemoteBackgroundIo::new(node.clone())), async {
+                let lookup = local_scanner_disk_candidate(&ctx, &disk_ref);
+                tokio::pin!(lookup);
+                assert!(futures_util::poll!(&mut lookup).is_pending());
+                if let Some(replacement) = replacement {
+                    assert!(!Arc::ptr_eq(&replacement, &disk));
+                    ctx.local_disk_map()
+                        .write()
+                        .await
+                        .insert(disk.endpoint().to_string(), Some(replacement));
+                } else {
+                    ctx.local_disk_map().write().await.insert(disk.endpoint().to_string(), None);
+                }
+                drop(held);
+                assert!(matches!(lookup.await, Err(DiskError::DiskNotFound)));
+            })
+            .await;
+            assert_eq!([node.snapshot().active, gate.snapshot().active], [0, 0]);
+            assert_eq!([node.completed(), gate.completed()], [Some(0), Some(0)]);
+        }
     }
 
     #[tokio::test]
@@ -1311,6 +1580,10 @@ mod tests {
             .await
             .expect("bounded physical entry");
             let at_entry = (ctx.namespace_commits_pending(), ctx.namespace_commit_generation());
+            let Disk::Local(wrapper) = disk.as_ref() else {
+                panic!("fixture must use a local disk");
+            };
+            assert!(!wrapper.background_io_active_for_tests(), "an ordinary rename stays foreground");
             assert!(!rename.is_finished(), "caller must still await the paused physical rename");
             rename.abort();
             let cancelled = tokio::time::timeout(Duration::from_secs(5), &mut rename)
@@ -1429,7 +1702,18 @@ mod tests {
         })
         .await
         .expect("bounded physical entry");
+        let Disk::Local(wrapper) = disk.as_ref() else {
+            panic!("fixture must use a local disk");
+        };
+        assert!(
+            wrapper.background_io_active_for_tests(),
+            "a verified scanner publication must retain background admission on the receiving disk"
+        );
         drop(rename);
+        assert!(
+            wrapper.background_io_active_for_tests(),
+            "native publication keeps admission after RPC cancellation"
+        );
         assert!(
             !store.scanner_data_usage_publication_blocked().await,
             "a pending namespace commit is not a local publication barrier"

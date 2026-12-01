@@ -590,6 +590,15 @@ impl Operation for RebalanceStart {
             return Err(s3_error!(InternalError, "object layer is not initialized"));
         };
 
+        if let Some(mode) = crate::pool_reload::active_maintenance_mode_reconciled(req.envelope().server_context()).await {
+            log_rebalance_request_rejected("start", "pool_maintenance_active", &request_id, &actor, &remote_addr);
+            return Err(s3_error!(
+                OperationAborted,
+                "cannot start rebalance while cluster pool maintenance mode ({}) is active",
+                mode.as_str()
+            ));
+        }
+
         if store.pools.len() == 1 {
             log_rebalance_request_rejected("start", "single_pool_not_supported", &request_id, &actor, &remote_addr);
             return Err(s3_error!(NotImplemented));
@@ -926,12 +935,25 @@ impl Operation for RebalanceStatus {
                     "admin rebalance state"
                 );
                 // Preserve the idle 404 contract without triggering the custom-route error logger.
-                let (parts, body) = s3s::S3Error::with_message(s3s::S3ErrorCode::NoSuchResource, REBALANCE_NOT_STARTED_MESSAGE)
-                    .to_http_response()?
-                    .into_parts();
-                return Ok(AdminResponse::with_headers(parts.status, body.into(), parts.headers));
+                let body = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchResource</Code><Message>{REBALANCE_NOT_STARTED_MESSAGE}</Message></Error>"#
+                );
+                let headers = HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_static("application/xml"))]);
+                return Ok(AdminResponse::with_headers(StatusCode::NOT_FOUND, Body::from(body), headers));
             }
 
+            error!(
+                event = EVENT_ADMIN_REBALANCE_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REBALANCE,
+                action = "status",
+                result = "metadata_load_failed",
+                request_id = %request_id,
+                actor = %actor,
+                remote_addr = %remote_addr,
+                error = %err,
+                "custom route returns error: admin rebalance state"
+            );
             return Err(s3_error!(InternalError, "failed to load rebalance metadata from pool 0: {}", err));
         }
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::erasure::codec::shard_emit::ShardEmitter;
 use crate::storage_api_contracts::{
     list::VersionMarker,
     object::{
@@ -1040,15 +1041,206 @@ impl DeleteRecoveryWorkBudget {
     }
 }
 
+/// The byte-stream half of a sink writer.
+pub type GetObjectSinkStream = Box<dyn tokio::io::AsyncWrite + Send + Sync + Unpin + 'static>;
+
+/// The writer a [`GetObjectSink`] hands to the read pipeline: the byte stream
+/// the decoder writes into, plus an optional [`ShardEmitter`] that takes whole
+/// data shards out of registered arena memory instead (zero-copy emit). Both
+/// halves must share one byte position: bytes written through the stream and
+/// shards taken by the emitter arrive in request order.
+pub struct GetObjectSinkWriter {
+    stream: GetObjectSinkStream,
+    emitter: Option<Box<dyn ShardEmitter>>,
+}
+
+impl GetObjectSinkWriter {
+    pub fn new(stream: GetObjectSinkStream) -> Self {
+        Self { stream, emitter: None }
+    }
+
+    pub fn with_emitter(stream: GetObjectSinkStream, emitter: Box<dyn ShardEmitter>) -> Self {
+        Self {
+            stream,
+            emitter: Some(emitter),
+        }
+    }
+
+    /// Splits the writer into its stream and its emitter.
+    pub fn into_parts(self) -> (GetObjectSinkStream, Option<Box<dyn ShardEmitter>>) {
+        (self.stream, self.emitter)
+    }
+}
+
+impl std::fmt::Debug for GetObjectSinkWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetObjectSinkWriter")
+            .field("emitter", &self.emitter.is_some())
+            .finish()
+    }
+}
+
+impl tokio::io::AsyncWrite for GetObjectSinkWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Builds the writer for one segment of a fanned-out GET: `(offset, len)` are
+/// relative to the start of the requested range, in bytes.
+pub type GetObjectSinkSegmentFactory = Arc<dyn Fn(u64, u64) -> GetObjectSinkWriter + Send + Sync + 'static>;
+
+/// A sink that can take the body as several concurrently produced segments
+/// (each written at its own offset) instead of one sequential stream.
+#[derive(Clone)]
+pub struct GetObjectSinkSegments {
+    pub factory: GetObjectSinkSegmentFactory,
+    /// Upper bound on concurrent segments; below 2 the sink is sequential.
+    pub max_segments: usize,
+    /// Smallest segment worth its own producer (rounded up to whole erasure
+    /// blocks); shorter requests stay sequential.
+    pub min_segment_bytes: u64,
+}
+
+impl std::fmt::Debug for GetObjectSinkSegments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetObjectSinkSegments")
+            .field("max_segments", &self.max_segments)
+            .field("min_segment_bytes", &self.min_segment_bytes)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct GetObjectSinkInner {
+    writer: Option<GetObjectSinkWriter>,
+    segments: Option<GetObjectSinkSegments>,
+    taken: bool,
+}
+
+/// A one-shot destination handed to the GET read pipeline through
+/// [`ObjectOptions::get_object_sink`]; the pipeline takes it exactly once,
+/// either as the sequential writer or (when offered and worthwhile) as a set
+/// of segment writers.
+#[derive(Clone, Default)]
+pub struct GetObjectSink {
+    inner: Arc<std::sync::Mutex<GetObjectSinkInner>>,
+}
+
+impl GetObjectSink {
+    pub fn new(writer: GetObjectSinkWriter) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
+                writer: Some(writer),
+                segments: None,
+                taken: false,
+            })),
+        }
+    }
+
+    /// A sink that also offers segmented delivery.
+    pub fn with_segments(writer: GetObjectSinkWriter, segments: GetObjectSinkSegments) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
+                writer: Some(writer),
+                segments: Some(segments),
+                taken: false,
+            })),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GetObjectSinkInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Takes the sequential writer; `None` once the sink has been taken in
+    /// either form (or was never set).
+    pub fn take(&self) -> Option<GetObjectSinkWriter> {
+        let mut inner = self.lock();
+        if inner.taken {
+            return None;
+        }
+        let writer = inner.writer.take()?;
+        inner.taken = true;
+        inner.segments = None;
+        Some(writer)
+    }
+
+    /// The segment offer, without taking the sink.
+    pub fn segments(&self) -> Option<GetObjectSinkSegments> {
+        let inner = self.lock();
+        if inner.taken { None } else { inner.segments.clone() }
+    }
+
+    /// Takes the sink in segmented form; `None` if no segments were offered
+    /// or the sink was already taken.
+    pub fn take_segments(&self) -> Option<GetObjectSinkSegments> {
+        let mut inner = self.lock();
+        if inner.taken {
+            return None;
+        }
+        let segments = inner.segments.take()?;
+        inner.taken = true;
+        inner.writer = None;
+        Some(segments)
+    }
+
+    /// Whether the pipeline took the sink (in either form).
+    pub fn is_taken(&self) -> bool {
+        self.lock().taken
+    }
+}
+
+impl std::fmt::Debug for GetObjectSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.lock();
+        f.debug_struct("GetObjectSink")
+            .field("taken", &inner.taken)
+            .field("segments", &inner.segments)
+            .finish()
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct ObjectOptions {
+    /// Exclusive per-operation read resolver. Never persisted or sent over RPC.
+    /// A present resolver failure never falls back to the store resolver.
+    #[doc(hidden)]
+    pub read_encryption_resolver: Option<Arc<dyn ObjectEncryptionResolver>>,
+    /// Part copies retain source locks and cannot queue for capped upload staging.
+    pub multipart_copy_source_locked: bool,
     #[doc(hidden)]
     pub delete_recovery_work_budget: Option<Arc<DeleteRecoveryWorkBudget>>,
+    /// Caller-provided destination for a GET body: when set, the legacy
+    /// duplex read pipeline writes the decoded bytes straight into this sink
+    /// instead of a pipe the caller drains, and the returned reader only
+    /// carries the producer's completion. Paths that do not stream through the
+    /// pipeline (inline bodies, cache hits, the codec streaming reader) leave
+    /// the sink untaken, and the caller must then consume the reader as usual.
+    pub get_object_sink: Option<GetObjectSink>,
     // Use the maximum parity (N/2), used when saving server configuration files
     pub max_parity: bool,
     pub mod_time: Option<OffsetDateTime>,
     pub part_number: Option<usize>,
 
+    /// Exact logical versions authorized under the recursive delete bucket write lock.
+    /// An empty request plan must not dispatch any disk mutation. Never serialized.
+    pub recursive_delete_targets: Option<Arc<[(String, Uuid)]>>,
     pub delete_prefix: bool,
     pub delete_prefix_object: bool,
     pub version_id: Option<String>,
@@ -1071,6 +1263,11 @@ pub struct ObjectOptions {
     pub expected_current_version_id: Option<String>,
     /// Persisted bucket incarnation observed before authorization.
     pub expected_bucket_incarnation_id: Option<Uuid>,
+    /// Bucket incarnation that was admitted for an externally visible event.
+    /// This is kept separate from the storage fence because recovered work may
+    /// be allowed to commit while its notification provenance remains unknown.
+    #[doc(hidden)]
+    pub notification_bucket_incarnation_id: Option<Uuid>,
     pub no_lock: bool,
     /// Require complete participant observations for internal multipart size decisions.
     /// This transient flag is never derived from client input or stored on disk.
@@ -1097,6 +1294,10 @@ pub struct ObjectOptions {
     /// True when an upper layer already holds the object read lock before
     /// forwarding a no_lock read to the set layer.
     pub metadata_cache_safe: bool,
+    /// Read-quorum proof captured from the live distributed namespace guard.
+    /// This transient value is never serialized or persisted.
+    #[doc(hidden)]
+    pub metadata_cache_fence_proof: Option<Arc<rustfs_lock::CacheFenceProof>>,
 
     pub versioned: bool,
     pub version_suspended: bool,
@@ -1205,6 +1406,10 @@ pub struct ObjectOptions {
     #[doc(hidden)]
     pub multipart_completion_authorization:
         Option<Arc<dyn crate::storage_api_contracts::multipart::MultipartCompletionAuthorization<Error = Error>>>,
+    /// In-process authorization against the selected upload, while Abort holds its write lock.
+    #[doc(hidden)]
+    pub multipart_abort_authorization:
+        Option<Arc<dyn crate::storage_api_contracts::multipart::MultipartAbortAuthorization<Error = Error>>>,
     pub eval_metadata: Option<HashMap<String, String>>,
     /// Internal compare-and-set condition for replication workers publishing
     /// terminal status after remote I/O. Storage validates it while holding
@@ -1305,6 +1510,7 @@ impl ObjectOptions {
 impl std::fmt::Debug for ObjectOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectOptions")
+            .field("read_encryption_resolver", &self.read_encryption_resolver.is_some())
             .field("max_parity", &self.max_parity)
             .field("mod_time", &self.mod_time)
             .field("part_number", &self.part_number)
@@ -1318,6 +1524,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("expected_bucket_incarnation_id", &self.expected_bucket_incarnation_id)
             .field("no_lock", &self.no_lock)
             .field("metadata_cache_safe", &self.metadata_cache_safe)
+            .field("metadata_cache_fence_proof", &self.metadata_cache_fence_proof.is_some())
             .field("versioned", &self.versioned)
             .field("version_suspended", &self.version_suspended)
             .field("incl_free_versions", &self.incl_free_versions)
@@ -1397,6 +1604,7 @@ impl ObjectOptions {
         let mut opts = self.clone();
         opts.no_lock = true;
         opts.metadata_cache_safe = false;
+        opts.metadata_cache_fence_proof = None;
         opts.include_part_checksums = true;
         opts
     }
@@ -1465,6 +1673,11 @@ impl ObjectOptions {
         if let Some(signal) = guard.lock_lost_signal() {
             self.add_namespace_lock_lost_signal(signal);
         }
+    }
+
+    pub(crate) fn add_metadata_cache_read_guard(&mut self, guard: &rustfs_lock::NamespaceLockGuard) {
+        self.add_namespace_lock_guard(guard);
+        self.metadata_cache_fence_proof = guard.cache_fence_proof().cloned().map(Arc::new);
     }
 
     pub fn add_bucket_lifecycle_lock_guard(&mut self, guard: &rustfs_lock::NamespaceLockGuard) {
@@ -1657,6 +1870,12 @@ pub struct ObjectInfo {
     pub multipart_completion_replayed: bool,
     /// Previous current version's size observed during `rename_data` commit.
     pub backfilled_old_current_size: Option<crate::disk::OldCurrentSize>,
+    /// Persisted EC block size of a local version, projected from its erasure
+    /// layout for response headers. It is deliberately not part of
+    /// `user_defined`: every writer that turns `user_defined` back into stored
+    /// metadata would otherwise persist it. Read it through
+    /// [`ObjectInfo::effective_ec_block_size`].
+    pub ec_block_size: Option<usize>,
 }
 
 impl Default for ObjectInfo {
@@ -1700,6 +1919,7 @@ impl Default for ObjectInfo {
             checksum: None,
             multipart_completion_replayed: false,
             backfilled_old_current_size: None,
+            ec_block_size: None,
         }
     }
 }
@@ -1744,12 +1964,19 @@ impl Clone for ObjectInfo {
             checksum: self.checksum.clone(),
             multipart_completion_replayed: self.multipart_completion_replayed,
             backfilled_old_current_size: self.backfilled_old_current_size,
+            ec_block_size: self.ec_block_size,
             expires: self.expires,
         }
     }
 }
 
 impl ObjectInfo {
+    /// Return the persisted EC block size exposed by the response-side
+    /// projection.  Callers must not infer this value from request metadata.
+    pub fn effective_ec_block_size(&self) -> Option<usize> {
+        self.ec_block_size
+    }
+
     pub(crate) fn shard_integrity_write_mode(&self) -> ShardIntegrityWriteMode {
         // Any declaration requires protection. Malformed declarations remain
         // errors in the source reader and must never select the legacy path.
@@ -1976,8 +2203,20 @@ impl ObjectInfo {
             && self.transitioned_object.tier.is_empty()
     }
 
+    /// The plaintext size of an encrypted object, when it can be known without
+    /// decrypting: recorded in metadata, or implied by a stored layout this
+    /// build reads.
+    ///
+    /// # Errors
+    ///
+    /// When the recorded size is malformed, or the stored sizes cannot belong
+    /// to the layout the metadata names.
     pub fn encryption_original_size(&self) -> std::io::Result<Option<i64>> {
-        rustfs_utils::http::get_object_encryption_original_size(&self.user_defined)
+        if let Some(size) = rustfs_utils::http::get_object_encryption_original_size(&self.user_defined)? {
+            return Ok(Some(size));
+        }
+
+        super::readers::unrecorded_plaintext_size(self)
     }
 
     pub fn decrypted_size(&self) -> std::io::Result<i64> {
@@ -2063,9 +2302,10 @@ impl ObjectInfo {
 
         let inlined = fi.inline_data();
         let free_version = fi.tier_free_version();
+        let is_remote = fi.is_remote();
         let metadata = std::mem::take(&mut fi.metadata);
         let parts = std::mem::take(&mut fi.parts);
-        Self::from_file_info_parts(&fi, inlined, free_version, metadata, parts, bucket, object, version_id)
+        Self::from_file_info_parts(&fi, inlined, free_version, is_remote, metadata, parts, bucket, object, version_id)
     }
 
     pub(crate) fn from_file_info_with_version_id(
@@ -2078,6 +2318,7 @@ impl ObjectInfo {
             fi,
             fi.inline_data(),
             fi.tier_free_version(),
+            fi.is_remote(),
             fi.metadata.clone(),
             fi.parts.clone(),
             bucket,
@@ -2091,6 +2332,7 @@ impl ObjectInfo {
         fi: &FileInfo,
         inlined: bool,
         free_version: bool,
+        is_remote: bool,
         mut metadata: HashMap<String, String>,
         parts: Vec<ObjectPartInfo>,
         bucket: &str,
@@ -2166,6 +2408,13 @@ impl ObjectInfo {
         };
 
         clean_metadata(&mut metadata);
+        // The frame quantum is a storage-layout detail. Keep it in
+        // FileInfo for the reader, but never expose the internal marker as
+        // ordinary S3 metadata.
+        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX);
+        // Earlier metadata-only writes could persist the response projection.
+        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX);
+        let ec_block_size = (!fi.deleted && !is_remote && fi.erasure.block_size > 0).then_some(fi.erasure.block_size);
 
         let storage_class = Some(
             storageclass::effective_class(
@@ -2225,6 +2474,7 @@ impl ObjectInfo {
             version_purge_status_internal,
             version_purge_status,
             replication_decision,
+            ec_block_size,
             ..Default::default()
         }
     }
@@ -2570,6 +2820,12 @@ fn versions_after_marker(file_infos: &rustfs_filemeta::FileInfoVersions, marker:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Tests of code only one build variant compiles live in a module of their own.
+    #[cfg(feature = "m-compatible")]
+    mod m_compatible;
+    #[cfg(not(feature = "m-compatible"))]
+    mod native;
 
     #[test]
     fn replication_status_writeback_condition_remains_indirected() {
@@ -3093,6 +3349,25 @@ mod tests {
         assert_eq!(info.get_actual_size().unwrap(), 77);
     }
 
+    /// Metadata of an SSE object under MinIO's sealed object key, with nothing
+    /// that records a plaintext size.
+    fn minio_sealed_object_metadata(multipart: bool) -> Arc<HashMap<String, String>> {
+        let mut metadata = HashMap::from([
+            (
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_ALGORITHM_HEADER.to_string(),
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_SEAL_ALGORITHM.to_string(),
+            ),
+            (
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER.to_string(),
+                "sealed-object-key".to_string(),
+            ),
+        ]);
+        if multipart {
+            metadata.insert(rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_MULTIPART_HEADER.to_string(), String::new());
+        }
+        Arc::new(metadata)
+    }
+
     #[test]
     fn precondition_check_ignores_empty_etag_conditions() {
         let opts = ObjectOptions {
@@ -3137,6 +3412,60 @@ mod tests {
         let info = ObjectInfo::from_file_info_with_version_id(&fi, "bucket", "object", None);
 
         assert_eq!(info.version_id, None, "a normalized absent version must not be rewritten to nil");
+    }
+
+    #[test]
+    fn from_file_info_projects_persisted_ec_block_size_for_responses() {
+        let mut fi = FileInfo::new("bucket/object", 4, 2);
+        fi.size = 1;
+        fi.erasure.block_size = 64 * 1024;
+        rustfs_utils::http::metadata_compat::insert_str(
+            &mut fi.metadata,
+            crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX,
+            "1".into(),
+        );
+
+        let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
+
+        assert_eq!(info.effective_ec_block_size(), Some(64 * 1024));
+        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"] {
+            assert!(
+                !info.user_defined.contains_key(key),
+                "the projection must not enter metadata that writers persist: {key}"
+            );
+        }
+
+        fi.erasure.block_size = 131_072;
+        let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
+        assert_eq!(info.effective_ec_block_size(), Some(131_072));
+
+        fi.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_string();
+        let info = ObjectInfo::from_file_info(&fi, "bucket", "remote-object", false);
+        assert_eq!(info.effective_ec_block_size(), None);
+    }
+
+    #[test]
+    fn from_owned_file_info_preserves_restored_ec_block_size_projection() {
+        let mut fi = FileInfo::new("bucket/object", 4, 2);
+        fi.size = 1;
+        fi.erasure.block_size = 64 * 1024;
+        fi.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_string();
+        let restore = rustfs_filemeta::RestoreStatus {
+            is_restore_in_progress: Some(false),
+            restore_expiry_date: Some(OffsetDateTime::now_utc() + time::Duration::days(1)),
+        };
+        fi.metadata.insert(metadata_keys::RESTORE.to_string(), restore.to_string());
+        assert!(!fi.is_remote(), "the restored source has a local copy");
+
+        let borrowed = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
+        let owned = ObjectInfo::from_owned_file_info(fi, "bucket", "object", false);
+
+        assert_eq!(owned.effective_ec_block_size(), Some(64 * 1024));
+        assert_eq!(borrowed.effective_ec_block_size(), Some(64 * 1024));
+        assert_eq!(owned.user_defined, borrowed.user_defined);
+        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"] {
+            assert!(!owned.user_defined.contains_key(key), "{key}");
+        }
     }
 
     #[test]

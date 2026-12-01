@@ -25,7 +25,9 @@ use crate::{
     startup_preflight::{StartupServerPreflightError, bootstrap_external_prefix_compat, init_startup_server_preflight},
     startup_server::{StartupHttpServers, StartupListenContext, init_startup_http_servers, init_startup_listen_context},
     startup_services::init_startup_runtime_services,
-    startup_storage::{StartupStorageRuntime, init_startup_storage_foundation, init_startup_storage_runtime},
+    startup_storage::{
+        StartupEndpointDiscoveryTimeout, StartupStorageRuntime, init_startup_storage_foundation, init_startup_storage_runtime,
+    },
     storage_api::server::http::ServerContextSlot,
     storage_api::startup::storage::bootstrap_instance_ctx,
 };
@@ -55,8 +57,40 @@ const STARTUP_THREAD_NAME: &str = "rustfs-main";
 /// release build; 8 MiB keeps the budget Linux and macOS already had.
 const STARTUP_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+#[cfg(feature = "internode-transport")]
+use crate::storage_api::startup::storage::{
+    ExternalControlService, InstalledControlService, InstanceContext, InternodeDataTransport, PeerControlClient,
+};
+#[cfg(feature = "internode-transport")]
+use std::sync::Arc;
+
+#[cfg(feature = "internode-transport")]
+type BuildPeerTransport = Box<dyn FnOnce(Arc<InstanceContext>) -> Result<Arc<InstalledControlService>> + Send>;
+
+/// Runs the server with one instance-owned peer stream provider. The factory receives
+/// the node's authenticated control client after its topology has been initialized.
+/// Outbound selection uses the configured internode transport. The provider handles
+/// inbound controls until server shutdown, which waits for its workers by a deadline.
+#[cfg(feature = "internode-transport")]
+pub fn run_process_with_peer_transport<T>(build: impl FnOnce(PeerControlClient) -> Result<Arc<T>> + Send + 'static) -> ExitCode
+where
+    T: InternodeDataTransport + ExternalControlService + 'static,
+{
+    let install = Box::new(move |instance: Arc<InstanceContext>| {
+        let provider = build(PeerControlClient::new(&instance))?;
+        let control = InstalledControlService::new(provider.clone(), instance.clone())?;
+        instance.install_internode_data_transport(provider)?;
+        Ok(Arc::new(control))
+    });
+    run_on_startup_thread(move || run_process_on_current_thread(Some(install)))
+}
+
 pub fn run_process() -> ExitCode {
-    run_on_startup_thread(run_process_on_current_thread)
+    #[cfg(not(feature = "internode-transport"))]
+    let run = run_process_on_current_thread;
+    #[cfg(feature = "internode-transport")]
+    let run = || run_process_on_current_thread(None);
+    run_on_startup_thread(run)
 }
 
 /// Run `f` on a thread whose stack is [`STARTUP_THREAD_STACK_SIZE`] on every
@@ -74,10 +108,13 @@ fn run_on_startup_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'stat
     }
 }
 
-fn run_process_on_current_thread() -> ExitCode {
+fn run_process_on_current_thread(#[cfg(feature = "internode-transport")] build: Option<BuildPeerTransport>) -> ExitCode {
     // Building the process runtime is a startup fatal boundary.
     let (runtime, dial9_guard) = crate::server::build_tokio_runtime().expect("Failed to build Tokio runtime");
-    let result = runtime.block_on(async_main());
+    let result = runtime.block_on(async_main(
+        #[cfg(feature = "internode-transport")]
+        build,
+    ));
 
     // Preserve the existing trace flush/seal order before runtime teardown.
     // A disabled telemetry guard remains a no-op.
@@ -94,10 +131,25 @@ fn run_process_on_current_thread() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     };
-    drop(result);
-    // block_on has left its entered scope; the startup thread owns teardown.
-    drop(runtime);
+    shutdown_process_runtime(runtime, result);
     exit_code
+}
+
+fn shutdown_process_runtime(runtime: tokio::runtime::Runtime, result: Result<()>) {
+    let endpoint_discovery_timed_out = result
+        .as_ref()
+        .err()
+        .and_then(Error::get_ref)
+        .is_some_and(|source| source.is::<StartupEndpointDiscoveryTimeout>());
+    drop(result);
+
+    // The topology timed out before publishing disks or opening listeners. A
+    // system DNS call may still be running on the blocking pool after cancellation.
+    if endpoint_discovery_timed_out {
+        runtime.shutdown_background();
+    } else {
+        drop(runtime);
+    }
 }
 
 fn format_fatal_stderr_message(context: &str, error: impl std::fmt::Display) -> String {
@@ -109,7 +161,7 @@ fn emit_fatal_stderr(context: &str, error: impl std::fmt::Display) {
     eprintln!("{}", format_fatal_stderr_message(context, error));
 }
 
-async fn async_main() -> Result<()> {
+async fn async_main(#[cfg(feature = "internode-transport")] build: Option<BuildPeerTransport>) -> Result<()> {
     #[cfg(feature = "e2e-test-hooks")]
     if let Ok(nonce) = std::env::var("RUSTFS_E2E_STARTUP_CAS_PROBE") {
         let nonce = uuid::Uuid::parse_str(&nonce).map_err(Error::other)?;
@@ -151,6 +203,8 @@ async fn async_main() -> Result<()> {
             std::process::exit(1);
         }
     };
+
+    crate::startup_runtime_hooks::install_default_crypto_provider()?;
 
     // Execute subcommand, or prepare config for `server` subcommand
     let config = match command_result {
@@ -207,7 +261,13 @@ async fn async_main() -> Result<()> {
         Err(StartupServerPreflightError::Other(err)) => return Err(err),
     }
 
-    match run(*config).await {
+    match run(
+        *config,
+        #[cfg(feature = "internode-transport")]
+        build,
+    )
+    .await
+    {
         Ok(_) => Ok(()),
         Err(e) => {
             error!(
@@ -1712,7 +1772,7 @@ async fn execute_connect_profile(options: ConnectProfileOpts) -> Result<()> {
 fn hash_current_executable() -> Result<String> {
     use sha2::{Digest as _, Sha256};
 
-    const MAX_EXECUTABLE_BYTES: u64 = 2_147_483_648;
+    const MAX_EXECUTABLE_BYTES: u64 = 8_589_934_592;
     let path = std::env::current_exe().map_err(Error::other)?;
     let mut file = std::fs::File::open(path).map_err(Error::other)?;
     let metadata = file.metadata().map_err(Error::other)?;
@@ -1758,7 +1818,7 @@ fn enabled_build_features() -> Vec<String> {
         (cfg!(feature = "metrics-gpu"), "metrics-gpu"),
         (cfg!(feature = "offline-enrollment-e2e-root"), "offline-enrollment-e2e-root"),
         (cfg!(feature = "pyroscope"), "pyroscope"),
-        (cfg!(feature = "rio-v2"), "rio-v2"),
+        (cfg!(feature = "m-compatible"), "m-compatible"),
         (cfg!(feature = "sftp"), "sftp"),
         (cfg!(feature = "swift"), "swift"),
         (cfg!(feature = "tracing-chunk-debug"), "tracing-chunk-debug"),
@@ -1983,30 +2043,96 @@ fn print_license_report(report: &crate::connect::LicenseReport) -> Result<()> {
     Ok(())
 }
 
-#[instrument(skip(config))]
-async fn run(config: Config) -> Result<()> {
+#[instrument(skip_all)]
+async fn run(config: Config, #[cfg(feature = "internode-transport")] build: Option<BuildPeerTransport>) -> Result<()> {
     // Single-instance startup threads the process bootstrap context through
     // the storage path explicitly (Phase 5 follow-up, backlog#1052); a future
     // multi-instance server constructs its own context here instead.
     let instance_ctx = bootstrap_instance_ctx();
+    let listen = init_startup_listen_context(&config, &instance_ctx).await?;
+    let endpoint_pools = init_startup_storage_foundation(&listen.server_address, &config.volumes, &instance_ctx).await?;
+    #[cfg(not(feature = "internode-transport"))]
+    let server_ctx = ServerContextSlot::with_instance_context(instance_ctx.clone());
+    #[cfg(feature = "internode-transport")]
+    let mut peer_control = build.map(|install| install(instance_ctx.clone())).transpose()?;
+    #[cfg(feature = "internode-transport")]
+    let server_ctx = ServerContextSlot::with_peer_control(instance_ctx.clone(), peer_control.as_ref());
+    let result = run_server(
+        config,
+        listen,
+        endpoint_pools,
+        instance_ctx,
+        server_ctx,
+        #[cfg(feature = "internode-transport")]
+        &mut peer_control,
+    )
+    .await;
+    #[cfg(feature = "internode-transport")]
+    if let Some(control) = peer_control {
+        let shutdown = control.shutdown(Instant::now() + Duration::from_secs(10)).await;
+        return match (result, shutdown) {
+            (Err(run), Err(close)) => Err(Error::new(run.kind(), format!("{run}; peer transport shutdown: {close}"))),
+            (result, Ok(())) => result,
+            (Ok(()), Err(close)) => Err(close),
+        };
+    }
+    result
+}
+
+async fn run_server(
+    config: Config,
+    listen: StartupListenContext,
+    endpoint_pools: crate::storage_api::startup::storage::EndpointServerPools,
+    instance_ctx: std::sync::Arc<crate::storage_api::startup::storage::InstanceContext>,
+    server_ctx: std::sync::Arc<ServerContextSlot>,
+    #[cfg(feature = "internode-transport")] peer_control: &mut Option<Arc<InstalledControlService>>,
+) -> Result<()> {
     let StartupListenContext {
         readiness,
         server_addr,
         server_address,
-    } = init_startup_listen_context(&config, &instance_ctx).await?;
-
-    let endpoint_pools = init_startup_storage_foundation(&server_address, &config.volumes, &instance_ctx).await?;
-    let server_ctx = ServerContextSlot::with_instance_context(instance_ctx.clone());
+    } = listen;
     let StartupHttpServers {
         state_manager,
         s3_shutdown_tx,
         console_shutdown_tx,
     } = init_startup_http_servers(&config, readiness.clone(), server_ctx.clone()).await?;
 
+    // Register PoolReloadRuntime immediately after the HTTP/gRPC server binds so
+    // newly added pool nodes waiting in `pool_join_standby` can answer preflight
+    // probes (`PEER_OP_PROBE`) and join commits (`PEER_OP_COMMIT`) from the active cluster.
+    let storage_shutdown_token = CancellationToken::new();
+    let reload_slot = server_ctx.clone();
+    let reload_state_begin = state_manager.clone();
+    let reload_state_end = state_manager.clone();
+    crate::pool_reload::register_runtime(
+        reload_slot,
+        server_addr,
+        server_address.clone(),
+        config.volumes.clone(),
+        storage_shutdown_token.clone(),
+        crate::pool_reload::PoolReloadHooks {
+            on_reload_begin: Some(std::sync::Arc::new(move || {
+                reload_state_begin.notify_reloading();
+            })),
+            on_reload_end: Some(std::sync::Arc::new(move || {
+                reload_state_end.notify_reloaded();
+            })),
+        },
+    );
+
     let StartupStorageRuntime {
         store,
         shutdown_token: ctx,
-    } = init_startup_storage_runtime(server_addr, &endpoint_pools, readiness.clone(), instance_ctx).await?;
+    } = match init_startup_storage_runtime(server_addr, &endpoint_pools, readiness.clone(), instance_ctx, storage_shutdown_token)
+        .await
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            crate::pool_reload::unregister_runtime(&server_ctx);
+            return Err(err);
+        }
+    };
 
     #[cfg(feature = "e2e-test-hooks")]
     if let Ok(nonce) = std::env::var("RUSTFS_E2E_STARTUP_CAS_NONCE") {
@@ -2037,34 +2163,243 @@ async fn run(config: Config) -> Result<()> {
 
     let capacity_tasks = crate::capacity::capacity_integration::init_capacity_management_managed().await;
 
-    let service_runtime = init_startup_runtime_services(
+    #[cfg(all(test, unix))]
+    let catalog_worker_context = server_ctx.clone();
+    let service_runtime = match init_startup_runtime_services(
         &config,
         endpoint_pools,
         store.clone(),
         ctx.clone(),
         readiness.clone(),
         state_manager.clone(),
-        server_ctx,
+        server_ctx.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            crate::pool_reload::unregister_runtime(&server_ctx);
+            return Err(err);
+        }
+    };
 
-    run_startup_runtime_lifecycle(StartupRuntimeLifecycle {
-        server_address,
-        state_manager,
-        s3_shutdown_tx,
-        console_shutdown_tx,
-        capacity_tasks,
-        service_runtime,
-        store,
-        shutdown_token: ctx,
-        readiness,
-    })
+    #[cfg(all(test, unix))]
+    let _catalog_worker = catalog_worker::start_if_configured(store.clone(), catalog_worker_context, ctx.clone()).await?;
+
+    run_startup_runtime_lifecycle(
+        StartupRuntimeLifecycle {
+            server_address,
+            server_ctx,
+            state_manager,
+            s3_shutdown_tx,
+            console_shutdown_tx,
+            capacity_tasks,
+            service_runtime,
+            store,
+            shutdown_token: ctx,
+            readiness,
+        },
+        #[cfg(feature = "internode-transport")]
+        peer_control,
+    )
     .await
 }
+
+#[cfg(all(test, unix))]
+mod catalog_worker;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_worker_native_lifecycle() -> Result<()> {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Child, Command, Stdio};
+
+        const WORKER_TEST: &str = "startup_entrypoint::tests::catalog_worker_native_lifecycle";
+        const WORKER_ENV: [&str; 3] = [
+            "RUSTFS_CATALOG_WORKER_SOCKET",
+            "RUSTFS_CATALOG_WORKER_NODE_ID",
+            "RUSTFS_CATALOG_WORKER_NONCE",
+        ];
+        let configured = WORKER_ENV.iter().filter(|key| std::env::var_os(key).is_some()).count();
+        if configured != 0 {
+            if configured != WORKER_ENV.len() {
+                return Err(Error::other("catalog worker requires all three private control settings"));
+            }
+            return run_on_startup_thread(|| {
+                let (runtime, _dial9_guard) = crate::server::build_tokio_runtime().map_err(Error::other)?;
+                runtime.block_on(async {
+                    let compatibility = bootstrap_external_prefix_compat()?;
+                    let CommandResult::Server(config) = Opt::parse_command(vec!["rustfs".to_owned()]).map_err(Error::other)?
+                    else {
+                        return Err(Error::other("catalog worker requires a server configuration"));
+                    };
+                    init_startup_server_preflight(&config, &compatibility)
+                        .await
+                        .map_err(Error::other)?;
+                    run(
+                        *config,
+                        #[cfg(feature = "internode-transport")]
+                        None,
+                    )
+                    .await
+                })
+            });
+        }
+
+        struct OwnedChild(Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        fn call(socket: &std::path::Path, nonce: &str, action: serde_json::Value) -> Result<serde_json::Value> {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let mut stream = UnixStream::connect(socket)?;
+            stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+            serde_json::to_writer(
+                &mut stream,
+                &serde_json::json!({"version": 1, "nonce": nonce, "request_id": request_id, "action": action}),
+            )
+            .map_err(Error::other)?;
+            stream.write_all(b"\n")?;
+            let mut response = String::new();
+            std::io::BufReader::new(std::io::Read::take(stream, 16 * 1024 * 1024 + 1)).read_line(&mut response)?;
+            if response.len() > 16 * 1024 * 1024 || !response.ends_with('\n') {
+                return Err(Error::other("catalog worker response exceeded its bound or lacked a terminator"));
+            }
+            let response: serde_json::Value = serde_json::from_str(&response).map_err(Error::other)?;
+            assert_eq!(response["version"], 1);
+            assert_eq!(response["request_id"], request_id);
+            assert_eq!(response["node_id"], "self-test");
+            assert_eq!(response["status"], "ok", "worker response: {response}");
+            Ok(response)
+        }
+
+        let directory = tempfile::Builder::new().prefix("cw-").tempdir()?;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        let socket = directory.path().join("node.sock");
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let address = {
+            let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+            reservation.local_addr()?.to_string()
+        };
+        let volumes = (0..4)
+            .map(|index| {
+                let path = directory.path().join(format!("drive{index}"));
+                std::fs::create_dir(&path)?;
+                Ok(path.to_string_lossy().into_owned())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let log_path = directory.path().join("node.log");
+        let log = std::fs::File::create(&log_path)?;
+        let mut command = Command::new(std::env::current_exe()?);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("RUSTFS_") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .args(["--exact", WORKER_TEST, "--nocapture", "--test-threads=1"])
+            .env(WORKER_ENV[0], &socket)
+            .env(WORKER_ENV[1], "self-test")
+            .env(WORKER_ENV[2], &nonce)
+            .env("RUSTFS_VOLUMES", volumes.join(" "))
+            .env("RUSTFS_ADDRESS", &address)
+            .env("RUSTFS_ACCESS_KEY", format!("test{}", uuid::Uuid::new_v4().simple()))
+            .env("RUSTFS_SECRET_KEY", uuid::Uuid::new_v4().to_string())
+            .env("RUSTFS_CONSOLE_ENABLE", "false")
+            .env("RUSTFS_KMS_ENABLE", "false")
+            .env("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", "true")
+            .env("RUSTFS_TABLE_CATALOG_BACKING", "object")
+            .env("NO_PROXY", "127.0.0.1,localhost,::1")
+            .env("no_proxy", "127.0.0.1,localhost,::1")
+            .env("HTTP_PROXY", "")
+            .env("HTTPS_PROXY", "")
+            .env("http_proxy", "")
+            .env("https_proxy", "")
+            .env("ALL_PROXY", "")
+            .env("all_proxy", "")
+            .current_dir(directory.path())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        let mut child = OwnedChild(command.spawn()?);
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        while !socket.exists() {
+            if let Some(status) = child.0.try_wait()? {
+                return Err(Error::other(format!(
+                    "catalog worker exited before readiness: {status}; {}",
+                    std::fs::read_to_string(&log_path)?
+                )));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::other(format!(
+                    "catalog worker readiness timed out; {}",
+                    std::fs::read_to_string(&log_path)?
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let ping = call(&socket, &nonce, serde_json::json!({"op": "ping"}))?;
+        assert_eq!(ping["pid"], child.0.id());
+        assert_eq!(ping["result"]["store_context_matches"], true);
+        uuid::Uuid::parse_str(
+            ping["boot_id"]
+                .as_str()
+                .ok_or_else(|| Error::other("missing worker boot ID"))?,
+        )
+        .map_err(Error::other)?;
+        let created = call(
+            &socket,
+            &nonce,
+            serde_json::json!({"op":"create", "public_name":"native-catalog-test", "index_name":"index.v1", "dimension":3}),
+        )?;
+        let session = created["result"]["session_id"].clone();
+        let prepared = call(
+            &socket,
+            &nonce,
+            serde_json::json!({"op":"prepare", "session_id":session, "commit_id":uuid::Uuid::new_v4().to_string(), "idempotency_key":"native-successor"}),
+        )?;
+        let initial = call(&socket, &nonce, serde_json::json!({"op":"read", "session_id":session}))?;
+        assert_eq!(initial["result"]["manifest_version"], 1, "an unpublished candidate must remain invisible");
+        call(
+            &socket,
+            &nonce,
+            serde_json::json!({"op":"commit", "prepared_token":prepared["result"]["prepared_token"]}),
+        )?;
+        let current = call(&socket, &nonce, serde_json::json!({"op":"read", "session_id":session}))?;
+        assert_eq!(current["result"]["manifest_version"], 2);
+        assert_eq!(current["result"]["manifest"]["sha256"], prepared["result"]["candidate"]["sha256"]);
+        assert!(
+            current["result"]["manifest"]["sha256"]
+                .as_str()
+                .is_some_and(|digest| digest.len() == 64)
+        );
+        let signal = Command::new("kill").args(["-TERM", &child.0.id().to_string()]).status()?;
+        assert!(signal.success(), "signal the owned worker process");
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                assert!(status.success(), "worker shutdown: {status}; {}", std::fs::read_to_string(&log_path)?);
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::other("catalog worker did not complete shutdown"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
 
     #[test]
     fn fatal_stderr_message_uses_consistent_prefix_and_context() {
@@ -2104,6 +2439,38 @@ mod tests {
         for code in [ExitCode::SUCCESS, ExitCode::FAILURE] {
             assert_eq!(run_on_startup_thread(move || code), code);
         }
+    }
+
+    #[test]
+    fn endpoint_discovery_timeout_does_not_wait_for_a_blocking_resolver() {
+        std::thread::scope(|scope| {
+            let (started, wait_for_start) = std::sync::mpsc::channel();
+            let (release, wait_for_release) = std::sync::mpsc::channel::<()>();
+            let (stopped, wait_for_stop) = std::sync::mpsc::channel();
+            let (completed, wait_for_completion) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("create owned startup runtime");
+                runtime.spawn_blocking(move || {
+                    started.send(()).expect("report resolver start");
+                    let _ = wait_for_release.recv();
+                    completed.send(()).expect("report resolver completion");
+                });
+                wait_for_start.recv_timeout(Duration::from_secs(5)).expect("resolver started");
+                let err = Error::new(std::io::ErrorKind::TimedOut, "startup DNS deadline elapsed");
+                shutdown_process_runtime(runtime, Err(Error::other(StartupEndpointDiscoveryTimeout(err))));
+                let _ = stopped.send(());
+            });
+
+            let before_release = wait_for_stop.recv_timeout(Duration::from_secs(5));
+            drop(release);
+            wait_for_completion
+                .recv_timeout(Duration::from_secs(5))
+                .expect("resolver completed");
+            before_release.expect("startup shutdown must return while the resolver is still blocked");
+        });
     }
 
     #[test]

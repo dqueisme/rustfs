@@ -12,14 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::object::{
-    next_table_catalog_update_time, table_warehouse_index_state_ready, validate_table_warehouse_index_entry_object,
-};
+use super::object::{next_table_catalog_update_time, validate_commit_idempotency_entry_object, validate_commit_log_entry_object};
 use super::*;
 
-pub(super) struct TableBucketDisablement {
-    pub(super) entry: TableBucketEntry,
+pub(in crate::table_catalog) struct TableBucketDisablement {
+    pub(in crate::table_catalog) entry: TableBucketEntry,
     guards: Vec<TableCatalogLockGuard>,
+}
+
+impl TableBucketDisablement {
+    pub(in crate::table_catalog) fn extend_mutation_fence(&self, fence: &mut TableCatalogObjectMutationFence) {
+        fence
+            .signals
+            .extend(self.guards.iter().filter_map(TableCatalogLockGuard::lock_lost_signal));
+    }
 }
 
 /// An in-memory, fenced cleanup plan. No mutation occurs until every object has
@@ -32,6 +38,20 @@ pub(crate) struct EmptyTableBucketCleanup {
 }
 
 impl EmptyTableBucketCleanup {
+    pub(in crate::table_catalog) fn from_validated_references(
+        disablement: TableBucketDisablement,
+        metadata: Vec<(String, String)>,
+        indexes: Vec<(String, String)>,
+        fence: TableCatalogObjectMutationFence,
+    ) -> Self {
+        Self {
+            disablement,
+            metadata,
+            indexes,
+            fence,
+        }
+    }
+
     pub(crate) fn metadata_objects(&self) -> impl Iterator<Item = &str> {
         self.metadata.iter().map(|(key, _)| key.as_str())
     }
@@ -45,12 +65,67 @@ impl EmptyTableBucketCleanup {
     }
 }
 
-fn cleanup_conflict(message: impl Into<String>) -> TableCatalogStoreError {
+pub(in crate::table_catalog) fn cleanup_conflict(message: impl Into<String>) -> TableCatalogStoreError {
     TableCatalogStoreError::Conflict(message.into())
 }
 
+impl TableCatalogCleanupObject {
+    pub(in crate::table_catalog) fn ensure_unversioned_catalog_record(&self) -> TableCatalogStoreResult<()> {
+        if self.delete_marker || self.version_id.as_deref().is_some_and(|v| !v.is_empty() && v != "null") {
+            return Err(cleanup_conflict("catalog contains versioned or deleted records"));
+        }
+        Ok(())
+    }
+}
+
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    pub(super) async fn begin_table_bucket_disablement(
+    pub(in crate::table_catalog) async fn commit_history_cleanup_etag(
+        &self,
+        bucket: &str,
+        key: &str,
+        idempotency: bool,
+    ) -> TableCatalogStoreResult<String> {
+        let value = self
+            .backend
+            .read_object_limited(self.catalog_bucket(), key, TABLE_METADATA_JSON_MAX_SIZE)
+            .await?
+            .ok_or_else(|| cleanup_conflict("commit history changed during cleanup"))?;
+        let record: CommitLogEntry = serde_json::from_slice(&value.data)
+            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid commit history: {err}")))?;
+        if record.table_id.is_empty() || record.commit_id.is_empty() {
+            return Err(cleanup_conflict("commit history has no table or commit identity"));
+        }
+        if idempotency {
+            validate_commit_idempotency_entry_object(&self.paths, key, bucket, &record.table_id, &record)?;
+        } else {
+            validate_commit_log_entry_object(&self.paths, key, bucket, &record.table_id, &record)?;
+        }
+        value.etag.ok_or_else(|| cleanup_conflict("commit history has no ETag"))
+    }
+
+    pub(super) async fn prepare_dropped_table_commit_cleanup(
+        &self,
+        entry: &TableEntry,
+    ) -> TableCatalogStoreResult<Vec<(String, String)>> {
+        let bucket = &entry.table_bucket;
+        let mut records = Vec::new();
+        for (prefix, idempotency) in [
+            (self.paths.commit_log_entries_prefix(bucket, &entry.table_id), false),
+            (self.paths.commit_idempotency_entries_prefix(bucket, &entry.table_id), true),
+        ] {
+            for object in self.backend.list_objects_for_cleanup(self.catalog_bucket(), &prefix).await? {
+                object.ensure_unversioned_catalog_record()?;
+                if !object.key.starts_with(&prefix) {
+                    return Err(cleanup_conflict("commit history listing returned a different table"));
+                }
+                let etag = self.commit_history_cleanup_etag(bucket, &object.key, idempotency).await?;
+                records.push((object.key, etag));
+            }
+        }
+        Ok(records)
+    }
+
+    pub(in crate::table_catalog) async fn begin_table_bucket_disablement(
         &self,
         mut entry: TableBucketEntry,
         publication: Option<&dyn TableCommitPublication>,
@@ -99,134 +174,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         .await
     }
 
-    async fn prepare_empty_table_bucket_cleanup(
-        &self,
-        entry: TableBucketEntry,
-        publication: &impl TableCatalogObjectBackend,
-    ) -> TableCatalogStoreResult<EmptyTableBucketCleanup> {
-        if !publication.holds_table_bucket(&entry.table_bucket) {
-            return Err(cleanup_conflict("empty table bucket cleanup requires a publication fence"));
-        }
-        let disablement = self.begin_table_bucket_disablement(entry, Some(publication)).await?;
-        let bucket = &disablement.entry.table_bucket;
-        let mut fence = publication
-            .object_mutation_fence()
-            .ok_or_else(|| cleanup_conflict("cleanup requires storage fencing"))?;
-        fence
-            .signals
-            .extend(disablement.guards.iter().filter_map(TableCatalogLockGuard::lock_lost_signal));
-        fence.ensure_held()?;
-
-        let catalog_objects = self
-            .backend
-            .list_objects_for_cleanup(self.catalog_bucket(), &self.paths.table_bucket_root_prefix(bucket))
-            .await?;
-        let bucket_path = self.paths.table_bucket_entry_path(bucket);
-        let index_state_path = self.paths.warehouse_index_state_path(bucket);
-        let index_prefix = self.paths.warehouse_index_entries_prefix(bucket);
-        let directory_prefix = self.paths.table_directory_prefix(bucket);
-        let mut indexes = Vec::new();
-        for object in catalog_objects {
-            if object.delete_marker
-                || object
-                    .version_id
-                    .as_deref()
-                    .is_some_and(|version| !version.is_empty() && version != "null")
-            {
-                return Err(cleanup_conflict("catalog contains versioned or deleted records"));
-            }
-            if object.key == bucket_path {
-                continue;
-            }
-            let etag = if object.key == index_state_path {
-                let (state, etag) = self
-                    .read_entry::<TableWarehouseIndexStateEntry>(self.catalog_bucket(), &object.key)
-                    .await?
-                    .ok_or_else(|| cleanup_conflict("warehouse index state changed during cleanup"))?;
-                table_warehouse_index_state_ready(&state, bucket)?;
-                if !matches!(state.state, TableCatalogEntryState::Active | TableCatalogEntryState::Deleted) {
-                    return Err(cleanup_conflict("warehouse index has an operation in progress"));
-                }
-                etag
-            } else if object.key.starts_with(&index_prefix) {
-                let (index, etag) = self
-                    .read_entry::<TableWarehouseIndexEntry>(self.catalog_bucket(), &object.key)
-                    .await?
-                    .ok_or_else(|| cleanup_conflict("warehouse index changed during cleanup"))?;
-                validate_table_warehouse_index_entry_object(&self.paths, &object.key, &index)?;
-                if index.table_bucket != *bucket || index.state != TableCatalogEntryState::Deleted {
-                    return Err(cleanup_conflict("table bucket contains an active warehouse index"));
-                }
-                Namespace::parse(&index.namespace).map_err(|err| cleanup_conflict(err.to_string()))?;
-                IdentifierSegment::parse(index.table.clone()).map_err(|err| cleanup_conflict(err.to_string()))?;
-                if Uuid::parse_str(&index.table_id).ok().filter(|id| !id.is_nil()).is_none() {
-                    return Err(cleanup_conflict("warehouse index table identity is invalid"));
-                }
-                let expected = format!("tables/{}/", index.table_id);
-                if index.warehouse_object_prefix != expected {
-                    return Err(cleanup_conflict("cleanup requires the default table warehouse location"));
-                }
-                etag
-            } else if object.key.starts_with(&directory_prefix) {
-                // Registration/rename share the held bucket publication fence.
-                // Remove only the exact immutable candidate of a vanished entry.
-                let (target, etag) = self.directory_candidate_target(bucket, &object.key).await?;
-                if self.backend.object_exists(self.catalog_bucket(), &target).await? {
-                    return Err(cleanup_conflict("table directory candidate references a retained table entry"));
-                }
-                etag
-            } else if self
-                .paths
-                .historical_table_maintenance_path(bucket, &object.key)
-                .is_some_and(|(_, suffix)| suffix == MAINTENANCE_CONFIG_FILE)
-            {
-                // The complete fenced inventory rejects every table entry and maintenance job
-                // before any deletion. Old configs can outlive even their warehouse index.
-                let value = self
-                    .backend
-                    .read_object_limited(self.catalog_bucket(), &object.key, TABLE_CATALOG_BACKUP_MAX_MAINTENANCE_OBJECT_SIZE)
-                    .await?
-                    .ok_or_else(|| cleanup_conflict("table maintenance config changed during cleanup"))?;
-                let config = serde_json::from_slice(&value.data)
-                    .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid table maintenance config: {err}")))?;
-                validate_table_maintenance_config(&config)?;
-                value.etag
-            } else {
-                return Err(cleanup_conflict("table bucket contains namespaces or retained catalog resources"));
-            };
-            let etag = etag.ok_or_else(|| cleanup_conflict("catalog cleanup object has no etag"))?;
-            indexes.push((object.key, etag));
-        }
-        self.backend.ensure_no_multipart_uploads(bucket).await?;
-        let mut metadata = Vec::new();
-        for object in self.backend.list_objects_for_cleanup(bucket, "").await? {
-            if object.delete_marker
-                || object
-                    .version_id
-                    .as_deref()
-                    .is_some_and(|version| !version.is_empty() && version != "null")
-            {
-                return Err(cleanup_conflict("table bucket contains object versions or delete markers"));
-            }
-            let value = publication
-                .read_object_limited(bucket, &object.key, TABLE_METADATA_JSON_MAX_SIZE)
-                .await?
-                .ok_or_else(|| cleanup_conflict("metadata object changed during cleanup"))?;
-            crate::table_catalog::cleanup_metadata::validate_empty_table_cleanup_metadata(bucket, &object.key, &value.data)?;
-            let etag = value
-                .etag
-                .ok_or_else(|| cleanup_conflict("metadata cleanup object has no etag"))?;
-            metadata.push((object.key, etag));
-        }
-        fence.ensure_held()?;
-        Ok(EmptyTableBucketCleanup {
-            disablement,
-            metadata,
-            indexes,
-            fence,
-        })
-    }
-
     async fn execute_empty_table_bucket_cleanup(
         &self,
         cleanup: &mut EmptyTableBucketCleanup,
@@ -257,15 +204,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
 }
 
 impl<B: TableCatalogObjectBackend> ConfiguredTableCatalogStore<B> {
-    pub(crate) async fn prepare_empty_table_bucket_cleanup(
-        &self,
-        entry: TableBucketEntry,
-        publication: &impl TableCatalogObjectBackend,
-    ) -> TableCatalogStoreResult<EmptyTableBucketCleanup> {
-        let Self::ObjectBacked(store) = self;
-        store.prepare_empty_table_bucket_cleanup(entry, publication).await
-    }
-
     pub(crate) async fn execute_empty_table_bucket_cleanup(
         &self,
         cleanup: &mut EmptyTableBucketCleanup,

@@ -26,9 +26,7 @@ pub(crate) fn EndpointServerPools(
 
 /// Streaming body types the request-body adapters implement against.
 pub(crate) mod request_body {
-    pub(crate) use s3s::StdError;
-    pub(crate) use s3s::dto::StreamingBlob;
-    pub(crate) use s3s::stream::{ByteStream, DynByteStream, RemainingLength};
+    pub(crate) use rustfs_s3_types::StdError;
 }
 
 #[cfg(feature = "diagnostic-read-version-caller")]
@@ -42,50 +40,12 @@ pub(crate) mod diagnostic {
     };
 }
 
-/// S3 wire types for app-layer modules, funneled here so new files stay off
-/// the direct s3s surface (s3s footprint ratchet, `scripts/check_s3s_footprint.sh`).
-pub(crate) mod s3 {
-    #[cfg(test)]
-    pub(crate) use rustfs_gateway_types::dto::Status;
-    #[cfg(test)]
-    pub(crate) use rustfs_gateway_types::persistence::{
-        PersistedOptionalReplicationStatus, PersistedReplicationConfiguration, PersistedReplicationDestination,
-        PersistedReplicationFilter, PersistedReplicationRule, PersistedReplicationTag,
-    };
-    #[cfg(test)]
-    pub(crate) use s3s::access::S3Access;
-    #[cfg(test)]
-    pub(crate) use s3s::auth::{Credentials, SimpleAuth};
-    #[cfg(test)]
-    pub(crate) use s3s::config::{S3Config, StaticConfigProvider};
-    pub(crate) use s3s::dto;
-    #[cfg(test)]
-    pub(crate) use s3s::dto::{
-        BucketLocationConstraint, CreateBucketConfiguration, CreateBucketInput, CreateMultipartUploadInput, DeleteObjectInput,
-        ObjectLockLegalHold, ObjectLockLegalHoldStatus, ObjectLockRetention, Tag, Tagging,
-    };
-    #[cfg(test)]
-    pub(crate) use s3s::dto::{GetObjectInput, HeadObjectInput, ListObjectsV2Input, ListObjectsV2Output};
-    #[cfg(test)]
-    pub(crate) use s3s::dto::{GetObjectOutput, HeadObjectOutput, PutObjectInput, PutObjectOutput};
-    #[cfg(test)]
-    pub(crate) use s3s::dto::{ListObjectsInput, StreamingBlob, UploadPartInput, UploadPartOutput};
-    #[cfg(test)]
-    pub(crate) use s3s::service::{S3Service, S3ServiceBuilder};
-    #[cfg(test)]
-    pub(crate) use s3s::stream::upload_stream::{UploadStream, UploadStreamError};
-    #[cfg(test)]
-    pub(crate) use s3s::xml;
-    #[cfg(test)]
-    pub(crate) use s3s::xml::{Serialize as XmlSerialize, Serializer as XmlSerializer};
-    #[cfg(test)]
-    pub(crate) use s3s::{Body, BodySizeLimitExceeded, S3, S3Response};
-    pub(crate) use s3s::{S3Error, S3ErrorCode, S3Request, S3Result, TrailingHeaders};
-}
-
 pub(crate) mod admin {
-    pub(crate) async fn get_server_info(get_pools: bool) -> rustfs_madmin::InfoMessage {
-        crate::storage::storage_api::ecstore_admin::get_server_info(get_pools).await
+    pub(crate) async fn get_server_info(
+        get_pools: bool,
+        include_inventory: bool,
+    ) -> (rustfs_madmin::InfoMessage, Option<rustfs_madmin::ClusterInventory>) {
+        crate::storage::storage_api::ecstore_admin::get_server_info_with_inventory(get_pools, include_inventory).await
     }
 }
 
@@ -118,22 +78,30 @@ pub(crate) mod data_usage {
 
     pub(crate) use crate::storage::storage_api::ecstore_data_usage::quota_object_size;
 
+    #[cfg(test)]
     pub(crate) async fn apply_bucket_usage_memory_overlay(data_usage_info: &mut rustfs_data_usage::DataUsageInfo) {
         crate::storage::storage_api::ecstore_data_usage::apply_bucket_usage_memory_overlay(data_usage_info).await;
     }
 
-    pub(crate) async fn load_admin_data_usage_from_backend_cached(
+    pub(crate) async fn load_admin_data_usage_with_memory_overlay(
         store: Arc<crate::storage::storage_api::ECStore>,
     ) -> Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError> {
-        crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_from_backend_cached(store).await
+        crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_with_memory_overlay(store).await
     }
 
-    pub(crate) async fn load_bucket_usage_from_backend_cached(
+    pub(crate) use crate::storage::storage_api::ecstore_data_usage::{BucketUsagePendingReason, BucketUsageStatus};
+
+    pub(crate) async fn load_bucket_usage_certification_from_backend_cached(
         store: Arc<crate::storage::storage_api::ECStore>,
         bucket: &str,
         incarnation: uuid::Uuid,
-    ) -> Result<Option<u64>, crate::storage::storage_api::StorageError> {
-        crate::storage::storage_api::ecstore_data_usage::load_bucket_usage_from_backend_cached(store, bucket, incarnation).await
+    ) -> Result<BucketUsageStatus, crate::storage::storage_api::StorageError> {
+        crate::storage::storage_api::ecstore_data_usage::load_bucket_usage_certification_from_backend_cached(
+            store,
+            bucket,
+            incarnation,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -240,11 +208,11 @@ pub(crate) mod runtime {
         crate::storage::storage_api::get_global_lock_client()
     }
 
-    pub(crate) fn get_global_lock_clients() -> Option<&'static HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>> {
+    pub(crate) fn get_global_lock_clients() -> Option<Arc<HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>>> {
         crate::storage::storage_api::get_global_lock_clients()
     }
 
-    pub(crate) fn get_global_region() -> Option<s3s::region::Region> {
+    pub(crate) fn get_global_region() -> Option<rustfs_s3_types::Region> {
         crate::storage::storage_api::get_global_region()
     }
 
@@ -320,23 +288,35 @@ pub(crate) mod runtime_sources {
 
 pub(crate) mod access {
     #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::access_consumer::PostObjectRequestMarker;
     pub(crate) use crate::storage::storage_api::access_consumer::ReqInfo;
+    pub(crate) use crate::storage::storage_api::access_consumer::requested_bucket_force_delete;
     pub(crate) use crate::storage::storage_api::access_consumer::{
-        PostObjectRequestMarker, TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess, TableDataPlaneListCursorPosition,
+        AuthorizationRequest, CopySourceObject, RequestedObjectLegalHold, RequestedObjectLockRetention,
+        TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess, TableDataPlaneListCursorPosition,
         TableDataPlanePublicationGuards, apply_bucket_generation_guard, apply_copy_source_bucket_generation_guard,
-        authorize_copy_object_tags, authorize_request, bucket_config_mutation_incarnation, delete_object_authorize_action,
-        has_bypass_governance_header, load_bucket_generation_from_store, log_list_buckets_iam_implicit_deny, odm_read_generation,
-        prepare_list_buckets_iam_authorization, prepare_odm_read_generation, recursive_force_delete_has_authenticated_caller,
-        replication_proxy_allowed, replication_request_authorized, req_info_mut, req_info_ref,
-        retained_table_data_plane_publication_guards, set_requested_object_lock_retain_until,
+        authorize_copy_object_tags, authorize_missing_object_disclosure, authorize_request, bucket_config_mutation_incarnation,
+        delete_object_authorize_action, has_bypass_governance_header, load_bucket_generation_from_store,
+        log_list_buckets_iam_implicit_deny, odm_read_generation, prepare_list_buckets_iam_authorization,
+        prepare_odm_read_generation, recursive_force_delete_has_authenticated_caller, replication_request_authorized,
+        req_info_mut, req_info_ref, retained_table_data_plane_publication_guards, set_requested_object_lock_retain_until,
+        versioned_read_action, versioned_tagging_action,
     };
 }
 
 pub(crate) mod bucket {
-    use crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::{
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::{
         RestoreOutputLocation, RestoreRequest, RestoreS3Location, RestoreTag, RestoreTagging,
     };
     use std::sync::Arc;
+
+    pub(crate) mod etag {
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::etag::bucket_uses_xxh3_etag;
+    }
+
+    pub(crate) mod lockless_cache {
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::lockless_cache::is_lockless_cache_bucket;
+    }
 
     pub(crate) trait ObjectLockConfigExt {
         fn enabled(&self) -> bool;
@@ -372,113 +352,6 @@ pub(crate) mod bucket {
         crate::storage::storage_api::ecstore_bucket::lifecycle::lifecycle::Lifecycle::predict_expiration(lifecycle, obj).await
     }
 
-    // Remove this conversion when RestoreObject receives Gateway inputs.
-    pub(crate) fn restore_request_from_wire(request: s3s::dto::RestoreRequest) -> RestoreRequest {
-        use rustfs_gateway_types::dto;
-
-        RestoreRequest {
-            days: request.days,
-            description: request.description,
-            glacier_job_parameters: request.glacier_job_parameters.map(|parameters| dto::GlacierJobParameters {
-                tier: dto::Tier::custom(parameters.tier.as_str().to_owned()),
-            }),
-            output_location: request.output_location.map(|output| RestoreOutputLocation {
-                s3: output.s3.map(|location| RestoreS3Location {
-                    access_control_list: location.access_control_list.map(|grants| {
-                        grants
-                            .into_iter()
-                            .map(|grant| dto::Grant {
-                                grantee: grant.grantee.map(|grantee| dto::Grantee {
-                                    display_name: grantee.display_name,
-                                    email_address: grantee.email_address,
-                                    id: grantee.id,
-                                    r#type: Some(dto::Type::custom(grantee.type_.as_str().to_owned())),
-                                    uri: grantee.uri,
-                                }),
-                                permission: grant
-                                    .permission
-                                    .map(|value| dto::Permission::custom(value.as_str().to_owned())),
-                            })
-                            .collect()
-                    }),
-                    bucket_name: location.bucket_name,
-                    canned_acl: location
-                        .canned_acl
-                        .map(|value| dto::CannedAcl::custom(value.as_str().to_owned())),
-                    encryption: location.encryption.map(|encryption| dto::Encryption {
-                        encryption_type: dto::EncryptionType::custom(encryption.encryption_type.as_str().to_owned()),
-                        kms_context: encryption.kms_context,
-                        kms_key_id: encryption.kms_key_id,
-                    }),
-                    prefix: location.prefix,
-                    storage_class: location
-                        .storage_class
-                        .map(|value| dto::StorageClass::custom(value.as_str().to_owned())),
-                    tagging: location.tagging.map(|tagging| RestoreTagging {
-                        tag_set: tagging
-                            .tag_set
-                            .into_iter()
-                            .map(|tag| RestoreTag {
-                                key: tag.key,
-                                value: tag.value,
-                            })
-                            .collect(),
-                    }),
-                    user_metadata: location.user_metadata.map(|metadata| {
-                        metadata
-                            .into_iter()
-                            .map(|entry| dto::MetadataEntry {
-                                name: entry.name,
-                                value: entry.value,
-                            })
-                            .collect()
-                    }),
-                }),
-            }),
-            select_parameters: request.select_parameters.map(|parameters| dto::SelectParameters {
-                expression: parameters.expression,
-                expression_type: dto::ExpressionType::custom(parameters.expression_type.as_str().to_owned()),
-                input_serialization: dto::InputSerialization {
-                    csv: parameters.input_serialization.csv.map(|csv| dto::CsvInput {
-                        allow_quoted_record_delimiter: csv.allow_quoted_record_delimiter,
-                        comments: csv.comments,
-                        field_delimiter: csv.field_delimiter,
-                        file_header_info: csv
-                            .file_header_info
-                            .map(|value| dto::FileHeaderInfo::custom(value.as_str().to_owned())),
-                        quote_character: csv.quote_character,
-                        quote_escape_character: csv.quote_escape_character,
-                        record_delimiter: csv.record_delimiter,
-                    }),
-                    compression_type: parameters
-                        .input_serialization
-                        .compression_type
-                        .map(|value| dto::CompressionType::custom(value.as_str().to_owned())),
-                    json: parameters.input_serialization.json.map(|json| dto::JsonInput {
-                        r#type: json.type_.map(|value| dto::Type::custom(value.as_str().to_owned())),
-                    }),
-                    parquet: parameters.input_serialization.parquet.map(|_| dto::ParquetInput {}),
-                },
-                output_serialization: dto::OutputSerialization {
-                    csv: parameters.output_serialization.csv.map(|csv| dto::CsvOutput {
-                        field_delimiter: csv.field_delimiter,
-                        quote_character: csv.quote_character,
-                        quote_escape_character: csv.quote_escape_character,
-                        quote_fields: csv
-                            .quote_fields
-                            .map(|value| dto::QuoteFields::custom(value.as_str().to_owned())),
-                        record_delimiter: csv.record_delimiter,
-                    }),
-                    json: parameters.output_serialization.json.map(|json| dto::JsonOutput {
-                        record_delimiter: json.record_delimiter,
-                    }),
-                },
-            }),
-            tier: request.tier.map(|value| dto::Tier::custom(value.as_str().to_owned())),
-            type_: request.type_.map(|value| value.as_str().to_owned()),
-        }
-    }
-
     pub(crate) fn validate_restore_request(
         request: &RestoreRequest,
         api: Arc<crate::storage::storage_api::ECStore>,
@@ -490,90 +363,89 @@ pub(crate) mod bucket {
 
     #[cfg(test)]
     mod restore_conversion_tests {
-        use super::restore_request_from_wire;
+        use super::{RestoreOutputLocation, RestoreRequest, RestoreS3Location, RestoreTag, RestoreTagging};
         use rustfs_gateway_types::dto;
-        use s3s::dto as legacy;
 
         #[test]
         fn restore_request_conversion_preserves_legacy_output_values() {
-            let request = legacy::RestoreRequest {
-                type_: Some(legacy::RestoreRequestType::from_static("SELECT")),
-                select_parameters: Some(legacy::SelectParameters {
+            let converted = RestoreRequest {
+                type_: Some("SELECT".to_owned()),
+                select_parameters: Some(dto::SelectParameters {
                     expression: "SELECT _1 FROM S3Object".to_owned(),
-                    expression_type: legacy::ExpressionType::from("future/expression".to_owned()),
-                    input_serialization: legacy::InputSerialization {
-                        csv: Some(legacy::CSVInput {
+                    expression_type: dto::ExpressionType::custom("future/expression"),
+                    input_serialization: dto::InputSerialization {
+                        csv: Some(dto::CsvInput {
                             allow_quoted_record_delimiter: Some(true),
                             comments: Some("comment".to_owned()),
                             field_delimiter: Some("|".to_owned()),
-                            file_header_info: Some(legacy::FileHeaderInfo::from("future/header".to_owned())),
+                            file_header_info: Some(dto::FileHeaderInfo::custom("future/header")),
                             quote_character: Some("'".to_owned()),
                             quote_escape_character: Some("\\".to_owned()),
                             record_delimiter: Some("\r\n".to_owned()),
                         }),
-                        compression_type: Some(legacy::CompressionType::from("future/compression".to_owned())),
-                        parquet: Some(legacy::ParquetInput {}),
-                        ..Default::default()
+                        compression_type: Some(dto::CompressionType::custom("future/compression")),
+                        json: None,
+                        parquet: Some(dto::ParquetInput {}),
                     },
-                    output_serialization: legacy::OutputSerialization {
-                        csv: Some(legacy::CSVOutput {
+                    output_serialization: dto::OutputSerialization {
+                        csv: Some(dto::CsvOutput {
                             field_delimiter: Some(";".to_owned()),
                             quote_character: Some("\"".to_owned()),
                             quote_escape_character: Some("\\".to_owned()),
-                            quote_fields: Some(legacy::QuoteFields::from("future/quote-fields".to_owned())),
+                            quote_fields: Some(dto::QuoteFields::custom("future/quote-fields")),
                             record_delimiter: Some("\n".to_owned()),
                         }),
-                        ..Default::default()
+                        json: None,
                     },
                 }),
-                output_location: Some(legacy::OutputLocation {
-                    s3: Some(legacy::S3Location {
-                        access_control_list: Some(vec![legacy::Grant {
-                            grantee: Some(legacy::Grantee {
+                output_location: Some(RestoreOutputLocation {
+                    s3: Some(RestoreS3Location {
+                        access_control_list: Some(vec![dto::Grant {
+                            grantee: Some(dto::Grantee {
                                 display_name: Some("Display Name".to_owned()),
                                 email_address: Some("user@example.com".to_owned()),
                                 id: Some("grantee-id".to_owned()),
-                                type_: legacy::Type::from("future/grantee".to_owned()),
+                                r#type: Some(dto::Type::custom("future/grantee")),
                                 uri: Some("urn:example:grantee".to_owned()),
                             }),
-                            permission: Some(legacy::Permission::from("future/permission".to_owned())),
+                            permission: Some(dto::Permission::custom("future/permission")),
                         }]),
                         bucket_name: "a/b".to_owned(),
-                        canned_acl: Some(legacy::ObjectCannedACL::from("future/canned-acl".to_owned())),
-                        encryption: Some(legacy::Encryption {
-                            encryption_type: legacy::ServerSideEncryption::from("future/encryption".to_owned()),
+                        canned_acl: Some(dto::CannedAcl::custom("future/canned-acl")),
+                        encryption: Some(dto::Encryption {
+                            encryption_type: dto::EncryptionType::custom("future/encryption"),
                             kms_context: Some("kms-context".to_owned()),
                             kms_key_id: Some("kms-key-id".to_owned()),
                         }),
                         prefix: String::new(),
-                        storage_class: Some(legacy::StorageClass::from("future/storage-class".to_owned())),
-                        tagging: Some(legacy::Tagging {
+                        storage_class: Some(dto::StorageClass::custom("future/storage-class")),
+                        tagging: Some(RestoreTagging {
                             tag_set: vec![
-                                legacy::Tag { key: None, value: None },
-                                legacy::Tag {
+                                RestoreTag { key: None, value: None },
+                                RestoreTag {
                                     key: None,
                                     value: Some("value".to_owned()),
                                 },
-                                legacy::Tag {
+                                RestoreTag {
                                     key: Some(String::new()),
                                     value: None,
                                 },
-                                legacy::Tag {
+                                RestoreTag {
                                     key: Some("key".to_owned()),
                                     value: Some(String::new()),
                                 },
-                                legacy::Tag {
+                                RestoreTag {
                                     key: Some("key".to_owned()),
                                     value: Some(String::new()),
                                 },
                             ],
                         }),
                         user_metadata: Some(vec![
-                            legacy::MetadataEntry {
+                            dto::MetadataEntry {
                                 name: None,
                                 value: Some("value".to_owned()),
                             },
-                            legacy::MetadataEntry {
+                            dto::MetadataEntry {
                                 name: Some(String::new()),
                                 value: None,
                             },
@@ -583,7 +455,6 @@ pub(crate) mod bucket {
                 ..Default::default()
             };
 
-            let converted = restore_request_from_wire(request);
             assert_eq!(converted.type_.as_deref(), Some("SELECT"));
 
             let select = converted.select_parameters.expect("select parameters should be preserved");
@@ -698,48 +569,64 @@ pub(crate) mod bucket {
                 (Some("future/Value"), Some(i32::MAX)),
                 (Some("\0"), Some(-1)),
             ] {
-                let request = legacy::RestoreRequest {
+                let converted = RestoreRequest {
                     days,
                     description: raw.map(|_| String::new()),
-                    type_: raw.map(|value| legacy::RestoreRequestType::from(value.to_owned())),
-                    tier: raw.map(|value| legacy::Tier::from(value.to_owned())),
-                    glacier_job_parameters: raw.map(|value| legacy::GlacierJobParameters {
-                        tier: legacy::Tier::from(value.to_owned()),
+                    type_: raw.map(str::to_owned),
+                    tier: raw.map(dto::Tier::custom),
+                    glacier_job_parameters: raw.map(|value| dto::GlacierJobParameters {
+                        tier: dto::Tier::custom(value),
                     }),
-                    select_parameters: raw.map(|value| legacy::SelectParameters {
+                    select_parameters: raw.map(|value| dto::SelectParameters {
                         expression: value.to_owned(),
-                        expression_type: legacy::ExpressionType::from(value.to_owned()),
-                        input_serialization: legacy::InputSerialization {
-                            compression_type: Some(legacy::CompressionType::from(value.to_owned())),
-                            json: Some(legacy::JSONInput {
-                                type_: Some(legacy::JSONType::from(value.to_owned())),
+                        expression_type: dto::ExpressionType::custom(value),
+                        input_serialization: dto::InputSerialization {
+                            csv: None,
+                            compression_type: Some(dto::CompressionType::custom(value)),
+                            json: Some(dto::JsonInput {
+                                r#type: Some(dto::Type::custom(value)),
                             }),
-                            ..Default::default()
+                            parquet: None,
                         },
-                        output_serialization: legacy::OutputSerialization {
-                            json: Some(legacy::JSONOutput {
+                        output_serialization: dto::OutputSerialization {
+                            csv: None,
+                            json: Some(dto::JsonOutput {
                                 record_delimiter: Some(String::new()),
                             }),
-                            ..Default::default()
                         },
                     }),
-                    output_location: raw.map(|_| legacy::OutputLocation { s3: None }),
+                    output_location: raw.map(|_| RestoreOutputLocation { s3: None }),
                 };
 
-                let converted = restore_request_from_wire(request);
+                let expected_enum = raw.map(|value| if value == "\0" { "" } else { value });
                 assert_eq!(
                     (
                         converted.days,
                         converted.description,
                         converted.type_,
-                        converted.tier,
-                        converted.glacier_job_parameters.map(|parameters| parameters.tier),
-                        converted.select_parameters.map(|parameters| (
-                            parameters.expression,
-                            parameters.expression_type,
-                            parameters.input_serialization.compression_type,
-                            parameters.input_serialization.json.map(|json| json.r#type),
-                            parameters.output_serialization.json.map(|json| json.record_delimiter),
+                        converted.tier.as_ref().map(dto::Tier::as_str),
+                        converted
+                            .glacier_job_parameters
+                            .as_ref()
+                            .map(|parameters| parameters.tier.as_str()),
+                        converted.select_parameters.as_ref().map(|parameters| (
+                            parameters.expression.as_str(),
+                            parameters.expression_type.as_str(),
+                            parameters
+                                .input_serialization
+                                .compression_type
+                                .as_ref()
+                                .map(dto::CompressionType::as_str),
+                            parameters
+                                .input_serialization
+                                .json
+                                .as_ref()
+                                .map(|json| json.r#type.as_ref().map(dto::Type::as_str)),
+                            parameters
+                                .output_serialization
+                                .json
+                                .as_ref()
+                                .map(|json| json.record_delimiter.as_deref()),
                         )),
                         converted.output_location.map(|output| output.s3.is_none()),
                     ),
@@ -747,14 +634,14 @@ pub(crate) mod bucket {
                         days,
                         raw.map(|_| String::new()),
                         raw.map(str::to_owned),
-                        raw.map(dto::Tier::custom),
-                        raw.map(dto::Tier::custom),
-                        raw.map(|value| (
-                            value.to_owned(),
-                            dto::ExpressionType::custom(value),
-                            Some(dto::CompressionType::custom(value)),
-                            Some(Some(dto::Type::custom(value))),
-                            Some(Some(String::new())),
+                        expected_enum,
+                        expected_enum,
+                        raw.zip(expected_enum).map(|(value, enum_value)| (
+                            value,
+                            enum_value,
+                            Some(enum_value),
+                            Some(Some(enum_value)),
+                            Some(Some("")),
                         )),
                         raw.map(|_| true),
                     )
@@ -766,15 +653,15 @@ pub(crate) mod bucket {
         fn restore_request_conversion_distinguishes_absent_and_empty_containers() {
             let outputs = [
                 None,
-                Some(legacy::OutputLocation { s3: None }),
-                Some(legacy::OutputLocation {
-                    s3: Some(legacy::S3Location::default()),
+                Some(RestoreOutputLocation { s3: None }),
+                Some(RestoreOutputLocation {
+                    s3: Some(RestoreS3Location::default()),
                 }),
-                Some(legacy::OutputLocation {
-                    s3: Some(legacy::S3Location {
+                Some(RestoreOutputLocation {
+                    s3: Some(RestoreS3Location {
                         access_control_list: Some(Vec::new()),
                         user_metadata: Some(Vec::new()),
-                        tagging: Some(legacy::Tagging { tag_set: Vec::new() }),
+                        tagging: Some(RestoreTagging { tag_set: Vec::new() }),
                         ..Default::default()
                     }),
                 }),
@@ -783,10 +670,10 @@ pub(crate) mod bucket {
             let converted = outputs
                 .into_iter()
                 .map(|output_location| {
-                    restore_request_from_wire(legacy::RestoreRequest {
+                    RestoreRequest {
                         output_location,
                         ..Default::default()
-                    })
+                    }
                     .output_location
                     .map(|output| {
                         output.s3.map(|location| {
@@ -858,9 +745,12 @@ pub(crate) mod bucket {
             pub(crate) async fn enqueue_transition_immediate(
                 oi: &crate::storage::storage_api::StorageObjectInfo,
                 src: LcEventSrc,
+                incarnation: Option<uuid::Uuid>,
             ) {
                 crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::enqueue_transition_immediate(
-                    oi, src,
+                    oi,
+                    src,
+                    incarnation,
                 )
                 .await;
             }
@@ -923,6 +813,10 @@ pub(crate) mod bucket {
     }
 
     pub(crate) mod metadata {
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata::{MAX_BUCKET_TAGS, validate_tag_set_entries};
+        pub(crate) use crate::storage::storage_api::{
+            BUCKET_ACCELERATE_CONFIG, BUCKET_LOGGING_CONFIG, BUCKET_REQUEST_PAYMENT_CONFIG, BUCKET_WEBSITE_CONFIG,
+        };
         pub(crate) const BUCKET_CORS_CONFIG: &str = crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_CORS_CONFIG;
         pub(crate) const BUCKET_LIFECYCLE_CONFIG: &str =
             crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_LIFECYCLE_CONFIG;
@@ -937,11 +831,13 @@ pub(crate) mod bucket {
         pub(crate) const BUCKET_TARGETS_FILE: &str = crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_TARGETS_FILE;
         pub(crate) const BUCKET_VERSIONING_CONFIG: &str =
             crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_VERSIONING_CONFIG;
-        #[cfg(test)]
         pub(crate) const OBJECT_LOCK_CONFIG: &str = crate::storage::storage_api::ecstore_bucket::metadata::OBJECT_LOCK_CONFIG;
     }
 
     pub(crate) mod metadata_sys {
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
+            get_accelerate_config, get_logging_config, get_request_payment_config, get_website_config,
+        };
         use std::sync::Arc;
 
         use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
@@ -1096,7 +992,7 @@ pub(crate) mod bucket {
 
     pub(crate) mod object_lock {
         pub(crate) mod types {
-            pub(crate) use crate::storage::storage_api::ecstore_bucket::object_lock::types::RetentionMode;
+            pub(crate) use crate::storage::storage_api::ecstore_bucket::object_lock::types::{LegalHoldStatus, RetentionMode};
         }
 
         pub(crate) mod objectlock {
@@ -1359,42 +1255,67 @@ pub(crate) mod bucket {
             oi: crate::storage::storage_api::StorageObjectInfo,
             store: Arc<crate::storage::storage_api::ECStore>,
             dsc: ReplicateDecision,
+            notification_bucket_incarnation: Option<Uuid>,
         ) {
-            ReplicationObjectBridge::schedule_object(oi, store, dsc, replication_contracts::ReplicationType::Object).await;
+            ReplicationObjectBridge::schedule_object(
+                oi,
+                store,
+                dsc,
+                replication_contracts::ReplicationType::Object,
+                notification_bucket_incarnation,
+            )
+            .await;
         }
 
         pub(crate) async fn schedule_metadata_replication(
             oi: crate::storage::storage_api::StorageObjectInfo,
             store: Arc<crate::storage::storage_api::ECStore>,
             dsc: ReplicateDecision,
+            notification_bucket_incarnation: Option<Uuid>,
         ) {
-            ReplicationObjectBridge::schedule_object(oi, store, dsc, replication_contracts::ReplicationType::Metadata).await;
+            ReplicationObjectBridge::schedule_object(
+                oi,
+                store,
+                dsc,
+                replication_contracts::ReplicationType::Metadata,
+                notification_bucket_incarnation,
+            )
+            .await;
         }
 
         pub(crate) async fn schedule_replication_delete(
             delete_object: crate::storage::storage_api::StorageDeletedObject,
             bucket: String,
             event_type: String,
+            notification_bucket_incarnation: Option<Uuid>,
         ) {
             #[cfg(test)]
             SCHEDULED_REPLICATION_DELETES
                 .lock()
                 .expect("scheduled replication delete lock should not be poisoned")
                 .push(delete_object.clone());
-            ReplicationObjectBridge::schedule_storage_delete(delete_object, bucket, event_type).await;
+            ReplicationObjectBridge::schedule_storage_delete(delete_object, bucket, event_type, notification_bucket_incarnation)
+                .await;
         }
 
         pub(crate) async fn schedule_replication_deletes(
             delete_objects: Vec<crate::storage::storage_api::StorageDeletedObject>,
             bucket: String,
             event_type: String,
+            notification_bucket_incarnation: Option<Uuid>,
         ) {
             #[cfg(test)]
             SCHEDULED_REPLICATION_DELETES
                 .lock()
                 .expect("scheduled replication delete lock should not be poisoned")
                 .extend(delete_objects.iter().cloned());
-            ReplicationObjectBridge::schedule_storage_deletes(delete_objects, bucket, event_type).await;
+            ReplicationObjectBridge::schedule_storage_deletes(
+                delete_objects,
+                bucket,
+                event_type,
+                notification_bucket_incarnation,
+            )
+            .await;
         }
 
         pub(crate) fn set_deleted_object_replication_state(
@@ -1543,9 +1464,7 @@ pub(crate) mod bucket {
     }
 
     pub(crate) mod tagging {
-        pub(crate) fn decode_tags(tags: &str) -> Vec<s3s::dto::Tag> {
-            crate::storage::storage_api::decode_tags(tags)
-        }
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::tagging::decode_tags;
     }
 
     pub(crate) mod target {
@@ -1575,6 +1494,7 @@ pub(crate) mod concurrency {
 }
 
 pub(crate) mod compression {
+    pub(crate) use crate::storage::storage_api::ecstore_compression::DISK_COMPRESSION_EXCLUDED_CONTENT_TYPES;
     pub(crate) use crate::storage::storage_api::ecstore_compression::{
         MIN_DISK_COMPRESSIBLE_SIZE, is_disk_compressible, is_multipart_disk_compression_enabled,
     };
@@ -1586,13 +1506,9 @@ pub(crate) mod deadlock_detector {
     pub(crate) use crate::storage::storage_api::deadlock_detector_consumer::{DeadlockDetector, get_deadlock_detector};
 }
 
-pub(crate) mod ecfs {
-    pub(crate) use crate::storage::storage_api::FS;
-}
-
 pub(crate) mod error {
     pub(crate) use crate::storage::storage_api::{
-        StorageError, is_err_bucket_not_found, is_err_invalid_upload_id, is_err_object_not_found, is_err_version_not_found,
+        StorageError, is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found,
     };
 
     pub(crate) type Error = StorageError;
@@ -1610,19 +1526,15 @@ pub(crate) mod helper {
         MutationCompletionProbe, capture_mutation_event_for_test, pause_committed_mutation_for_test,
     };
     pub(crate) use crate::storage::storage_api::helper_consumer::{
-        OperationHelper, build_event_resp_elements, run_owned_mutation, spawn_background_with_context,
+        OperationHelper, build_owned_event_resp_elements, run_owned_mutation, spawn_background_with_context,
     };
-}
-
-pub(crate) mod object_utils {
-    pub(crate) use crate::storage::storage_api::{to_s3s_etag, to_s3s_xml_etag};
 }
 
 pub(crate) mod io {
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::{DecryptReader, EncryptReader, HardLimitReader, boxed_reader};
     pub(crate) use crate::storage::storage_api::{
-        DynReader, HashReader, WriteEncryption, WritePlan, compression_metadata_value, wrap_reader,
+        DynReader, EtagAlgorithm, HashReader, WriteEncryption, WritePlan, compression_metadata_value, wrap_reader,
     };
 }
 
@@ -1652,9 +1564,13 @@ pub(crate) mod sse {
         validate_bucket_object_lock_enabled_state,
     };
     pub(crate) use crate::storage::storage_api::sse_consumer::{
-        EncryptionKeyKind, bucket_default_write_sse, build_ssec_read_headers, encryption_material_to_metadata,
-        extract_ssec_params_from_headers, extract_ssekms_context_from_headers, map_get_object_reader_error,
-        mark_encrypted_multipart_metadata, multipart_completion_authorization, stored_ssec_metadata,
+        EncryptionKeyKind, EncryptionMaterialExt, SseKmsPrincipalExt, bucket_default_write_sse, build_ssec_read_headers,
+        encryption_material_to_metadata, extract_ssec_params_from_headers, extract_ssekms_context_from_headers,
+        map_get_object_reader_error, mark_encrypted_multipart_metadata, multipart_completion_authorization,
+        requested_sse_kms_key_id, stored_ssec_metadata,
+    };
+    pub(crate) use crate::storage::storage_api::sse_consumer::{
+        KmsKeyAuthorizer, ManagedSseRuntime, managed_read_encryption_resolver, sse_error,
     };
 }
 
@@ -1677,23 +1593,22 @@ pub(crate) mod timeout_wrapper {
 pub(crate) mod s3_api {
     pub(crate) mod bucket {
         pub(crate) use crate::storage::storage_api::s3_api_consumer::bucket::{
-            ListObjectVersionsParams, ListObjectsV2Params, build_list_buckets_output, build_list_object_versions_output,
-            build_list_objects_output, build_list_objects_v2_output, encode_list_objects_v2_continuation_token,
+            ListObjectVersionsParams, ListObjectsV2Params, encode_list_objects_v2_continuation_token,
             parse_list_object_versions_params, parse_list_objects_v2_params,
         };
         pub(crate) use crate::storage::storage_api::s3_api_consumer::common::rustfs_owner;
+        pub(crate) use crate::storage::storage_api::s3_api_consumer::common::{RUSTFS_OWNER_DISPLAY_NAME, RUSTFS_OWNER_ID};
     }
 
     pub(crate) mod multipart {
         pub(crate) use crate::storage::storage_api::s3_api_consumer::multipart::{
-            ListMultipartUploadsParams, build_list_multipart_uploads_output, build_list_parts_output,
-            parse_list_multipart_uploads_params, parse_list_parts_params, parse_upload_part_number,
+            ListMultipartUploadsParams, parse_list_multipart_uploads_params, parse_list_parts_params, parse_upload_part_number,
         };
     }
 
     pub(crate) mod tagging {
         pub(crate) use crate::storage::storage_api::s3_api_consumer::tagging::{
-            parse_copy_object_tags, resolve_copy_object_tags, validate_bucket_tag_set,
+            parse_copy_object_tags, resolve_copy_object_tags,
         };
     }
 }
@@ -1711,12 +1626,38 @@ pub(crate) mod admin_usecase {
     pub(crate) use crate::storage::storage_api::{ECStore, EndpointServerPools};
 }
 
+pub(crate) mod managed {
+    pub(crate) use crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX;
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::managed::ManagedTableId;
+    pub(crate) use crate::storage::storage_api::managed::delete_managed_bucket_with_precheck_and_preparation;
+    pub(crate) use crate::storage::storage_api::managed::{
+        AccountNamespaceId, BUCKET_TAGGING_CONFIG, BucketHandle, BucketIdentityError, BucketIncarnation,
+        BucketIncarnationFenceGuard, BucketKind, BucketMetadata, BucketPublicName, ConfigState, ManagedBucketConfigMutation,
+        ManagedBucketPrecheckError, ManagedObjectAccess, ManagedObjectOperation, StorageBucketId,
+        acquire_bucket_incarnation_fence, get_bucket_metadata, make_managed_bucket, mutate_managed_bucket_config_with_precheck,
+        validate_bucket_incarnation_fence,
+    };
+    pub(crate) use crate::storage::storage_api::managed::{DeleteAccounting, HealOpts};
+}
+
+pub(crate) mod vector_usecase {
+    pub(crate) use super::access::ReqInfo;
+    pub(crate) use super::bucket::utils::serialize;
+    pub(crate) use super::helper::{OperationHelper, run_owned_mutation};
+    #[cfg(test)]
+    pub(crate) use super::request_context::RequestContext;
+    #[cfg(test)]
+    pub(crate) use super::storage_contracts::NamespaceLocking;
+    pub(crate) use crate::storage::storage_api::StorageError;
+}
+
 pub(crate) mod bucket_usecase {
     pub(crate) mod contract {
         pub(crate) mod bucket {
-            pub(crate) use super::super::super::storage_contracts::{
-                BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions,
-            };
+            #[cfg(test)]
+            pub(crate) use super::super::super::storage_contracts::DeleteBucketOptions;
+            pub(crate) use super::super::super::storage_contracts::{BucketOperations, BucketOptions, MakeBucketOptions};
         }
 
         pub(crate) mod list {
@@ -1728,14 +1669,26 @@ pub(crate) mod bucket_usecase {
         }
     }
 
-    pub(crate) use super::{access, bucket, error, helper, object_utils, request_context, s3, s3_api, sse};
+    pub(crate) use super::{access, bucket, error, helper, request_context, s3_api, sse};
     pub(crate) use crate::storage::storage_api::{
-        ECStore, StorageObjectInfo, StorageObjectOptions, get_validated_store, process_lambda_configurations,
-        process_queue_configurations, process_topic_configurations, validate_list_object_unordered_with_delimiter,
+        ECStore, StorageObjectInfo, StorageObjectOptions, get_validated_store, validate_list_object_unordered_with_delimiter,
+        validate_website_configuration,
     };
 }
 
 pub(crate) mod object_usecase {
+    pub(crate) async fn head_cors_headers(
+        bucket: &str,
+        method: &http::Method,
+        headers: &http::HeaderMap,
+    ) -> Option<http::HeaderMap> {
+        crate::storage_api::server::layer::apply_cors_headers(
+            bucket,
+            method,
+            &crate::server::cors::CorsRequest::from_headers(headers),
+        )
+        .await
+    }
     pub(crate) use super::storage_contracts::object::DeleteObjectCondition;
     pub(crate) use crate::storage::storage_api::ecstore_object::{WriteCommitGuard, WriteCompletion};
 
@@ -1751,8 +1704,19 @@ pub(crate) mod object_usecase {
         pub(crate) use crate::storage::storage_api::{evaluate_read_preconditions, has_read_preconditions};
     }
 
+    /// Process-wide runtime facts the object use case reads (cuObject S3-over-RDMA addressing).
+    /// ECStore surface of the S3-over-RDMA object transport.
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    pub(crate) use crate::storage::storage_api::ecstore_rdma as rdma;
+
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    pub(crate) mod runtime {
+        pub(crate) use super::super::runtime::get_global_endpoints_opt;
+        #[cfg(not(feature = "nixl"))]
+        pub(crate) use super::super::runtime::global_rustfs_port;
+    }
+
     pub(crate) mod contract {
-        #[cfg(test)]
         pub(crate) mod http {
             pub(crate) use super::super::super::storage_contracts::HTTPPreconditions;
         }
@@ -1771,17 +1735,43 @@ pub(crate) mod object_usecase {
     }
 
     pub(crate) use super::{
-        access, bucket, compression, concurrency, data_usage, deadlock_detector, ecfs, error, head_prefix, helper, io,
-        object_utils, options, request_context, s3_api, set_disk, sse, storage_class, timeout_wrapper,
+        access, bucket, compression, concurrency, data_usage, deadlock_detector, error, head_prefix, helper, io, options,
+        request_context, s3_api, set_disk, sse, storage_class, timeout_wrapper,
     };
     pub(crate) use crate::storage::storage_api::{
-        ECStore, GetObjectReader, OldCurrentSize, RFC1123, StorageDeletedObject, StorageObjectInfo,
+        DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
+        EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, ECStore,
+        EcBlockSizeHintOutcome, GetObjectReader, OldCurrentSize, RFC1123, StorageDeletedObject, StorageObjectInfo,
         StorageObjectLockDeleteOptions, StorageObjectOptions, StorageObjectToDelete, StoragePutObjReader, check_preconditions,
-        parse_object_lock_legal_hold, parse_object_lock_retention, parse_part_number_i32_to_usize,
-        remove_object_lock_metadata_for_copy, strip_managed_encryption_metadata, validate_bucket_exists, validate_new_object_key,
-        validate_object_key, validate_sse_headers_for_read, validate_sse_headers_for_write, validate_ssec_for_read,
-        wrap_response_with_cors,
+        check_preconditions_with_etag, parse_object_lock_legal_hold_native, parse_object_lock_retention_native,
+        parse_part_number_i32_to_usize, remove_object_lock_metadata_for_copy, resolve_ec_block_size_hint,
+        strip_managed_encryption_metadata, validate_bucket_exists, validate_new_object_key, validate_object_key,
+        validate_sse_headers_for_read, validate_sse_headers_for_write, validate_ssec_for_read,
     };
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    pub(crate) use crate::storage::storage_api::{
+        StorageGetObjectSink, StorageGetObjectSinkSegments, StorageGetObjectSinkWriter,
+    };
+}
+
+pub(crate) mod object_meta_usecase {
+    pub(crate) mod contract {
+        pub(crate) use super::super::storage_contracts::object::ObjectLockRetentionOptions;
+        pub(crate) use super::super::storage_contracts::{BucketOperations, BucketOptions, ObjectOperations};
+    }
+
+    pub(crate) use crate::storage::storage_api::check_retention_for_modification;
+
+    pub(crate) use crate::storage::storage_api::ecfs_consumer::object_lock::{
+        load_bucket_object_lock_config_state, validate_bucket_object_lock_enabled, validate_bucket_object_lock_enabled_for_read,
+        validate_bucket_object_lock_enabled_state,
+    };
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata::validate_tag_set_entries;
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::tagging::{
+        decode_tags as decode_stored_tags, encode_tags as encode_stored_tags,
+    };
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi;
+    pub(crate) use crate::storage::storage_api::parse_object_version_id;
 }
 
 pub(crate) mod multipart_usecase {
@@ -1792,9 +1782,11 @@ pub(crate) mod multipart_usecase {
         }
 
         pub(crate) mod multipart {
+            pub(crate) use super::super::super::storage_contracts::multipart::ListPartsOwner;
             pub(crate) use super::super::super::storage_contracts::{
-                CompletePart, ListMultipartsInfo, MultipartInfo, MultipartOperations, MultipartUploadResult,
+                CompletePart, ListMultipartsInfo, ListPartsInfo, MultipartInfo, MultipartOperations, MultipartUploadResult,
             };
+            pub(crate) use super::super::super::storage_contracts::{MultipartAbortAuthorization, MultipartOwner};
             pub(crate) use crate::storage::storage_api::s3_api_consumer::multipart::contract::multipart::MAX_MULTIPART_PART_NUMBER;
         }
 
@@ -1810,10 +1802,13 @@ pub(crate) mod multipart_usecase {
     }
 
     pub(crate) use super::{
-        access, bucket, compression, data_usage, error, helper, io, object_utils, options, request_context, s3_api, set_disk, sse,
+        access, bucket, compression, data_usage, error, helper, io, options, request_context, s3_api, set_disk, sse,
     };
     pub(crate) use crate::storage::storage_api::{
-        ECStore, StorageObjectInfo, StorageObjectOptions, StoragePutObjReader, validate_new_object_key,
+        DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
+        EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, ECStore,
+        EcBlockSizeHintOutcome, StorageObjectInfo, StorageObjectOptions, StoragePutObjReader, resolve_ec_block_size_hint,
+        validate_new_object_key, validate_object_key,
     };
 }
 
@@ -1831,10 +1826,15 @@ pub(crate) mod select_object {
 #[cfg(test)]
 pub(crate) mod owned_parity {
     pub(crate) use crate::storage::storage_api::owned_parity_consumer::{
-        DenialAuditor, DenialRateLimiter, DenialScope, FS, ObjectTagConditions, PostObjectPolicyHeaders, PostObjectRequestMarker,
+        AuthorizationRequest, DenialAuditor, DenialRateLimiter, DenialScope, PostObjectPolicyHeaders, PostObjectRequestMarker,
         ReqInfo, RequestContext, RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil,
-        RequestedObjectLockRetention, RequestedObjectTags, SUPPRESSED_DENIALS_TAG, TableDataPlanePublicationGuards,
-        authorization_denial_entry, authorization_denial_entry_for_view, authorize_request, parity_test_support,
+        RequestedObjectLockRetention, RequestedObjectTags, SUPPRESSED_DENIALS_TAG, authorization_denial_entry_for_view,
+        authorize_bucket_config_mutation, authorize_create_bucket, authorize_delete_bucket, authorize_object_request,
+        authorize_replication_only_put_headers, authorize_staged_multipart_part, authorize_write_etag_condition,
+        bucket_config_mutation_incarnation, parity_test_support, replication_request_authorized,
+    };
+    pub(crate) use crate::storage::storage_api::owned_parity_consumer::{
+        authorize_delete_object_tagging, authorize_put_object_acl, authorize_put_object_tagging,
     };
 }
 
@@ -1842,6 +1842,7 @@ pub(crate) mod context {
     #[cfg(test)]
     pub(crate) use super::EndpointServerPools;
     pub(crate) use super::bucket;
+    pub(crate) use super::helper::OperationHelper;
     pub(crate) use super::runtime;
     pub(crate) use crate::storage::storage_api::access_consumer::{
         AuditRequestView, AuthorizationRequest, DenialAuditor, DenialScope, authorize_request_core,
@@ -1854,6 +1855,8 @@ pub(crate) mod context {
         TableDataPlanePublicationGuards,
     };
     pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;
+    #[cfg(feature = "internode-transport")]
+    pub(crate) use crate::storage::storage_api::rpc_consumer::InstalledControlService;
     pub(crate) use crate::storage::storage_api::{BootstrapLocalTarget, ECStore, EndpointServerPools, InstanceContext};
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::{Endpoint, Endpoints, PoolEndpoints};
@@ -1862,7 +1865,7 @@ pub(crate) mod context {
 #[cfg(test)]
 pub(crate) mod test {
     pub(crate) use super::EndpointServerPools;
-    pub(crate) use s3s::access::S3Access;
+    pub(crate) use crate::storage::storage_api::RUSTFS_META_BUCKET;
     pub(crate) mod contract {
         pub(crate) mod bucket {
             pub(crate) use super::super::super::storage_contracts::{
@@ -1893,20 +1896,32 @@ pub(crate) mod test {
 
     pub(crate) use super::access::ReqInfo;
     pub(crate) use super::options::VERSIONING_CONFIG_LOOKUPS;
+    #[cfg(not(windows))]
+    pub(crate) use crate::storage::storage_api::ecstore_disk::RUSTFS_META_MULTIPART_BUCKET;
+    pub(crate) use crate::storage::storage_api::test_consumer::authorize_head_object;
+    #[cfg(not(windows))]
+    pub(crate) use crate::storage::storage_api::{
+        LocalPublicationPause, LocalPublicationStage, ReadOptions, StorageDiskRpcExt, all_local_disk_path, find_local_disk_by_ref,
+    };
     pub(crate) mod sse {
+        pub(crate) use crate::storage::storage_api::ecstore_object::{EncryptionResolutionError, EncryptionResolutionErrorKind};
         pub(crate) use crate::storage::storage_api::test_consumer::sse::{
-            RecordingKmsKeyAuthorizer, TestAuthorizationHooks, sse_kms_object_metadata,
+            KmsKeyAuthorizer, LocalSseDekProvider, RecordingKmsKeyAuthorizer, SseDekProvider, SseError, TestAuthorizationHooks,
+            kms_sse_dek_provider_for_test, reset_sse_dek_provider, set_sse_dek_provider_for_test, sse_kms_object_metadata,
         };
     }
-    pub(crate) use super::{bucket, ecfs, object_utils, runtime};
+    pub(crate) use super::{bucket, runtime};
     pub(crate) mod data_usage {
         pub(crate) use super::super::data_usage::*;
     }
     pub(crate) use crate::storage::storage_api::bootstrap_instance_ctx;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::install_all_v6_fleet_capability_proof;
-    pub(crate) use crate::storage::storage_api::test_consumer::{get_global_bucket_metadata_sys, set_bucket_metadata};
+    pub(crate) use crate::storage::storage_api::test_consumer::{
+        DeleteAfterObjectLockSnapshotBarrier, get_global_bucket_metadata_sys, set_bucket_metadata,
+    };
     pub(crate) use crate::storage::storage_api::{
-        ECStore, Endpoint, Endpoints, PoolEndpoints, StorageObjectInfo, StorageObjectOptions, StoragePutObjReader,
+        ECStore, Endpoint, Endpoints, InstanceContext, PoolEndpoints, StorageObjectInfo, StorageObjectOptions,
+        StoragePutObjReader,
     };
     pub(crate) mod set_disk {
         pub(crate) use crate::storage::storage_api::ecstore_set_disk::{
@@ -1914,6 +1929,40 @@ pub(crate) mod test {
             PutObjectCommitPause, fail_next_quota_ledger_save_for_test, initialize_quota_ledger_for_test,
             retry_quota_reconciliation_for_test,
         };
+    }
+
+    pub(crate) mod quota_observation {
+        use std::sync::Arc;
+
+        pub(crate) use super::super::error::is_err_object_not_found;
+
+        pub(crate) type IdentityReadGuard =
+            crate::storage::storage_api::ecstore_bucket::metadata_sys::ScannerBucketIncarnationReadGuard;
+        pub(crate) use crate::storage::storage_api::{ECStore, StorageError};
+
+        pub(crate) async fn identity_read_guard(
+            bucket: &str,
+            incarnation: uuid::Uuid,
+            instance_id: uuid::Uuid,
+        ) -> Result<IdentityReadGuard, StorageError> {
+            crate::storage::storage_api::ecstore_bucket::metadata_sys::acquire_scanner_bucket_incarnation_read_fence(
+                bucket,
+                incarnation,
+                instance_id,
+            )
+            .await
+        }
+
+        pub(crate) async fn persisted_bucket_metadata(
+            store: &ECStore,
+            bucket: &str,
+        ) -> Result<Arc<super::super::managed::BucketMetadata>, StorageError> {
+            store.get_bucket_metadata_from_disk(bucket).await
+        }
+
+        pub(crate) fn lock_timeout() -> std::time::Duration {
+            crate::storage::storage_api::get_lock_acquire_timeout()
+        }
     }
 
     pub(crate) mod metadata_sys {

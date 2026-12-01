@@ -4,16 +4,13 @@
 //! Restriction registration only. These endpoints do not vend credentials.
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::{
-    auth::{AdminResourceScope, validate_admin_action_with_bucket_object_for_iam},
+    auth::{AdminResourceScope, check_admin_key_valid_with_context, validate_admin_action_with_bucket_object_for_iam},
     plugin_runner::{self, ObjectReference, SubmitRequest},
     router::{AdminOperation, S3Router},
     runtime_sources,
     storage_api::s3::{self, S3Error, S3ErrorCode, S3Result},
 };
-use crate::{
-    auth::{check_key_valid_with_context, get_session_token},
-    server::ADMIN_PREFIX,
-};
+use crate::{auth::get_session_token, server::ADMIN_PREFIX};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use matchit::Params;
 use rustfs_iam::delegation::{DelegationError, Restrictions};
@@ -84,7 +81,7 @@ pub(super) async fn owner(
     }
     let context = runtime_sources::app_context_from_envelope(req.envelope())
         .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "application context unavailable"))?;
-    let (credentials, root) = check_key_valid_with_context("", signed.access_key(), Some(context.as_ref())).await?;
+    let (credentials, root) = check_admin_key_valid_with_context("", signed.access_key(), Some(context.as_ref())).await?;
     if root || credentials.is_temp() || credentials.is_service_account() {
         return Err(s3::error(S3ErrorCode::AccessDenied, "original user required"));
     }
@@ -98,7 +95,7 @@ pub(super) async fn owner(
         &credentials,
         false,
         Action::AdminAction(action),
-        req.policy_source_addr(),
+        req.envelope(),
         AdminResourceScope::bucket_object("", ""),
     )
     .await?;
@@ -114,11 +111,25 @@ pub(super) fn response<T: serde::Serialize>(value: &T) -> S3Result<AdminResponse
     Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(bytes), headers))
 }
 
-struct Create;
+pub(super) struct Create;
 #[async_trait::async_trait]
 impl Operation for Create {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let (iam, owner) = owner(&req, AdminAction::CreatePluginDelegationAction).await?;
+        let (iam, _) = owner(&req, AdminAction::CreatePluginDelegationAction).await?;
+        let signed = req
+            .credentials()
+            .ok_or_else(|| s3::error(S3ErrorCode::AccessDenied, "authentication required"))?;
+        // Authorization may consult a stale IAM cache. Only the request's actual
+        // signing secret can authenticate a durable registration snapshot.
+        let owner = iam
+            .prepare_plugin_delegation_owner(
+                signed.access_key(),
+                signed
+                    .require_secret_key()
+                    .map_err(|_| s3::error(S3ErrorCode::AccessDenied, "request signing secret required"))?,
+            )
+            .await
+            .map_err(storage_error)?;
         let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
             .await
             .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "delegation body unavailable"))?
@@ -130,7 +141,7 @@ impl Operation for Create {
             .map_err(|_| s3::error(S3ErrorCode::InternalError, "clock unavailable"))?
             .as_secs();
         let record = iam
-            .create_plugin_delegation(&owner, restriction, now)
+            .create_plugin_delegation(owner, restriction, now)
             .await
             .map_err(storage_error)?;
         response(&record)

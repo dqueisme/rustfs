@@ -15,8 +15,7 @@
 //! Fixtures and test-only imports shared by the multipart use-case tests.
 
 use super::*;
-pub(super) use crate::app::storage_api::s3::dto::CompletedMultipartUpload;
-pub(super) use crate::app::storage_api::s3::dto::StorageClass;
+use crate::app::{RequestEnvelope, RequestHead};
 pub(super) use http::Extensions;
 pub(super) use http::Method;
 pub(super) use rustfs_filemeta::ObjectPartInfo;
@@ -35,18 +34,19 @@ pub(super) fn s3_op_total(op: S3Operation) -> u64 {
         .unwrap_or_default()
 }
 
-pub(super) fn build_request<T>(input: T, method: Method) -> S3Request<T> {
-    S3Request {
-        input,
-        method,
-        uri: Uri::from_static("/"),
-        headers: HeaderMap::new(),
-        extensions: Extensions::new(),
-        credentials: None,
-        region: None,
-        service: None,
-        trailing_headers: None,
-    }
+/// The envelope of a request that carries nothing but `method`.
+pub(super) fn owned_envelope(method: Method) -> RequestEnvelope {
+    RequestEnvelope::from_parts(
+        RequestHead {
+            method,
+            uri: Uri::from_static("/"),
+            headers: HeaderMap::new(),
+            credentials: None,
+            region: None,
+            service: None,
+        },
+        Extensions::new(),
+    )
 }
 
 pub(super) fn make_usecase() -> DefaultMultipartUsecase {

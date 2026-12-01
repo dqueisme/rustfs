@@ -396,6 +396,56 @@ impl Drop for OpaMock {
 }
 
 #[tokio::test]
+async fn test_sts_session_policy_id_limits_object_access() -> TestResult {
+    let mut env = RustFSTestEnvironment::new().await?;
+    env.start_rustfs_server(vec![]).await?;
+    let admin = env.create_s3_client();
+    let bucket = "session-policy-id";
+    admin.create_bucket().bucket(bucket).send().await?;
+    for key in ["allowed", "denied"] {
+        admin
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(Bytes::from_static(b"data").into())
+            .send()
+            .await?;
+    }
+
+    let policy = serde_json::json!({
+        "Id": "read-one-object",
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::{bucket}/allowed")}]
+    });
+    let response = sts_client(&env.url, &env.access_key, &env.secret_key, None)
+        .assume_role()
+        .role_arn("arn:aws:iam::123456789012:role/test")
+        .role_session_name("session-policy-id")
+        .policy(policy.to_string())
+        .send()
+        .await?;
+    let credentials = response.credentials().ok_or("AssumeRole returned no credentials")?;
+    let session = aws_sdk_s3::Client::from_conf(build_test_s3_config(
+        &env.url,
+        credentials.access_key_id(),
+        credentials.secret_access_key(),
+        Some(credentials.session_token()),
+        "e2e-session-policy-id",
+    ));
+    let allowed = session.get_object().bucket(bucket).key("allowed").send().await?;
+    assert_eq!(allowed.body.collect().await?.into_bytes().as_ref(), b"data");
+    let error = session
+        .get_object()
+        .bucket(bucket)
+        .key("denied")
+        .send()
+        .await
+        .expect_err("object outside session policy");
+    assert_eq!(error.as_service_error().and_then(ProvideErrorMetadata::code), Some("AccessDenied"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_sts_query_responses_are_aws_sdk_compatible() -> TestResult {
     init_logging();
 
@@ -779,6 +829,8 @@ async fn test_bucket_tags_opa_contract() -> TestResult {
         .send()
         .await?;
     opa.expect_bucket_tags("s3:PutObject", source, Some("finance")).await?;
+    // A non-empty x-amz-tagging header is authorized after PutObject.
+    opa.expect_bucket_tags("s3:PutObjectTagging", source, Some("finance")).await?;
     let version = written.version_id().ok_or("versioned PUT must return a version ID")?;
     let read = client
         .get_object()
@@ -854,6 +906,8 @@ async fn test_bucket_tags_opa_contract() -> TestResult {
                 opa.expect_versioned_tag_permission(source, "report", version).await?;
             }
             opa.expect_bucket_tags("s3:PutObject", destination, Some("finance")).await?;
+            opa.expect_bucket_tags("s3:PutObjectTagging", destination, Some("finance"))
+                .await?;
         }
         let tags = admin.get_object_tagging().bucket(destination).key("copied").send().await?;
         assert_eq!(tags.tag_set().len(), 1);

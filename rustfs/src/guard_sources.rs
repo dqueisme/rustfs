@@ -104,6 +104,7 @@ impl SourceSet {
             collect_rust_files(&dir, &mut paths);
             let mut split_files: Vec<SourceFile> = paths
                 .into_iter()
+                .filter(|path| path != &required)
                 .map(|path| {
                     let text = std::fs::read_to_string(&path)
                         .unwrap_or_else(|err| panic!("guard source {} must be readable: {err}", path.display()));
@@ -125,6 +126,14 @@ impl SourceSet {
         Self { files }
     }
 
+    /// The files of `self` followed by those of `other`, for a guard whose call sites span two
+    /// source trees while an operation family moves from one to the other.
+    #[allow(dead_code)]
+    pub(crate) fn and(mut self, other: Self) -> Self {
+        self.files.extend(other.files);
+        self
+    }
+
     /// Whether any one file of the set contains `needle`.
     pub(crate) fn contains(&self, needle: &str) -> bool {
         self.files.iter().any(|file| file.text.contains(needle))
@@ -134,6 +143,23 @@ impl SourceSet {
     /// files.
     pub(crate) fn count(&self, needle: &str) -> usize {
         self.files.iter().map(|file| file.text.matches(needle).count()).sum()
+    }
+
+    /// [`SourceSet::count`] with all whitespace removed from both the text and `needle`, so a
+    /// call matches however rustfmt wraps its arguments.
+    #[allow(dead_code)]
+    pub(crate) fn count_ignoring_whitespace(&self, needle: &str) -> usize {
+        let needle: String = needle.split_whitespace().collect();
+        self.files
+            .iter()
+            .map(|file| {
+                file.text
+                    .split_whitespace()
+                    .collect::<String>()
+                    .matches(needle.as_str())
+                    .count()
+            })
+            .sum()
     }
 
     /// The text of the one `async fn name` method of the set: from its definition line, which

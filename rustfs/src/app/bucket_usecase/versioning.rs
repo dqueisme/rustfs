@@ -16,6 +16,12 @@
 
 use super::*;
 use crate::app::storage_api::bucket_usecase::bucket::{ObjectLockConfigExt as _, VersioningConfigExt as _};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
+
+/// Maximum number of excluded prefixes accepted in a bucket versioning configuration.
+const MAX_EXCLUDED_PREFIXES: usize = 100;
+/// Maximum byte length of a single excluded prefix (matches the S3 object key limit).
+const MAX_EXCLUDED_PREFIX_BYTES: usize = 1024;
 
 fn versioning_configuration_has_object_lock_incompatible_settings(config: &PersistedVersioningConfiguration) -> bool {
     config.suspended()
@@ -26,7 +32,7 @@ fn versioning_configuration_has_object_lock_incompatible_settings(config: &Persi
             .is_some_and(|excluded_prefixes| !excluded_prefixes.is_empty())
 }
 
-async fn validate_bucket_versioning_update(bucket: &str, config: &PersistedVersioningConfiguration) -> S3Result<()> {
+fn validate_versioning_configuration_shape(config: &PersistedVersioningConfiguration) -> S3Result<()> {
     if config
         .status
         .as_ref()
@@ -37,6 +43,29 @@ async fn validate_bucket_versioning_update(bucket: &str, config: &PersistedVersi
             "bucket versioning configuration has an invalid status",
         ));
     }
+    if let Some(excluded_prefixes) = config.excluded_prefixes.as_ref() {
+        if excluded_prefixes.len() > MAX_EXCLUDED_PREFIXES {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidArgument,
+                format!("bucket versioning configuration cannot exceed {MAX_EXCLUDED_PREFIXES} excluded prefixes"),
+            ));
+        }
+        if excluded_prefixes
+            .iter()
+            .flatten()
+            .any(|prefix| prefix.len() > MAX_EXCLUDED_PREFIX_BYTES)
+        {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidArgument,
+                format!("bucket versioning excluded prefix cannot exceed {MAX_EXCLUDED_PREFIX_BYTES} bytes"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_bucket_versioning_update(bucket: &str, config: &PersistedVersioningConfiguration) -> S3Result<()> {
+    validate_versioning_configuration_shape(config)?;
     match metadata_sys::get_object_lock_config(bucket).await {
         Ok((object_lock_config, _)) => {
             if object_lock_config.enabled() && versioning_configuration_has_object_lock_incompatible_settings(config) {
@@ -70,68 +99,74 @@ async fn validate_bucket_versioning_update(bucket: &str, config: &PersistedVersi
 }
 
 impl DefaultBucketUsecase {
-    #[instrument(level = "debug", skip(self, req))]
+    /// The bucket's versioning status. A bucket that never configured versioning answers no status.
+    #[instrument(level = "debug", skip(self, input))]
     pub async fn execute_get_bucket_versioning(
         &self,
-        req: S3Request<GetBucketVersioningInput>,
-    ) -> S3Result<PersistedVersioningConfiguration> {
-        let GetBucketVersioningInput { bucket, .. } = req.input;
+        input: gateway_dto::GetBucketVersioningInput,
+    ) -> rustfs_s3_types::S3Result<gateway_dto::GetBucketVersioningOutput> {
         let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
         };
 
         store
-            .get_bucket_info(&bucket, &BucketOptions::default())
+            .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
             .await
             .map_err(ApiError::from)?;
 
-        BucketVersioningSys::get(&bucket)
+        let config = BucketVersioningSys::get(input.bucket.as_str())
             .await
-            .map_err(|err| ApiError::from(err).into())
+            .map_err(ApiError::from)?;
+        Ok(gateway_dto::GetBucketVersioningOutput {
+            status: config.status.map(gateway_dto::Status::custom),
+            ..Default::default()
+        })
     }
 
-    #[instrument(level = "debug", skip(self, req))]
-    pub async fn execute_put_bucket_versioning(
+    /// Stores the versioning configuration prepared by the request edge.
+    #[instrument(level = "debug", skip(self, envelope, prepared))]
+    pub(crate) async fn execute_put_bucket_versioning(
         &self,
-        req: S3Request<PutBucketVersioningInput>,
+        envelope: RequestEnvelope,
+        bucket: &str,
         prepared: S3Result<PersistedVersioningConfiguration>,
-    ) -> S3Result<S3Response<PutBucketVersioningOutput>> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&req, &req.input.bucket)?;
-        let request_context = req.extensions.get::<request_context::RequestContext>().cloned();
-        let PutBucketVersioningInput { bucket, .. } = req.input;
+    ) -> S3Result<gateway_dto::PutBucketVersioningOutput> {
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketVersioning, StatusCode::OK, |envelope| async move {
+            let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+            let request_context = envelope.request_context().cloned();
 
-        let versioning_configuration = prepared?;
-        validate_bucket_versioning_update(&bucket, &versioning_configuration).await?;
+            let versioning_configuration = prepared?;
+            validate_bucket_versioning_update(bucket, &versioning_configuration).await?;
 
-        let data = serialize_config(&versioning_configuration)?;
+            let data = serialize_config(&versioning_configuration)?;
+            update_bucket_config_for_incarnation(bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
+                .await
+                .map_err(ApiError::from)?;
 
-        update_bucket_config_for_incarnation(&bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
+            notify_bucket_metadata_reload(bucket.to_owned(), "put bucket versioning", request_context, false).await;
 
-        notify_bucket_metadata_reload(bucket.clone(), "put bucket versioning", request_context, false).await;
+            let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config");
+            item.versioning = Some(
+                serialize_config(&versioning_configuration)
+                    .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
+            );
+            if let Err(err) = site_replication_bucket_meta_hook(item).await {
+                warn!(bucket = %bucket, error = ?err, "site replication bucket versioning hook failed");
+            }
 
-        let mut item = sr_bucket_meta_item(bucket.clone(), "version-config");
-        item.versioning = Some(
-            serialize_config(&versioning_configuration).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
-        );
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket versioning hook failed");
-        }
-
-        rustfs_scanner::record_dirty_usage_bucket_from_producer(
-            &bucket,
-            rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-        );
-        Ok(S3Response::new(PutBucketVersioningOutput {}))
+            rustfs_scanner::record_dirty_usage_bucket_from_producer(
+                bucket,
+                rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
+            );
+            Ok(gateway_dto::PutBucketVersioningOutput::default())
+        })
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::bucket_usecase::test_support::build_request;
-    use http::Method;
 
     #[tokio::test]
     async fn validate_bucket_versioning_update_rejects_invalid_status_before_metadata_lookup() {
@@ -145,6 +180,56 @@ mod tests {
             .expect_err("an invalid string-backed versioning status must be rejected before persistence");
 
         assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn validate_bucket_versioning_update_rejects_excessive_excluded_prefix_count() {
+        let prefixes = (0..=MAX_EXCLUDED_PREFIXES)
+            .map(|i| Some(format!("tmp-{i}/")))
+            .collect::<Vec<_>>();
+        let config = PersistedVersioningConfiguration {
+            status: Some("Enabled".to_owned()),
+            excluded_prefixes: Some(prefixes),
+            ..Default::default()
+        };
+
+        let err = validate_bucket_versioning_update("unregistered-test-bucket", &config)
+            .await
+            .expect_err("excessive excluded prefix count must be rejected before persistence");
+
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn validate_bucket_versioning_update_rejects_oversized_excluded_prefix() {
+        let config = PersistedVersioningConfiguration {
+            status: Some("Enabled".to_owned()),
+            excluded_prefixes: Some(vec![Some("*".repeat(MAX_EXCLUDED_PREFIX_BYTES + 1))]),
+            ..Default::default()
+        };
+
+        let err = validate_bucket_versioning_update("unregistered-test-bucket", &config)
+            .await
+            .expect_err("oversized excluded prefix must be rejected before persistence");
+
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn validate_versioning_configuration_shape_accepts_bounded_excluded_prefixes() {
+        let at_limit_count = PersistedVersioningConfiguration {
+            status: Some("Enabled".to_owned()),
+            excluded_prefixes: Some((0..MAX_EXCLUDED_PREFIXES).map(|i| Some(format!("tmp-{i}/"))).collect()),
+            ..Default::default()
+        };
+        validate_versioning_configuration_shape(&at_limit_count).expect("max allowed excluded prefix count should pass");
+
+        let at_limit_len = PersistedVersioningConfiguration {
+            status: Some("Enabled".to_owned()),
+            excluded_prefixes: Some(vec![Some("a".repeat(MAX_EXCLUDED_PREFIX_BYTES))]),
+            ..Default::default()
+        };
+        validate_versioning_configuration_shape(&at_limit_len).expect("max allowed excluded prefix length should pass");
     }
 
     #[test]
@@ -179,15 +264,13 @@ mod tests {
 
     #[tokio::test]
     async fn execute_get_bucket_versioning_returns_internal_error_when_store_uninitialized() {
-        let input = GetBucketVersioningInput::builder()
-            .bucket("test-bucket".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::GET);
+        let input = gateway_dto::GetBucketVersioningInput {
+            bucket: rustfs_gateway_types::BucketName::new("test-bucket").expect("valid bucket name"),
+            ..Default::default()
+        };
         let usecase = DefaultBucketUsecase::without_context();
 
-        let err = usecase.execute_get_bucket_versioning(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
+        let err = usecase.execute_get_bucket_versioning(input).await.unwrap_err();
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
     }
 }

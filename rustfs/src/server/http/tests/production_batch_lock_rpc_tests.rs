@@ -264,7 +264,7 @@ async fn receiver() {
     let counts = Arc::new(RpcCounts::default());
     let (faults, _) = watch::channel(Fault::default());
     let node = InterceptedService::new(NodeServiceServer::new(make_server()), check_auth);
-    let fallback = tower::service_fn(|_| async { Ok::<_, Infallible>(Response::new(storage::rpc::Body::empty())) });
+    let fallback = tower::service_fn(|_| async { Ok::<_, Infallible>(Response::new(rustfs_s3_types::Body::empty())) });
     let production = hybrid(
         InternodeRpcService::new(fallback),
         RpcRequestPathService::new(Routes::new(node).prepare()),
@@ -496,8 +496,9 @@ impl Cluster {
             locks,
             _root: root,
         };
-        for index in 1..=3 {
-            let peer = DistributedLock::new("warmup".to_owned(), vec![Arc::clone(&cluster.clients[index])], 1);
+        assert!(cluster.clients.len() >= 4);
+        for (index, client) in cluster.clients.iter().enumerate().skip(1).take(3) {
+            let peer = DistributedLock::new("warmup".to_owned(), vec![Arc::clone(client)], 1);
             drop(holder(&peer, keys(&format!("warmup-{index}"), 1).remove(0), "warmup-holder").await);
         }
         cluster.idle().await;

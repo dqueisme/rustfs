@@ -16,12 +16,24 @@ mod audit;
 mod compress;
 pub mod cors;
 mod event;
+mod gateway_authorizer;
+mod gateway_handlers;
+#[cfg(test)]
+pub(crate) mod gateway_stack;
+#[cfg(not(test))]
+mod gateway_stack;
 mod health;
 mod http;
+pub(crate) mod vector;
+#[cfg(test)]
+pub(crate) use http::{EdgeBody, EdgeError, IAMAuth, iam_lookup_error_to_s3_error, legacy_s3_code_name};
 mod hybrid;
+#[cfg(test)]
+mod iam_auth_test;
 mod layer;
 mod legacy_compat;
 mod module_switch;
+mod post_object_location;
 mod prefix;
 pub mod rate_limit;
 mod readiness;
@@ -29,6 +41,7 @@ mod runtime;
 pub(crate) mod runtime_sources;
 mod service_state;
 mod ssec_transport;
+mod stack;
 pub mod tls_material;
 pub(crate) mod tls_publish;
 
@@ -45,9 +58,13 @@ const LOG_SUBSYSTEM_TRANSPORT: &str = "transport";
 pub(crate) use audit::apply_audit_module_switch_for_context;
 pub use audit::{is_audit_module_enabled, refresh_audit_module_enabled, start_audit_system, stop_audit_system};
 pub use event::{init_event_notifier, is_notify_module_enabled, refresh_notify_module_enabled, shutdown_event_notifier};
+#[cfg(test)]
+pub(crate) use gateway_handlers::test_support::{Signed, signed_request_with_headers};
 pub use http::start_http_server;
 #[cfg(test)]
 pub(crate) use http::test_retire_http12_scope;
+#[cfg(test)]
+pub(crate) use layer::ExternalRequestContextLayer;
 pub use prefix::LOGO;
 pub use runtime::build_tokio_runtime;
 pub use service_state::SHUTDOWN_TIMEOUT;
@@ -63,6 +80,10 @@ pub(crate) use event::{
     reconcile_event_notifier_from_store, start_persisted_event_notifier_reconciler, with_notify_runtime_reconcile_lock,
 };
 #[cfg(test)]
+pub(crate) use gateway_handlers::{handler_error, prepare_lifecycle_configuration, prepare_notification_configuration};
+#[cfg(test)]
+pub(crate) use gateway_stack::TestGateway;
+#[cfg(test)]
 pub(crate) use health::{
     HealthPayloadContext, HealthReadinessSource, build_component_details, build_health_payload, health_check_state,
     readiness_source_for_probe,
@@ -74,7 +95,14 @@ pub(crate) use health::{
 pub(crate) use http::HeaderMapCarrier;
 pub(crate) use http::active_http_requests;
 pub use layer::s3_http_request_guard;
-pub(crate) use layer::{RequestContextLayer, is_sts_query_request};
+pub(crate) use layer::{RequestContextLayer, is_control_plane_route, is_sts_query_request};
+
+/// The S3 operations the gateway stack serves.
+pub(crate) fn gateway_operations() -> Vec<&'static str> {
+    gateway_handlers::rows(gateway_handlers::OPERATIONS)
+        .map(|row| row.name)
+        .collect()
+}
 pub(crate) use module_switch::{
     MODULE_SWITCHES_SIGNAL_SUBSYSTEM, ModuleSwitchSnapshot, ModuleSwitchSource, PersistedModuleSwitches,
     current_module_switch_snapshot, refresh_persisted_module_switches_from, refresh_persisted_module_switches_from_store,

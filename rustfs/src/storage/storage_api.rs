@@ -93,21 +93,19 @@ pub(crate) mod contract {
     }
 
     pub(crate) mod list {
-        pub(crate) use super::super::storage_contracts::{ListObjectVersionsInfo, ListObjectsV2Info, ListOperations};
+        pub(crate) use super::super::storage_contracts::ListOperations;
     }
 
     pub(crate) mod multipart {
         pub(crate) use super::super::storage_contracts::MultipartCompletionAuthorization;
         pub(crate) const MAX_MULTIPART_PART_NUMBER: i32 = 10000;
         #[cfg(test)]
-        pub(crate) use super::super::storage_contracts::{CompletePart, MultipartInfo, MultipartOperations, PartInfo};
-        pub(crate) use super::super::storage_contracts::{ListMultipartsInfo, ListPartsInfo};
+        pub(crate) use super::super::storage_contracts::{CompletePart, MultipartOperations, PartInfo};
     }
 
     pub(crate) mod object {
         pub(crate) use super::super::storage_contracts::{
-            DeletedObject, HTTPPreconditions, ObjectIO, ObjectLockDeleteOptions, ObjectLockRetentionOptions, ObjectOperations,
-            ObjectToDelete,
+            DeletedObject, HTTPPreconditions, ObjectIO, ObjectLockDeleteOptions, ObjectOperations, ObjectToDelete,
         };
     }
 
@@ -125,17 +123,24 @@ pub(crate) type StorageGetObjectReader = super::GetObjectReader;
 pub(crate) type StorageObjectInfo = super::ObjectInfo;
 pub(crate) type StorageObjectLockDeleteOptions = contract::object::ObjectLockDeleteOptions;
 pub(crate) type StorageObjectOptions = super::ObjectOptions;
+#[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+pub(crate) type StorageGetObjectSink = ecstore_object::GetObjectSink;
+#[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+pub(crate) type StorageGetObjectSinkSegments = ecstore_object::GetObjectSinkSegments;
+#[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+pub(crate) type StorageGetObjectSinkWriter = ecstore_object::GetObjectSinkWriter;
 pub(crate) type StoragePrepareSelectObjectSnapshotError = ecstore_object::PrepareSelectObjectSnapshotError;
 pub(crate) type StorageSelectObjectSnapshot = ecstore_object::SelectObjectSnapshot;
 pub(crate) type StorageObjectToDelete = contract::object::ObjectToDelete;
 pub(crate) type StoragePutObjReader = super::PutObjReader;
-pub(crate) use super::ecfs_extend::{
-    RFC1123, apply_bucket_default_lock_retention, apply_cors_headers, check_preconditions, evaluate_read_preconditions,
-    get_buffer_size_opt_in, get_validated_store, has_read_preconditions, load_bucket_object_lock_config_state,
-    parse_object_lock_legal_hold, parse_object_lock_retention, parse_part_number_i32_to_usize, process_lambda_configurations,
-    process_queue_configurations, process_topic_configurations, remove_object_lock_metadata_for_copy, validate_bucket_exists,
+pub(crate) use super::s3_support::{
+    RFC1123, apply_bucket_default_lock_retention, apply_cors_headers, check_preconditions, check_preconditions_with_etag,
+    evaluate_read_preconditions, get_buffer_size_opt_in, get_validated_store, has_read_preconditions,
+    load_bucket_object_lock_config_state, parse_object_lock_legal_hold_native, parse_object_lock_retention_native,
+    parse_object_version_id, parse_part_number_i32_to_usize, process_lambda_configurations, process_queue_configurations,
+    process_topic_configurations, remove_object_lock_metadata_for_copy, validate_bucket_exists,
     validate_bucket_object_lock_enabled_state, validate_list_object_unordered_with_delimiter, validate_new_object_key,
-    validate_object_key, wrap_response_with_cors,
+    validate_object_key,
 };
 pub(crate) use super::sse::{
     DecryptionRequest, EncryptionRequest, ObjectDekRewrapOutcome, PrepareEncryptionRequest, SseKmsPrincipal,
@@ -146,35 +151,74 @@ pub(crate) use super::sse::{
 };
 
 pub(crate) mod access_consumer {
-    pub(crate) use super::super::access::{
-        AuthorizationRequest, BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard,
-        MultipartStagingOperation, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard,
-        PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestedCopySource, RequestedObjectLegalHold,
-        RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags, StagedMultipartPartAuthorization,
+    pub(crate) use super::super::access_owned;
+    pub(crate) use super::super::access_owned::bucket_core::requested_bucket_force_delete;
+    pub(crate) use super::super::access_owned::object_commit::CopySourceObject;
+    pub(crate) use super::super::access_owned::object_commit::authorize_copy_object_tags;
+    pub(crate) use super::super::access_owned::object_read::authorize_get_object;
+    pub(crate) use super::super::authorization::ObjectTagConditions;
+    pub(crate) use super::super::authorization::{AccessMarkers, VerifiedSignature, admit_operation, resolve_req_info};
+    pub(crate) use super::super::authorization::{
+        AuthorizationRequest, has_bypass_governance_header, recursive_force_delete_has_authenticated_caller,
+        replication_request_authorized, req_info_mut, req_info_ref, set_requested_object_lock_retain_until,
+    };
+    pub(crate) use super::super::authorization::{
+        BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard, OdmReadGenerationGuard,
+        PendingDeleteBucketGenerationGuard, apply_bucket_generation_guard, apply_copy_source_bucket_generation_guard,
+        bucket_config_mutation_incarnation, load_bucket_generation_from_store, odm_read_generation, prepare_odm_read_generation,
+        retained_table_data_plane_publication_guards,
+    };
+    pub(crate) use super::super::authorization::{
         TABLE_DATA_PLANE_LIST_CURSOR_PREFIX, TableDataPlaneListAccess, TableDataPlaneListCursorPosition,
-        TableDataPlanePublicationGuards, apply_bucket_generation_guard, apply_copy_source_bucket_generation_guard,
-        authorize_copy_object_tags, authorize_request, authorize_request_core, bucket_config_mutation_incarnation,
-        delete_object_authorize_action, has_bypass_governance_header, load_bucket_generation_from_store,
-        log_list_buckets_iam_implicit_deny, odm_read_generation, prepare_list_buckets_iam_authorization,
-        prepare_odm_read_generation, recursive_force_delete_has_authenticated_caller, replication_proxy_allowed,
-        replication_request_authorized, req_info_mut, req_info_ref, retained_table_data_plane_publication_guards,
-        set_requested_object_lock_retain_until,
+        TableDataPlanePublicationGuards,
+    };
+    pub(crate) use super::super::authorization::{
+        authorize_bucket_config_mutation, authorize_bucket_request, authorize_bucket_tag_deletion, authorize_object_request,
+    };
+    pub(crate) use super::super::authorization::{
+        authorize_missing_object_disclosure, authorize_request, authorize_request_core, log_list_buckets_iam_implicit_deny,
+        prepare_list_buckets_iam_authorization,
+    };
+    pub(crate) use super::super::authorization::{
+        authorize_replication_only_put_headers, authorize_staged_multipart_part, authorize_write_etag_condition,
+        has_write_offset_bytes_header, load_bucket_generation, missing_req_info_error, table_data_plane_content_mutation,
+    };
+    pub(crate) use super::super::authorization_actions::{
+        delete_object_authorize_action, versioned_read_action, versioned_tagging_action,
     };
     pub(crate) use super::super::denial_audit::DenialAuditor;
     pub(crate) use super::super::helper::{AuditRequestView, DenialScope};
+    pub(crate) use super::super::options::destination_version_id;
+    pub(crate) use super::super::req_info::ReqInfo;
+    pub(crate) use super::super::request_markers::StagedMultipartPartAuthorization;
+    pub(crate) use super::super::request_markers::{
+        MultipartStagingOperation, PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource,
+        RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
+    };
+    pub(crate) use super::ecstore_bucket::utils::check_object_args;
 }
 
 #[cfg(test)]
 pub(crate) mod owned_parity_consumer {
-    pub(crate) use super::super::access::{
-        ObjectTagConditions, PostObjectPolicyHeaders, PostObjectRequestMarker, ReqInfo, RequestedCopySource,
-        RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
-        TableDataPlanePublicationGuards, authorize_request, parity_test_support,
+    pub(crate) use super::super::access_owned::bucket_core::{authorize_create_bucket, authorize_delete_bucket};
+    pub(crate) use super::super::access_owned::object_meta::{
+        authorize_delete_object_tagging, authorize_put_object_acl, authorize_put_object_tagging,
+    };
+    pub(crate) use super::super::authorization::bucket_config_mutation_incarnation;
+    pub(crate) use super::super::authorization::parity_test_support;
+    pub(crate) use super::super::authorization::{AuthorizationRequest, replication_request_authorized};
+    pub(crate) use super::super::authorization::{
+        authorize_bucket_config_mutation, authorize_object_request, authorize_replication_only_put_headers,
+        authorize_staged_multipart_part, authorize_write_etag_condition,
     };
     pub(crate) use super::super::denial_audit::{DenialAuditor, DenialRateLimiter, SUPPRESSED_DENIALS_TAG};
-    pub(crate) use super::super::ecfs::FS;
-    pub(crate) use super::super::helper::{DenialScope, authorization_denial_entry, authorization_denial_entry_for_view};
+    pub(crate) use super::super::helper::{DenialScope, authorization_denial_entry_for_view};
+    pub(crate) use super::super::req_info::ReqInfo;
     pub(crate) use super::super::request_context::RequestContext;
+    pub(crate) use super::super::request_markers::{
+        PostObjectPolicyHeaders, PostObjectRequestMarker, RequestedCopySource, RequestedObjectLegalHold,
+        RequestedObjectLockRetainUntil, RequestedObjectLockRetention, RequestedObjectTags,
+    };
 }
 
 pub(crate) mod concurrency_consumer {
@@ -195,25 +239,22 @@ pub(crate) mod deadlock_detector_consumer {
 
 pub(crate) mod ecfs_consumer {
     pub(crate) mod contract {
-        pub(crate) mod bucket {
-            pub(crate) use super::super::super::contract::bucket::{BucketOperations, BucketOptions};
-        }
-
         pub(crate) mod object {
-            pub(crate) use super::super::super::contract::object::{ObjectLockRetentionOptions, ObjectOperations};
+            pub(crate) use super::super::super::contract::object::ObjectOperations;
         }
     }
 
     pub(crate) mod object_lock {
         pub(crate) use super::super::super::{
-            parse_object_lock_legal_hold, parse_object_lock_retention, validate_bucket_object_lock_enabled,
+            load_bucket_object_lock_config_state, validate_bucket_object_lock_enabled,
+            validate_bucket_object_lock_enabled_for_read, validate_bucket_object_lock_enabled_state,
         };
     }
 
     pub(crate) type StorageObjectOptions = super::StorageObjectOptions;
 }
 
-pub(crate) mod ecfs_extend_consumer {
+pub(crate) mod s3_support_consumer {
     pub(crate) mod contract {
         pub(crate) mod bucket {
             pub(crate) use super::super::super::contract::bucket::{BucketOperations, BucketOptions};
@@ -243,7 +284,7 @@ pub(crate) mod helper_consumer {
         MutationCompletionProbe, capture_mutation_event_for_test, pause_committed_mutation_for_test,
     };
     pub(crate) use super::super::helper::{
-        OperationHelper, build_event_resp_elements, run_owned_mutation, spawn_background_with_context,
+        OperationHelper, build_owned_event_resp_elements, run_owned_mutation, spawn_background_with_context,
     };
 
     pub(crate) type StorageObjectInfo = super::StorageObjectInfo;
@@ -279,10 +320,15 @@ pub(crate) mod request_context_consumer {
     pub(crate) use super::super::request_context::{
         RequestContext, extract_request_id_from_headers, spawn_traced, spawn_traced_join,
     };
+    pub(crate) use rustfs_ecstore::api::rpc::in_propagated_request_id;
 }
 
 pub(crate) mod rpc_consumer {
     pub(crate) use super::super::rpc::InternodeRpcService;
+    #[cfg(feature = "internode-transport")]
+    pub(crate) use super::super::rpc::external_transport::{
+        ExternalControlService, InstalledControlService, InternodeDataTransport, PeerControlClient,
+    };
 
     pub(crate) mod http_service {
         #[cfg(test)]
@@ -294,6 +340,9 @@ pub(crate) mod rpc_consumer {
         pub(crate) use rustfs_ecstore::api::disk::{BackgroundPipeWriter, BackgroundReaderStream, background_pipe};
         pub(crate) use rustfs_ecstore::api::rpc::with_rpc_background_request;
         pub(crate) const DEFAULT_READ_BUFFER_SIZE: usize = super::super::DEFAULT_READ_BUFFER_SIZE;
+        pub(crate) use super::super::ecstore_rpc::StreamResponseAuthDomain;
+        #[cfg(test)]
+        pub(crate) use super::super::ecstore_rpc::{verify_stream_auth_data_frame, verify_stream_auth_eof_frame};
         #[cfg(test)]
         pub(crate) use super::super::storage_contracts::{
             NS_SCANNER_BODY_SHA256_QUERY, NS_SCANNER_CAPABILITY_CHALLENGE_QUERY, NS_SCANNER_CYCLE_QUERY,
@@ -303,20 +352,44 @@ pub(crate) mod rpc_consumer {
         };
         pub(crate) use super::super::storage_contracts::{
             NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_V1,
-            PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, WALK_DIR_STREAM_COMPLETION_V1,
+            PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1,
+            STREAM_RESPONSE_FRAME_MAX_PAYLOAD, WALK_DIR_STREAM_COMPLETION_V1,
+        };
+        #[cfg(test)]
+        pub(crate) use super::super::storage_contracts::{
+            STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY, STREAM_RESPONSE_DATA_HEADER_LEN,
+            STREAM_RESPONSE_EOF_FRAME_LEN,
         };
         pub(crate) use super::super::{
-            DeleteOptions, DiskStore, RemoteBackgroundIo, StorageDiskRpcExt, WalkDirOptions, check_and_record_signed_rpc_nonce,
-            find_local_disk_by_ref_for_rpc, rpc_background_admission, sign_ns_scanner_capability_with_checkpoint_coverage,
-            sign_put_file_capability, verify_put_file_auth_trailer, verify_rpc_signature, with_remote_background_io,
+            DeleteOptions, DiskStore, RemoteBackgroundIo, StorageDiskRpcExt, WalkDirOptions,
+            check_and_record_signed_rpc_nonce_for_peer, encode_stream_auth_data_frame, encode_stream_auth_eof_frame,
+            find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc, rpc_background_admission,
+            sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
+            sign_ns_scanner_usage_watch_capability, sign_put_file_capability, verify_put_file_auth_trailer, verify_rpc_signature,
+            with_remote_background_io,
+        };
+    }
+
+    /// Server side of internode NIXL chunk reads (`nixl` feature).
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    pub(crate) mod nixl_read {
+        pub(crate) use super::super::check_and_record_signed_rpc_nonce;
+        pub(crate) use super::super::ecstore_disk::DiskAPI;
+        pub(crate) use super::super::find_local_disk_by_ref_for_rpc;
+        pub(crate) use rustfs_ecstore::api::disk::Disk;
+        pub(crate) use rustfs_ecstore::api::rpc::nixl::{
+            NIXL_BYTES_HEADER, NIXL_METADATA_HEADER, READ_FILE_NIXL_PATH, WRITE_FILE_NIXL_PATH,
         };
     }
 
     pub(crate) mod node_service {
         pub(crate) use super::super::ecstore_rpc::decode_heal_bucket_rpc_options;
+        pub(crate) use super::super::ecstore_rpc::{
+            PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, POOL_RELOAD_SIGNAL_SUBSYSTEM,
+        };
         pub(crate) use super::super::storage_contracts::{
             SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION,
-            SCANNER_ACTIVITY_V6_PROTOCOL_VERSION,
+            SCANNER_ACTIVITY_V6_PROTOCOL_VERSION, SCANNER_ACTIVITY_V7_PROTOCOL_VERSION,
         };
         pub(crate) use super::super::{
             BatchReadVersionReq, BatchReadVersionResp, CollectMetricsOpts, ConditionalFileUpdate, DeleteOptions, DiskError,
@@ -343,6 +416,8 @@ pub(crate) mod rpc_consumer {
             }
 
             pub(crate) mod bucket {
+                #[cfg(test)]
+                pub(crate) use super::super::super::super::contract::bucket::BucketInfo;
                 pub(crate) use super::super::super::super::contract::bucket::{
                     BucketOptions, DeleteBucketOptions, MakeBucketOptions,
                 };
@@ -354,6 +429,7 @@ pub(crate) mod rpc_consumer {
 pub(crate) mod runtime_sources_consumer {
     pub(crate) type ECStore = super::ECStore;
     pub(crate) type EndpointServerPools = super::EndpointServerPools;
+    pub(crate) type HealTopologyFingerprintCache = crate::storage::runtime_sources::HealTopologyFingerprintCache;
     pub(crate) type ServerContextSlot = super::ServerContextSlot;
     pub(crate) use crate::storage::runtime_sources;
     #[cfg(test)]
@@ -363,69 +439,47 @@ pub(crate) mod runtime_sources_consumer {
 pub(crate) mod heal_control_startup_consumer {
     #[cfg(test)]
     pub(crate) use crate::storage::rpc::node_service::heal::heal_topology_fingerprint;
-    pub(crate) use crate::storage::rpc::node_service::initialize_heal_topology_fingerprint;
+    pub(crate) use crate::storage::rpc::node_service::{compute_heal_topology_fingerprint, initialize_heal_topology_fingerprint};
 }
 
 pub(crate) mod s3_api_consumer {
     pub(crate) mod bucket {
         pub(crate) use super::super::super::s3_api::bucket::{
-            ListObjectVersionsParams, ListObjectsV2Params, build_list_buckets_output, build_list_object_versions_output,
-            build_list_objects_output, build_list_objects_v2_output, encode_list_objects_v2_continuation_token,
+            ListObjectVersionsParams, ListObjectsV2Params, encode_list_objects_v2_continuation_token,
             parse_list_object_versions_params, parse_list_objects_v2_params,
         };
-
-        pub(crate) mod contract {
-            pub(crate) mod bucket {
-                pub(crate) use super::super::super::super::contract::bucket::BucketInfo;
-            }
-
-            pub(crate) mod list {
-                pub(crate) use super::super::super::super::contract::list::{ListObjectVersionsInfo, ListObjectsV2Info};
-            }
-        }
-
-        pub(crate) type StorageObjectInfo = super::super::StorageObjectInfo;
-
-        pub(crate) use super::super::to_s3s_xml_etag;
     }
 
     pub(crate) mod common {
         pub(crate) use super::super::super::s3_api::common::rustfs_owner;
+        pub(crate) use super::super::super::s3_api::common::{RUSTFS_OWNER_DISPLAY_NAME, RUSTFS_OWNER_ID};
     }
 
     pub(crate) mod multipart {
         pub(crate) use super::super::super::s3_api::multipart::{
-            ListMultipartUploadsParams, build_list_multipart_uploads_output, build_list_parts_output,
-            parse_list_multipart_uploads_params, parse_list_parts_params, parse_upload_part_number,
+            ListMultipartUploadsParams, parse_list_multipart_uploads_params, parse_list_parts_params, parse_upload_part_number,
         };
 
         pub(crate) mod contract {
             pub(crate) mod multipart {
-                pub(crate) use super::super::super::super::contract::multipart::{
-                    ListMultipartsInfo, ListPartsInfo, MAX_MULTIPART_PART_NUMBER,
-                };
-
-                #[cfg(test)]
-                pub(crate) use super::super::super::super::contract::multipart::{MultipartInfo, PartInfo};
+                pub(crate) use super::super::super::super::contract::multipart::MAX_MULTIPART_PART_NUMBER;
             }
         }
-
-        pub(crate) use super::super::to_s3s_xml_etag;
     }
 
     pub(crate) mod tagging {
-        pub(crate) use super::super::super::s3_api::tagging::{
-            parse_copy_object_tags, resolve_copy_object_tags, validate_bucket_tag_set,
-        };
+        pub(crate) use super::super::super::s3_api::tagging::{parse_copy_object_tags, resolve_copy_object_tags};
     }
 }
 
 pub(crate) mod sse_consumer {
     pub(crate) use super::super::sse::{
-        EncryptionKeyKind, bucket_default_write_sse, build_ssec_read_headers, encryption_material_to_metadata,
-        extract_ssec_params_from_headers, extract_ssekms_context_from_headers, log_sse_kms_key_policy_mode,
-        map_get_object_reader_error, mark_encrypted_multipart_metadata, multipart_completion_authorization, stored_ssec_metadata,
+        EncryptionKeyKind, EncryptionMaterialExt, SseKmsPrincipalExt, bucket_default_write_sse, build_ssec_read_headers,
+        encryption_material_to_metadata, extract_ssec_params_from_headers, extract_ssekms_context_from_headers, init_sse_startup,
+        map_get_object_reader_error, mark_encrypted_multipart_metadata, multipart_completion_authorization,
+        requested_sse_kms_key_id, stored_ssec_metadata,
     };
+    pub(crate) use super::super::sse::{KmsKeyAuthorizer, ManagedSseRuntime, managed_read_encryption_resolver, sse_error};
     pub(crate) use super::{
         DecryptionRequest, EncryptionRequest, PrepareEncryptionRequest, SseKmsPrincipal, apply_bucket_default_lock_retention,
         authorize_sse_kms_multipart_write, authorize_sse_kms_object_read, classify_sse_read_response,
@@ -441,26 +495,34 @@ pub(crate) mod timeout_wrapper_consumer {
 
 pub(crate) mod tonic_service_consumer {
     #[cfg(test)]
+    pub(crate) use super::super::tonic_service::make_scanner_control_server;
+    #[cfg(test)]
     pub(crate) use super::super::tonic_service::make_server;
     #[cfg(test)]
     pub(crate) use super::super::tonic_service::{heal_topology_fingerprint, make_heal_control_server_for_source};
     pub(crate) use super::super::tonic_service::{
-        make_heal_control_server_with_cache, make_scanner_control_server, make_server_for_slot, make_tier_mutation_control_server,
+        make_heal_control_server_with_cache, make_scanner_control_server_for_slot, make_server_for_slot,
+        make_tier_mutation_control_server_for_slot,
     };
 }
 
 #[cfg(test)]
 pub(crate) mod test_consumer {
+    pub(crate) use super::super::access_owned::object_read::authorize_head_object;
+    pub(crate) use rustfs_ecstore::api::object::test_util::DeleteAfterObjectLockSnapshotBarrier;
     pub(crate) mod sse {
-        pub(crate) use super::super::super::sse::TestAuthorizationHooks;
-        pub(crate) use super::super::super::sse::tests::{RecordingKmsKeyAuthorizer, sse_kms_object_metadata};
+        pub(crate) use super::super::super::sse::{
+            KmsKeyAuthorizer, LocalSseDekProvider, RecordingKmsKeyAuthorizer, SseDekProvider, TestAuthorizationHooks,
+            kms_sse_dek_provider_for_test, reset_sse_dek_provider, set_sse_dek_provider_for_test, sse_kms_object_metadata,
+        };
+        pub(crate) use rustfs_sse::SseError;
     }
     pub(crate) use super::super::{
-        apply_cors_headers, apply_default_lock_retention_metadata, check_preconditions, decode_tags_to_map,
-        get_adaptive_buffer_size_with_profile, get_buffer_size_opt_in, matches_origin_pattern, parse_etag,
-        parse_object_lock_legal_hold, parse_object_lock_retention, process_lambda_configurations, process_queue_configurations,
-        process_topic_configurations, remove_object_lock_metadata_for_copy, remove_object_lock_retention_metadata,
-        validate_bucket_object_lock_enabled, validate_list_object_unordered_with_delimiter,
+        apply_cors_headers, apply_default_lock_retention_metadata, check_preconditions, check_preconditions_with_etag,
+        decode_tags_to_map, get_adaptive_buffer_size_with_profile, get_buffer_size_opt_in, matches_origin_pattern, parse_etag,
+        process_lambda_configurations, process_queue_configurations, process_topic_configurations,
+        remove_object_lock_metadata_for_copy, remove_object_lock_retention_metadata, validate_bucket_object_lock_enabled,
+        validate_list_object_unordered_with_delimiter,
     };
     pub(crate) use super::{
         BucketMetadata, DEFAULT_READ_BUFFER_SIZE, bucket_metadata_sys_initialized, get_global_bucket_metadata_sys,
@@ -470,15 +532,15 @@ pub(crate) mod test_consumer {
 }
 
 pub(crate) mod ecstore_admin {
-    pub(crate) use rustfs_ecstore::api::admin::{get_local_server_property, get_server_info};
+    pub(crate) use rustfs_ecstore::api::admin::{get_local_server_property, get_server_info_with_inventory};
 }
 
 pub(crate) mod ecstore_bucket {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::bucket::lifecycle::tier_delete_journal::test_util::install_all_v6_fleet_capability_proof;
     pub(crate) use rustfs_ecstore::api::bucket::{
-        bandwidth, bucket_target_sys, durability, lifecycle, metadata, metadata_sys, migration, object_lock, policy_sys,
-        remote_s3_client, replication, tagging, target, utils,
+        BucketIncarnationFenceGuard, bandwidth, bucket_target_sys, durability, etag, lifecycle, lockless_cache, metadata,
+        metadata_sys, migration, object_lock, policy_sys, remote_s3_client, replication, tagging, target, utils,
     };
     pub(crate) use rustfs_ecstore::api::bucket::{config_parse_mode, quota, versioning, versioning_sys};
 }
@@ -497,6 +559,7 @@ pub(crate) mod ecstore_client {
 }
 
 pub(crate) mod ecstore_compression {
+    pub(crate) use rustfs_ecstore::api::compression::DISK_COMPRESSION_EXCLUDED_CONTENT_TYPES;
     pub(crate) use rustfs_ecstore::api::compression::{
         MIN_DISK_COMPRESSIBLE_SIZE, is_disk_compressible, is_multipart_disk_compression_enabled,
     };
@@ -519,17 +582,18 @@ pub(crate) mod ecstore_config {
 
 pub(crate) mod ecstore_data_usage {
     pub(crate) use rustfs_ecstore::api::data_usage::{
-        apply_bucket_usage_memory_overlay, get_bucket_usage_memory, init_compression_total_memory_from_backend,
-        load_admin_data_usage_from_backend_cached, load_bucket_usage_from_backend_cached, load_data_usage_from_backend,
+        BucketUsagePendingReason, BucketUsageStatus, get_bucket_usage_memory, init_compression_total_memory_from_backend,
+        load_admin_data_usage_from_backend_cached, load_admin_data_usage_with_memory_overlay,
+        load_bucket_scan_progress_for_admin, load_bucket_usage_certification_from_backend_cached, load_data_usage_from_backend,
         lookup_degraded_bucket_usage_baseline, quota_object_size, record_bucket_delete_marker_memory,
         record_bucket_object_delete_memory, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
-        record_bucket_object_write_unknown_previous_memory, store_compression_total_in_backend,
+        record_bucket_object_write_unknown_previous_memory, store_compression_total_in_backend, verified_account_bucket_usage,
     };
     // Test-only observables for the rustfs/backlog#1306 revert detector.
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::data_usage::{
-        compute_bucket_usage, live_bucket_usage_computations, load_data_usage_from_backend_cached,
-        seed_bucket_usage_memory_for_test, store_data_usage_in_backend,
+        apply_bucket_usage_memory_overlay, compute_bucket_usage, live_bucket_usage_computations,
+        load_data_usage_from_backend_cached, seed_bucket_usage_memory_for_test, store_data_usage_in_backend,
     };
 }
 
@@ -550,7 +614,7 @@ pub(crate) mod ecstore_disk {
         RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo,
         RenameDataResp, SnapshotLeaseToken, UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout,
         is_quota_mutation_fence_path, require_source_condition, validate_batch_read_version_item_count,
-        with_remote_background_io,
+        validate_format_control_path, with_remote_background_io,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::disk::{
@@ -568,8 +632,8 @@ pub(crate) mod ecstore_error {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::error::PoolMetadataFailure;
     pub(crate) use rustfs_ecstore::api::error::{
-        Error, PoolMetadataError, Result, StorageError, is_err_bucket_not_found, is_err_invalid_upload_id,
-        is_err_object_not_found, is_err_version_not_found,
+        Error, PoolMetadataError, Result, StorageError, is_err_bucket_not_found, is_err_object_not_found,
+        is_err_version_not_found,
     };
 }
 
@@ -585,8 +649,8 @@ pub(crate) mod ecstore_global {
 
 pub(crate) mod ecstore_runtime {
     pub(crate) use rustfs_ecstore::api::runtime::{
-        InstanceContext, boot_time, bootstrap_ctx, bucket_monitor, deployment_id, endpoint_pools, global_lock_client,
-        global_lock_clients, global_tier_config_mgr, region, rustfs_port, setup_is_dist_erasure,
+        InstanceContext, ScannerUsageWatchRequest, boot_time, bootstrap_ctx, bucket_monitor, deployment_id, endpoint_pools,
+        global_lock_client, global_lock_clients, global_tier_config_mgr, region, rustfs_port, setup_is_dist_erasure,
     };
 }
 
@@ -604,8 +668,9 @@ pub(crate) mod ecstore_notification {
     pub(crate) use rustfs_ecstore::api::notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
         acquire_cross_pool_fence_fleet_proof, configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches,
-        get_global_notification_sys, ilm_recovery_export_local_process_epoch, mrf_lifecycle_reader_local_process_epoch,
-        new_global_notification_sys, start_remote_version_state_fleet_probe,
+        get_global_notification_sys, has_decommission_target_fence_fleet_proof, ilm_recovery_export_local_process_epoch,
+        mrf_lifecycle_reader_local_process_epoch, new_global_notification_sys, replace_remote_version_state_probe_topology,
+        start_remote_version_state_fleet_probe, trigger_fleet_capability_probe_refresh,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::notification::{
@@ -628,29 +693,60 @@ pub(crate) mod ecstore_rio {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rio::{DecryptReader, EncryptReader, HardLimitReader, Reader, boxed_reader};
     pub(crate) use rustfs_ecstore::api::rio::{
-        DynReader, HashReader, ReadStream, WriteEncryption, WritePlan, compression_metadata_value, wrap_reader,
+        DynReader, EtagAlgorithm, HashReader, ReadStream, WriteEncryption, WritePlan, compression_metadata_value, wrap_reader,
     };
 }
 
+/// ECStore surface of the S3-over-RDMA object transport (`cuobject`/`nixl` features).
+#[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+pub(crate) mod ecstore_rdma {
+    pub(crate) use rustfs_ecstore::api::object::{RegisteredSlabArena, ShardBuf, ShardEmitter, install_shard_arena};
+    #[cfg(feature = "nixl")]
+    pub(crate) use rustfs_ecstore::api::rpc::nixl::{NixlRecvBuffer, NixlRecvPool, install_nixl_recv_pool};
+}
+
+#[cfg(feature = "internode-transport")]
+pub(crate) mod ecstore_internode {
+    pub use ecstore_rpc::{
+        ExternalStreamAuth, InternodeDataTransport, InternodeDataTransportCapabilities, NsScannerCapabilityRequest,
+        NsScannerStreamRequest, ReadStreamRequest, TcpHttpInternodeDataTransport, WalkDirStreamRequest, WriteStreamRequest,
+    };
+    use rustfs_ecstore::api::rpc as ecstore_rpc;
+    pub(crate) use rustfs_ecstore::api::storage::external_rpc_disk;
+    pub type TransportError = super::DiskError;
+    pub type FileReader = super::FileReader;
+    pub type FileWriter = super::FileWriter;
+    pub type NsScannerCapabilityResponse = super::storage_contracts::NsScannerCapabilityResponse;
+}
+
 pub(crate) mod ecstore_rpc {
-    #[cfg(test)]
-    pub(crate) use rustfs_ecstore::api::rpc::verify_ns_scanner_capability_with_checkpoint_coverage;
+    #[cfg(any(feature = "internode-transport", all(feature = "nixl", target_os = "linux")))]
+    pub(crate) use rustfs_ecstore::api::rpc::check_and_record_signed_rpc_nonce;
     pub(crate) use rustfs_ecstore::api::rpc::{
         KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION, NetworkPeerProbeClient,
-        NetworkPeerProbeError, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, PeerRestClient, PeerS3Client,
-        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce,
-        decode_heal_bucket_rpc_options, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,
-        sign_ns_scanner_capability_with_checkpoint_coverage, sign_put_file_capability, sign_tonic_rpc_response_proof,
-        tonic_boot_epoch_challenge, tonic_boot_epoch_response_headers, tonic_rpc_auth_failure_reason,
-        verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
-        verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
-        verify_tonic_rpc_signature_with_bootstrap,
+        NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, PEER_RESTDRY_RUN, PEER_RESTSIGNAL,
+        PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerRestClient, PeerS3Client, SERVICE_SIGNAL_REFRESH_CONFIG,
+        SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamResponseAuthDomain, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer,
+        decode_heal_bucket_rpc_options, encode_stream_auth_data_frame, encode_stream_auth_eof_frame,
+        normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,
+        sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
+        sign_ns_scanner_usage_watch_capability, sign_put_file_capability, sign_tonic_rpc_response_proof,
+        tonic_boot_epoch_challenge, tonic_boot_epoch_response_headers_with_msgpack_capability,
+        tonic_msgpack_manifest_capability_requested, tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer,
+        verify_rpc_signature, verify_tonic_canonical_body_digest, verify_tonic_mutation_body_digest,
+        verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_rpc_signature_with_bootstrap_and_peer,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
         RpcReplayCacheAdmissionError, ScannerScopedDirtyUsageAckEntry, build_put_file_auth_trailer, gen_signature_headers,
-        gen_tonic_replay_scope_headers, gen_tonic_signature_headers, set_tonic_canonical_body_digest, verify_put_file_capability,
-        verify_tonic_boot_epoch_response, verify_tonic_rpc_response_proof,
+        gen_tonic_replay_scope_headers, gen_tonic_signature_headers, set_tonic_canonical_body_digest,
+        tonic_boot_epoch_response_headers, verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability,
+        verify_stream_auth_data_frame, verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response,
+        verify_tonic_rpc_response_proof,
+    };
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::rpc::{
+        verify_ns_scanner_capability_with_checkpoint_coverage, verify_ns_scanner_tier_registry_preflight_capability,
     };
 }
 
@@ -658,16 +754,26 @@ pub(crate) mod ecstore_object {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::object::GetObjectBodySource;
     pub(crate) use rustfs_ecstore::api::object::{
-        EncryptionResolutionError, EncryptionResolutionErrorKind, GetObjectBodyCacheHook, GetObjectBodyCacheHookLookup,
-        GetObjectReadCondition, GetObjectReadMetadata, ObjectEncryptionResolver, ObjectMutationHook,
-        PrepareSelectObjectSnapshotError, ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest,
+        DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
+        EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER,
+        EcBlockSizeHintOutcome, EncryptionResolutionError, EncryptionResolutionErrorKind, GetObjectBodyCacheHook,
+        GetObjectBodyCacheHookLookup, GetObjectReadCondition, GetObjectReadMetadata, ObjectEncryptionResolver,
+        ObjectMutationHook, PrepareSelectObjectSnapshotError, ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest,
         SelectObjectSnapshot, WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len,
         lookup_get_object_body_cache_hook, register_get_object_body_cache_hook, register_object_mutation_hook,
-        unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
+        resolve_ec_block_size_hint, unregister_get_object_body_cache_hook, unregister_object_mutation_hook,
+        with_get_object_read_condition,
     };
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    pub(crate) use rustfs_ecstore::api::object::{GetObjectSink, GetObjectSinkSegments, GetObjectSinkWriter};
 }
 
-#[cfg(all(test, feature = "rio-v2"))]
+pub(crate) use ecstore_object::{
+    DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY, EC_BLOCK_SIZE_HINT_REASON_HEADER,
+    EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER, EcBlockSizeHintOutcome, resolve_ec_block_size_hint,
+};
+
+#[cfg(all(test, feature = "m-compatible"))]
 pub(crate) mod ecstore_test_support {
     pub(crate) use rustfs_ecstore::api::bitrot::create_bitrot_reader;
     pub(crate) use rustfs_ecstore::api::disk::{DiskAPI, DiskOption, endpoint::Endpoint, new_disk};
@@ -701,9 +807,11 @@ pub(crate) mod ecstore_storage {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::storage::init_local_disks;
     pub(crate) use rustfs_ecstore::api::storage::{
-        BootstrapLocalTarget, ECStore, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, all_local_disk,
-        all_local_disk_path, find_local_disk_by_ref, find_local_disk_by_ref_for_rpc, init_local_disks_with_instance_ctx,
-        init_lock_clients, prewarm_local_disk_id_map_with_instance_ctx,
+        BootstrapLocalTarget, CandidateDiskFormatState, CandidateDiskProbeReport, DynamicECStoreHandle, ECStore,
+        PoolGeometrySummary, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, TopologyDiff, TopologyReloadMode,
+        TopologyTransitionKind, all_local_disk, all_local_disk_path, analyze_topology_transition, find_local_disk_by_ref,
+        find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc, init_local_disks_with_instance_ctx,
+        init_lock_clients, prewarm_local_disk_id_map_with_instance_ctx, summarize_endpoint_pools,
     };
 }
 
@@ -724,10 +832,8 @@ pub(crate) const BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX: &str =
     ecstore_bucket::metadata::BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX;
 pub(crate) const BUCKET_TABLE_CONFIG: &str = ecstore_bucket::metadata::BUCKET_TABLE_CONFIG;
 pub(crate) const BUCKET_TABLE_RESERVED_PREFIX: &str = ecstore_bucket::metadata::BUCKET_TABLE_RESERVED_PREFIX;
-pub(crate) const BUCKET_VERSIONING_CONFIG: &str = ecstore_bucket::metadata::BUCKET_VERSIONING_CONFIG;
 pub(crate) const BUCKET_WEBSITE_CONFIG: &str = ecstore_bucket::metadata::BUCKET_WEBSITE_CONFIG;
 pub(crate) const DEFAULT_READ_BUFFER_SIZE: usize = ecstore_set_disk::DEFAULT_READ_BUFFER_SIZE;
-pub(crate) const OBJECT_LOCK_CONFIG: &str = ecstore_bucket::metadata::OBJECT_LOCK_CONFIG;
 pub(crate) const PEER_RESTDRY_RUN: &str = ecstore_rpc::PEER_RESTDRY_RUN;
 pub(crate) const PEER_RESTSIGNAL: &str = ecstore_rpc::PEER_RESTSIGNAL;
 pub(crate) const PEER_RESTSUB_SYS: &str = ecstore_rpc::PEER_RESTSUB_SYS;
@@ -795,8 +901,8 @@ pub(crate) type GuardedDeleteVersionsPayload = ecstore_disk::GuardedDeleteVersio
 pub(crate) type FileReader = ecstore_disk::FileReader;
 pub(crate) type FileWriter = ecstore_disk::FileWriter;
 pub(crate) type SnapshotLeaseToken = ecstore_disk::SnapshotLeaseToken;
-pub(crate) type FS = super::ecfs::FS;
 pub(crate) type HashReader = ecstore_rio::HashReader;
+pub(crate) type EtagAlgorithm = ecstore_rio::EtagAlgorithm;
 pub(crate) type InstanceContext = ecstore_runtime::InstanceContext;
 pub(crate) type ServerContextSlot = crate::storage::runtime_sources::ServerContextSlot;
 pub(crate) type LocalPeerS3Client = ecstore_rpc::LocalPeerS3Client;
@@ -884,6 +990,14 @@ impl StorageReplicationPoolHandle {
         bucket: &str,
     ) -> Result<ecstore_bucket::replication::BucketReplicationResyncStatus> {
         self.inner.get_bucket_resync_status(bucket).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn read_durable_bucket_resync_status(
+        &self,
+        bucket: &str,
+    ) -> Result<ecstore_bucket::replication::BucketReplicationResyncStatus> {
+        self.inner.read_durable_bucket_resync_status(bucket).await
     }
 
     pub(crate) async fn cancel_bucket_resync(&self, opts: ecstore_bucket::replication::ResyncOpts) -> Result<()> {
@@ -1105,7 +1219,7 @@ pub(crate) async fn init_background_replication(store: Arc<ECStore>) {
     rustfs_scanner::set_scanner_dirty_usage_clear_observer(Some(Arc::new(move |cleared| {
         durable_dirty_usage_journal.clear_confirmed_buckets(cleared);
     })));
-    ecstore_bucket::replication::init_background_replication(store).await;
+    ecstore_bucket::replication::init_background_replication(Arc::new(store.dynamic_handle())).await;
 }
 
 /// Reconcile accepted (pending/started) resync intents into the bucket's
@@ -1326,14 +1440,23 @@ pub(crate) async fn try_migrate_bucket_metadata(store: Arc<ECStore>, buckets: &[
 }
 
 pub(crate) async fn try_migrate_iam_config(store: Arc<ECStore>) -> std::io::Result<()> {
-    // MinIO encrypts IAM identity/service-account files at rest with a key derived
-    // from the root credentials. Inject the IAM crate's decryption so those blobs
-    // are decrypted before normalization instead of being skipped as "incompatible".
-    let decrypt_fn: ecstore_bucket::migration::LegacyBlobDecryptFn =
-        Arc::new(|data: &[u8]| rustfs_iam::try_decrypt_iam_blob(data));
+    let decrypt_fn: ecstore_bucket::migration::LegacyIamBlobDecryptFn = Arc::new(decrypt_legacy_iam_blob);
     ecstore_bucket::migration::try_migrate_iam_config(store, Some(decrypt_fn))
         .await
         .map_err(ecstore_bucket::migration::migration_startup_error)
+}
+
+/// Recover the plaintext of an IAM record a MinIO server encrypted at rest, so
+/// the migration normalizes it instead of rejecting it as incompatible.
+///
+/// MinIO has two at-rest forms. Without a KMS, identity and service-account
+/// files are encrypted with a key derived from the root credentials; the IAM
+/// crate reads that form, and returns plaintext records unchanged. With a KMS
+/// configured, every `config/iam/*` object — `format.json` included — is
+/// encrypted under a KMS data key bound to `path`, which only a build with the
+/// MinIO read path can open, and only for MinIO's builtin static-secret KMS.
+fn decrypt_legacy_iam_blob(path: &str, data: &[u8]) -> Option<Vec<u8>> {
+    rustfs_iam::try_decrypt_iam_blob(data).or_else(|| crate::storage::sse::decrypt_minio_kms_iam_config(data, path))
 }
 
 pub(crate) fn init_ecstore_config() {
@@ -2039,28 +2162,116 @@ pub(crate) async fn get_bucket_metadata(bucket: &str) -> Result<Arc<BucketMetada
     ecstore_bucket::metadata_sys::get(bucket).await
 }
 
-pub(crate) async fn get_bucket_accelerate_config(
-    bucket: &str,
-) -> Result<(rustfs_gateway_types::persistence::PersistedAccelerateConfiguration, time::OffsetDateTime)> {
-    ecstore_bucket::metadata_sys::get_accelerate_config(bucket).await
+pub(crate) mod managed {
+    pub(crate) use super::BucketMetadata;
+    pub(crate) use super::ecstore_bucket::metadata::BUCKET_VECTOR_STORAGE_PREFIX;
+    pub(crate) use super::ecstore_bucket::metadata::{BUCKET_TAGGING_CONFIG, ConfigState};
+    pub(crate) use super::storage_contracts::DeleteAccounting;
+    use super::storage_contracts::MakeBucketOptions;
+    pub(crate) use super::storage_contracts::bucket::{
+        AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, ManagedTableId, StorageBucketId,
+    };
+    pub(crate) use super::storage_contracts::bucket::{
+        BucketIdentityError, ManagedBucketConfigMutation, ManagedBucketPrecheckError, ManagedObjectAccess, ManagedObjectOperation,
+    };
+    use super::{Arc, ECStore, Result, StorageError, ecstore_bucket};
+    pub(crate) use rustfs_heal_contracts::heal_channel::HealOpts;
+
+    pub(crate) type BucketIncarnationFenceGuard = ecstore_bucket::BucketIncarnationFenceGuard;
+
+    #[async_trait::async_trait]
+    pub(crate) trait ManagedBucketStorage: Send + Sync {
+        async fn get_managed_bucket_metadata(&self, bucket: &str) -> Result<Arc<BucketMetadata>>;
+
+        async fn acquire_managed_bucket_fence(&self, bucket: &str, expected: uuid::Uuid) -> Result<BucketIncarnationFenceGuard>;
+
+        fn validate_managed_bucket_fence(&self, guard: &BucketIncarnationFenceGuard, bucket: &str) -> Result<()>;
+    }
+
+    #[async_trait::async_trait]
+    impl ManagedBucketStorage for ECStore {
+        async fn get_managed_bucket_metadata(&self, bucket: &str) -> Result<Arc<BucketMetadata>> {
+            get_bucket_metadata(self, bucket).await
+        }
+
+        async fn acquire_managed_bucket_fence(&self, bucket: &str, expected: uuid::Uuid) -> Result<BucketIncarnationFenceGuard> {
+            acquire_bucket_incarnation_fence(self, bucket, expected).await
+        }
+
+        fn validate_managed_bucket_fence(&self, guard: &BucketIncarnationFenceGuard, bucket: &str) -> Result<()> {
+            self.validate_bucket_incarnation_fence(guard, bucket)
+        }
+    }
+
+    pub(crate) async fn get_bucket_metadata(store: &ECStore, bucket: &str) -> Result<Arc<BucketMetadata>> {
+        store.get_bucket_metadata_from_disk(bucket).await
+    }
+
+    pub(crate) async fn acquire_bucket_incarnation_fence(
+        store: &ECStore,
+        bucket: &str,
+        expected: uuid::Uuid,
+    ) -> Result<BucketIncarnationFenceGuard> {
+        store.acquire_bucket_incarnation_fence(bucket, expected).await
+    }
+
+    pub(crate) fn validate_bucket_incarnation_fence(
+        store: &ECStore,
+        guard: &BucketIncarnationFenceGuard,
+        bucket: &str,
+    ) -> Result<()> {
+        store.validate_bucket_incarnation_fence(guard, bucket)
+    }
+
+    pub(crate) async fn make_managed_bucket(
+        store: &ECStore,
+        identity: &BucketHandle,
+        encryption_config_xml: &[u8],
+        tagging_config_xml: &[u8],
+        opts: &MakeBucketOptions,
+    ) -> Result<()> {
+        store
+            .make_managed_bucket(identity, encryption_config_xml, tagging_config_xml, opts)
+            .await
+    }
+
+    pub(crate) async fn mutate_managed_bucket_config_with_precheck<P, PFut, E>(
+        store: &ECStore,
+        identity: &BucketHandle,
+        mutation: ManagedBucketConfigMutation,
+        precheck: P,
+    ) -> core::result::Result<time::OffsetDateTime, ManagedBucketPrecheckError<E, StorageError>>
+    where
+        P: FnOnce(&BucketMetadata) -> PFut + Send,
+        PFut: std::future::Future<Output = core::result::Result<(), E>> + Send,
+    {
+        store
+            .mutate_managed_bucket_config_with_precheck(identity, mutation, precheck)
+            .await
+    }
+
+    pub(crate) async fn delete_managed_bucket_with_precheck_and_preparation<P, PFut, F, Fut, E>(
+        store: &Arc<ECStore>,
+        identity: &BucketHandle,
+        precheck: P,
+        prepare: F,
+    ) -> core::result::Result<(), ManagedBucketPrecheckError<E, StorageError>>
+    where
+        P: FnOnce(&BucketMetadata) -> PFut + Send,
+        PFut: std::future::Future<Output = core::result::Result<(), E>> + Send,
+        F: FnOnce(Arc<BucketIncarnationFenceGuard>) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
+        store
+            .delete_managed_bucket_with_precheck_and_preparation(identity, precheck, prepare)
+            .await
+    }
 }
 
 pub(crate) async fn get_bucket_cors_config(
     bucket: &str,
 ) -> Result<(rustfs_gateway_types::cors_tagging::PersistedCorsConfiguration, time::OffsetDateTime)> {
     ecstore_bucket::metadata_sys::get_cors_config(bucket).await
-}
-
-pub(crate) async fn get_bucket_logging_config(
-    bucket: &str,
-) -> Result<(rustfs_gateway_types::persistence::PersistedBucketLoggingStatus, time::OffsetDateTime)> {
-    ecstore_bucket::metadata_sys::get_logging_config(bucket).await
-}
-
-pub(crate) async fn get_bucket_object_lock_config(
-    bucket: &str,
-) -> Result<(rustfs_gateway_types::persistence::PersistedObjectLockConfiguration, time::OffsetDateTime)> {
-    ecstore_bucket::metadata_sys::get_object_lock_config(bucket).await
 }
 
 pub(crate) async fn persist_force_delete_intent(
@@ -2078,15 +2289,6 @@ pub(crate) async fn complete_force_delete_intent(api: Arc<ECStore>, operation_id
     ecstore_bucket::replication::complete_force_delete_intent(api, operation_id).await
 }
 
-pub(crate) async fn get_bucket_request_payment_config(
-    bucket: &str,
-) -> Result<(
-    rustfs_gateway_types::persistence::PersistedRequestPaymentConfiguration,
-    time::OffsetDateTime,
-)> {
-    ecstore_bucket::metadata_sys::get_request_payment_config(bucket).await
-}
-
 pub(crate) async fn get_bucket_sse_config(
     bucket: &str,
 ) -> Result<(
@@ -2094,12 +2296,6 @@ pub(crate) async fn get_bucket_sse_config(
     time::OffsetDateTime,
 )> {
     ecstore_bucket::metadata_sys::get_sse_config(bucket).await
-}
-
-pub(crate) async fn get_bucket_website_config(
-    bucket: &str,
-) -> Result<(rustfs_gateway_types::persistence::PersistedWebsiteConfiguration, time::OffsetDateTime)> {
-    ecstore_bucket::metadata_sys::get_website_config(bucket).await
 }
 
 pub(crate) async fn get_bucket_website_config_for_store(
@@ -2117,7 +2313,7 @@ pub(crate) async fn get_bucket_website_config_for_store(
 
 pub(crate) fn validate_website_configuration(
     config: &rustfs_gateway_types::persistence::PersistedWebsiteConfiguration,
-) -> s3s::S3Result<()> {
+) -> rustfs_s3_types::S3Result<()> {
     if config.redirect_all_requests_to.is_some()
         && (config.index_document.is_some() || config.error_document.is_some() || config.routing_rules.is_some())
     {
@@ -2199,7 +2395,7 @@ pub(crate) fn validate_website_configuration(
     Ok(())
 }
 
-fn validate_website_redirect_host(host: &str) -> s3s::S3Result<()> {
+fn validate_website_redirect_host(host: &str) -> rustfs_s3_types::S3Result<()> {
     let url =
         url::Url::parse(&format!("http://{host}/")).map_err(|_| website_config_error("website redirect host is invalid"))?;
     if url.host_str().is_none()
@@ -2214,8 +2410,8 @@ fn validate_website_redirect_host(host: &str) -> s3s::S3Result<()> {
     Ok(())
 }
 
-fn website_config_error(message: &'static str) -> s3s::S3Error {
-    s3s::S3Error::with_message(s3s::S3ErrorCode::MalformedXML, message)
+fn website_config_error(message: &'static str) -> rustfs_s3_types::S3Error {
+    rustfs_s3_types::S3Error::with_message(rustfs_s3_types::S3ErrorCode::MalformedXML, message)
 }
 
 #[cfg(test)]
@@ -2303,17 +2499,19 @@ pub(crate) fn add_object_lock_years(dt: time::OffsetDateTime, years: i32) -> tim
 }
 
 pub(crate) fn check_retention_for_modification(
-    user_defined: &std::collections::HashMap<String, String>,
+    object_lock_config_state: &ecstore_bucket::metadata_sys::ObjectLockConfigState,
+    obj_info: &ObjectInfo,
     new_mode: Option<&str>,
     new_retain_until: Option<time::OffsetDateTime>,
     bypass_governance: bool,
-) -> Option<ObjectLockBlockReason> {
+) -> Result<Option<ObjectLockBlockReason>> {
     // The gate compares the requested mode literally against the canonical
     // persisted mode, so only the exact canonical spelling maps to a typed
     // mode; anything else stays `None` and is judged as a mode change.
     let new_mode = new_mode.and_then(ecstore_bucket::object_lock::types::RetentionMode::parse_exact);
     ecstore_bucket::object_lock::objectlock_sys::check_retention_for_modification(
-        user_defined,
+        object_lock_config_state,
+        obj_info,
         new_mode,
         new_retain_until,
         bypass_governance,
@@ -2326,33 +2524,12 @@ pub(crate) async fn record_replication_proxy(bucket: &str, api: &str, is_err: bo
     }
 }
 
-pub(crate) fn decode_tags(tags: &str) -> Vec<s3s::dto::Tag> {
-    tags_to_s3s(ecstore_bucket::tagging::decode_tags(tags))
-}
-
 pub(crate) fn decode_tags_to_map(tags: &str) -> std::collections::HashMap<String, String> {
     ecstore_bucket::tagging::decode_tags_to_map(tags)
 }
 
-pub(crate) fn encode_tags(tags: Vec<s3s::dto::Tag>) -> String {
-    ecstore_bucket::tagging::encode_tags(tags_from_s3s(tags))
-}
-
-/// Writes an s3s response body for test assertions. Bucket configurations go
-/// through `ecstore_bucket::utils::serialize`, which owns their persisted form.
-#[cfg(test)]
-pub(crate) fn serialize<T: s3s::xml::Serialize>(val: &T) -> s3s::xml::SerResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(256);
-    val.serialize(&mut s3s::xml::Serializer::new(&mut buf))?;
-    Ok(buf)
-}
-
 pub(crate) fn is_err_bucket_not_found(err: &Error) -> bool {
     ecstore_error::is_err_bucket_not_found(err)
-}
-
-pub(crate) fn is_err_invalid_upload_id(err: &Error) -> bool {
-    ecstore_error::is_err_invalid_upload_id(err)
 }
 
 pub(crate) fn is_err_object_not_found(err: &Error) -> bool {
@@ -2367,8 +2544,8 @@ pub(crate) fn get_global_lock_client() -> Option<Arc<dyn rustfs_lock::client::Lo
     ecstore_runtime::global_lock_client()
 }
 
-pub(crate) fn get_global_lock_clients()
--> Option<&'static std::collections::HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>> {
+pub(crate) fn get_global_lock_clients() -> Option<Arc<std::collections::HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>>>
+{
     ecstore_runtime::global_lock_clients()
 }
 
@@ -2384,8 +2561,8 @@ pub(crate) fn get_global_deployment_id() -> Option<String> {
     ecstore_runtime::deployment_id()
 }
 
-pub(crate) fn get_global_region() -> Option<s3s::region::Region> {
-    ecstore_runtime::region().map(Into::into)
+pub(crate) fn get_global_region() -> Option<rustfs_s3_types::Region> {
+    ecstore_runtime::region()
 }
 
 pub(crate) fn global_rustfs_port() -> u16 {
@@ -2425,6 +2602,7 @@ pub(crate) fn verify_rpc_signature(url: &str, method: &http::Method, headers: &h
     ecstore_rpc::verify_rpc_signature(url, method, headers)
 }
 
+#[cfg(any(feature = "internode-transport", all(feature = "nixl", target_os = "linux")))]
 pub(crate) fn check_and_record_signed_rpc_nonce(
     headers: &http::HeaderMap,
     nonce: uuid::Uuid,
@@ -2433,6 +2611,40 @@ pub(crate) fn check_and_record_signed_rpc_nonce(
     backend: &'static str,
 ) -> std::io::Result<()> {
     ecstore_rpc::check_and_record_signed_rpc_nonce(headers, nonce, rpc_path, operation, backend)
+}
+
+pub(crate) fn check_and_record_signed_rpc_nonce_for_peer(
+    headers: &http::HeaderMap,
+    nonce: uuid::Uuid,
+    rpc_path: &str,
+    operation: &'static str,
+    backend: &'static str,
+    peer: Option<std::net::IpAddr>,
+) -> std::io::Result<()> {
+    ecstore_rpc::check_and_record_signed_rpc_nonce_for_peer(headers, nonce, rpc_path, operation, backend, peer)
+}
+
+pub(crate) fn encode_stream_auth_data_frame(
+    domain: ecstore_rpc::StreamResponseAuthDomain,
+    url: &str,
+    method: &http::Method,
+    nonce: uuid::Uuid,
+    seq: u64,
+    payload: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    ecstore_rpc::encode_stream_auth_data_frame(domain, url, method, nonce, seq, payload)
+}
+
+pub(crate) fn encode_stream_auth_eof_frame(
+    domain: ecstore_rpc::StreamResponseAuthDomain,
+    url: &str,
+    method: &http::Method,
+    nonce: uuid::Uuid,
+    seq: u64,
+    total_bytes: u64,
+    running_sha256: &[u8; 32],
+) -> std::io::Result<[u8; 89]> {
+    ecstore_rpc::encode_stream_auth_eof_frame(domain, url, method, nonce, seq, total_bytes, running_sha256)
 }
 
 pub(crate) fn verify_put_file_auth_trailer(
@@ -2444,17 +2656,35 @@ pub(crate) fn verify_put_file_auth_trailer(
     ecstore_rpc::verify_put_file_auth_trailer(url, method, nonce, trailer)
 }
 
-pub(crate) fn sign_ns_scanner_capability_with_checkpoint_coverage(
+pub(crate) fn sign_ns_scanner_tier_registry_preflight_capability(
+    challenge: uuid::Uuid,
+    server_epoch: uuid::Uuid,
+) -> std::io::Result<Vec<u8>> {
+    ecstore_rpc::sign_ns_scanner_tier_registry_preflight_capability(challenge, server_epoch)
+}
+
+pub(crate) fn sign_ns_scanner_usage_watch_capability(
+    challenge: uuid::Uuid,
+    server_epoch: uuid::Uuid,
+) -> std::io::Result<Vec<u8>> {
+    ecstore_rpc::sign_ns_scanner_usage_watch_capability(challenge, server_epoch)
+}
+
+pub(crate) fn sign_ns_scanner_capability_with_usage_capabilities(
     challenge: uuid::Uuid,
     server_epoch: uuid::Uuid,
     supports_tier_registry_generation: bool,
     supports_checkpoint_coverage: bool,
+    supports_durable_progress: bool,
+    supports_complete_observation: bool,
 ) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::sign_ns_scanner_capability_with_checkpoint_coverage(
+    ecstore_rpc::sign_ns_scanner_capability_with_usage_capabilities(
         challenge,
         server_epoch,
         supports_tier_registry_generation,
         supports_checkpoint_coverage,
+        supports_durable_progress,
+        supports_complete_observation,
     )
 }
 
@@ -2466,13 +2696,14 @@ pub(crate) fn sign_put_file_capability(
     ecstore_rpc::sign_put_file_capability(challenge, server_epoch, version)
 }
 
-pub(crate) fn verify_tonic_rpc_signature_with_bootstrap(
+pub(crate) fn verify_tonic_rpc_signature_with_bootstrap_and_peer(
     audience: &str,
     path: &str,
     headers: &http::HeaderMap,
     allow_replay_scope_bootstrap: bool,
+    peer: Option<std::net::IpAddr>,
 ) -> std::io::Result<()> {
-    ecstore_rpc::verify_tonic_rpc_signature_with_bootstrap(audience, path, headers, allow_replay_scope_bootstrap)
+    ecstore_rpc::verify_tonic_rpc_signature_with_bootstrap_and_peer(audience, path, headers, allow_replay_scope_bootstrap, peer)
 }
 
 pub(crate) fn rpc_auth_is_resource_exhausted(error: &std::io::Error) -> bool {
@@ -2487,8 +2718,21 @@ pub(crate) fn tonic_boot_epoch_challenge(headers: &http::HeaderMap) -> std::io::
     ecstore_rpc::tonic_boot_epoch_challenge(headers)
 }
 
+#[cfg(test)]
 pub(crate) fn tonic_boot_epoch_response_headers(audience: &str, challenge: uuid::Uuid) -> std::io::Result<http::HeaderMap> {
     ecstore_rpc::tonic_boot_epoch_response_headers(audience, challenge)
+}
+
+pub(crate) fn tonic_boot_epoch_response_headers_with_msgpack_capability(
+    audience: &str,
+    challenge: uuid::Uuid,
+    include_msgpack_manifest: bool,
+) -> std::io::Result<http::HeaderMap> {
+    ecstore_rpc::tonic_boot_epoch_response_headers_with_msgpack_capability(audience, challenge, include_msgpack_manifest)
+}
+
+pub(crate) fn tonic_msgpack_manifest_capability_requested(headers: &http::HeaderMap) -> bool {
+    ecstore_rpc::tonic_msgpack_manifest_capability_requested(headers)
 }
 
 pub(crate) fn verify_tonic_canonical_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
@@ -2509,67 +2753,6 @@ pub(crate) fn verify_tonic_mutation_body_digest_reject_unsigned<T>(
 #[cfg(test)]
 pub(crate) fn set_tonic_canonical_body_digest<T>(request: &mut tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
     ecstore_rpc::set_tonic_canonical_body_digest(request, canonical_body)
-}
-
-/// Convert a raw stored ETag into the strongly-typed `s3s::dto::ETag`.
-///
-/// Supports already quoted (`"abc"`), weak (`W/"abc"`), or plain (`abc`) values.
-pub(crate) fn to_s3s_etag(etag: &str) -> s3s::dto::ETag {
-    use s3s::dto::ETag;
-
-    if let Some(rest) = etag.strip_prefix("W/\"") {
-        if let Some(body) = rest.strip_suffix('"') {
-            return ETag::Weak(body.to_string());
-        }
-        return ETag::Weak(rest.to_string());
-    }
-
-    if let Some(body) = etag.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
-        return ETag::Strong(body.to_string());
-    }
-
-    ETag::Strong(etag.to_string())
-}
-
-#[cfg(test)]
-mod to_s3s_etag_tests {
-    use super::to_s3s_etag;
-    use s3s::dto::ETag;
-
-    #[test]
-    fn test_to_s3s_etag() {
-        // Test unquoted ETag - should become strong etag
-        assert_eq!(
-            to_s3s_etag("6af8d12c0c74b78094884349f3c8a079"),
-            ETag::Strong("6af8d12c0c74b78094884349f3c8a079".to_string())
-        );
-
-        assert_eq!(
-            to_s3s_etag("\"6af8d12c0c74b78094884349f3c8a079\""),
-            ETag::Strong("6af8d12c0c74b78094884349f3c8a079".to_string())
-        );
-
-        assert_eq!(
-            to_s3s_etag("W/\"6af8d12c0c74b78094884349f3c8a079\""),
-            ETag::Weak("6af8d12c0c74b78094884349f3c8a079".to_string())
-        );
-
-        assert_eq!(to_s3s_etag(""), ETag::Strong(String::new()));
-
-        assert_eq!(to_s3s_etag("\"incomplete"), ETag::Strong("\"incomplete".to_string()));
-
-        assert_eq!(to_s3s_etag("incomplete\""), ETag::Strong("incomplete\"".to_string()));
-    }
-}
-
-/// The pinned s3s XML serializer writes ETag values as raw text. Escape only
-/// at XML response boundaries; HTTP headers and conditional comparisons keep
-/// the original stored value. Existing unsafe ETags must remain listable.
-pub(crate) fn to_s3s_xml_etag(etag: &str) -> s3s::dto::ETag {
-    let mut etag = to_s3s_etag(etag);
-    let (s3s::dto::ETag::Strong(value) | s3s::dto::ETag::Weak(value)) = &mut etag;
-    *value = quick_xml::escape::escape(value.as_str()).into_owned();
-    etag
 }
 
 pub(crate) fn table_catalog_path_hash(value: &str) -> String {
@@ -2607,10 +2790,6 @@ pub(crate) fn is_valid_storage_class(storage_class: &str) -> bool {
     ecstore_set_disk::is_valid_storage_class(storage_class)
 }
 
-pub(crate) fn effective_storage_class<'a>(stored_class: Option<&'a str>, completed_transition_tier: Option<&'a str>) -> &'a str {
-    ecstore_config::storageclass::effective_class(stored_class, completed_transition_tier)
-}
-
 pub(crate) fn register_event_dispatch_hook<F>(hook: F) -> bool
 where
     F: Fn(EventArgs) + Send + Sync + 'static,
@@ -2641,14 +2820,8 @@ pub(crate) async fn find_local_disk_by_ref_for_rpc(disk_ref: &str) -> std::resul
     ecstore_storage::find_local_disk_by_ref_for_rpc(disk_ref).await
 }
 
-pub(crate) trait StorageVersioningConfigExt {
-    fn enabled(&self) -> bool;
-}
-
-impl StorageVersioningConfigExt for rustfs_gateway_types::persistence::PersistedVersioningConfiguration {
-    fn enabled(&self) -> bool {
-        <rustfs_gateway_types::persistence::PersistedVersioningConfiguration as ecstore_bucket::versioning::VersioningApi>::enabled(self)
-    }
+pub(crate) async fn find_local_disk_by_ref_for_scanner_rpc(disk_ref: &str) -> std::result::Result<Option<DiskStore>, DiskError> {
+    ecstore_storage::find_local_disk_by_ref_for_scanner_rpc(disk_ref).await
 }
 
 pub(crate) type GetObjectReader = <ECStore as contract::object::ObjectIO>::GetObjectReader;
@@ -2664,197 +2837,9 @@ pub(crate) async fn init_compression_total_memory_from_backend(store: Arc<ECStor
     ecstore_data_usage::init_compression_total_memory_from_backend(store).await
 }
 
-// Bucket configurations cross the legacy S3 edge by writing one codec's XML and
-// reading it with the other (rustfs/backlog#2745). The byte goldens in
-// `crates/ecstore/tests/bucket_config_goldens.rs` pin both codecs to the same
-// bytes for every family, so each direction is lossless for every document
-// either side produces. Tagging converts field by field because it carries no
-// XML of its own on this path. DELETE BY T4.1 (rustfs/backlog#2783) with the
-// rest of the legacy edge.
-/// Reads the persisted shape of a request configuration through the legacy writer.
-///
-/// A document the legacy edge accepted but the persisted reader refuses is
-/// answered as `MalformedXML`, the code the old codec used for its own refusals.
-pub(crate) fn persisted_from_s3s<S, T>(value: &S) -> s3s::S3Result<T>
-where
-    S: s3s::xml::Serialize,
-    T: ecstore_bucket::utils::BucketConfigXml,
-{
-    let mut buf = Vec::with_capacity(256);
-    {
-        let mut ser = s3s::xml::Serializer::new(&mut buf);
-        value
-            .serialize(&mut ser)
-            .map_err(|err| s3s::S3Error::with_message(s3s::S3ErrorCode::MalformedXML, err.to_string()))?;
-    }
-    ecstore_bucket::utils::deserialize::<T>(&buf)
-        .map_err(|err| s3s::S3Error::with_message(s3s::S3ErrorCode::MalformedXML, err.to_string()))
-}
-
-/// Renders a persisted configuration as the DTO the legacy edge answers with.
-pub(crate) fn persisted_to_s3s<T, S>(value: &T) -> s3s::S3Result<S>
-where
-    T: ecstore_bucket::utils::BucketConfigXml,
-    S: for<'xml> s3s::xml::Deserialize<'xml>,
-{
-    let internal = |err: &dyn std::fmt::Display| s3s::S3Error::with_message(s3s::S3ErrorCode::InternalError, err.to_string());
-    let bytes = ecstore_bucket::utils::serialize(value).map_err(|err| internal(&err))?;
-    let mut de = s3s::xml::Deserializer::new(&bytes);
-    let value = S::deserialize(&mut de).map_err(|err| internal(&err))?;
-    de.expect_eof().map_err(|err| internal(&err))?;
-    Ok(value)
-}
-
-pub(crate) fn tags_from_s3s(tags: Vec<s3s::dto::Tag>) -> Vec<rustfs_gateway_types::cors_tagging::PersistedTag> {
-    tags.into_iter()
-        .map(|tag| rustfs_gateway_types::cors_tagging::PersistedTag {
-            key: tag.key,
-            value: tag.value,
-        })
-        .collect()
-}
-
-pub(crate) fn tags_to_s3s(tags: Vec<rustfs_gateway_types::cors_tagging::PersistedTag>) -> Vec<s3s::dto::Tag> {
-    tags.into_iter()
-        .map(|tag| s3s::dto::Tag {
-            key: tag.key,
-            value: tag.value,
-        })
-        .collect()
-}
-
-pub(crate) fn tagging_from_s3s(value: &s3s::dto::Tagging) -> rustfs_gateway_types::cors_tagging::PersistedTagging {
-    rustfs_gateway_types::cors_tagging::PersistedTagging {
-        tag_set: tags_from_s3s(value.tag_set.clone()),
-    }
-}
-
-pub(crate) fn tagging_to_s3s(value: &rustfs_gateway_types::cors_tagging::PersistedTagging) -> s3s::dto::Tagging {
-    s3s::dto::Tagging {
-        tag_set: tags_to_s3s(value.tag_set.clone()),
-    }
-}
-
 #[cfg(test)]
-mod bucket_config_compat_tests {
-    use super::{persisted_from_s3s, persisted_to_s3s, tagging_from_s3s, tagging_to_s3s};
-    use rustfs_gateway_types::cors_tagging::PersistedCorsConfiguration;
-    use rustfs_gateway_types::persistence::{
-        PersistedBucketEncryptionConfiguration, PersistedObjectLockConfiguration, PersistedVersioningConfiguration,
-        PersistedWebsiteConfiguration,
-    };
-    use s3s::dto::{
-        CORSConfiguration, CORSRule, DefaultRetention, ErrorDocument, ExcludedPrefix, IndexDocument, ObjectLockConfiguration,
-        ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule, ServerSideEncryption, ServerSideEncryptionByDefault,
-        ServerSideEncryptionConfiguration, ServerSideEncryptionRule, VersioningConfiguration, WebsiteConfiguration,
-    };
-    use s3s::dto::{Tag, Tagging};
-
-    #[test]
-    fn versioning_round_trips_including_the_minio_extensions() {
-        let input = VersioningConfiguration {
-            exclude_folders: Some(true),
-            excluded_prefixes: Some(vec![ExcludedPrefix {
-                prefix: Some("tmp/".to_owned()),
-            }]),
-            mfa_delete: None,
-            status: Some(s3s::dto::BucketVersioningStatus::from_static(s3s::dto::BucketVersioningStatus::ENABLED)),
-        };
-        let persisted: PersistedVersioningConfiguration = persisted_from_s3s(&input).expect("convert");
-        assert_eq!(persisted.status.as_deref(), Some("Enabled"));
-        assert_eq!(persisted.exclude_folders, Some(true));
-        assert_eq!(persisted.excluded_prefixes, Some(vec![Some("tmp/".to_owned())]));
-        let back: VersioningConfiguration = persisted_to_s3s(&persisted).expect("convert back");
-        assert_eq!(back, input);
-    }
-
-    #[test]
-    fn an_unknown_versioning_status_survives_the_round_trip_for_the_use_case_to_refuse() {
-        let input = VersioningConfiguration {
-            status: Some(s3s::dto::BucketVersioningStatus::from_static("Invalid")),
-            ..Default::default()
-        };
-        let persisted: PersistedVersioningConfiguration = persisted_from_s3s(&input).expect("convert");
-        assert_eq!(persisted.status.as_deref(), Some("Invalid"));
-    }
-
-    #[test]
-    fn object_lock_round_trips_the_default_retention() {
-        let input = ObjectLockConfiguration {
-            object_lock_enabled: Some(ObjectLockEnabled::from_static(ObjectLockEnabled::ENABLED)),
-            rule: Some(ObjectLockRule {
-                default_retention: Some(DefaultRetention {
-                    days: Some(30),
-                    mode: Some(ObjectLockRetentionMode::from_static(ObjectLockRetentionMode::GOVERNANCE)),
-                    years: None,
-                }),
-            }),
-        };
-        let persisted: PersistedObjectLockConfiguration = persisted_from_s3s(&input).expect("convert");
-        assert_eq!(persisted.object_lock_enabled.as_deref(), Some("Enabled"));
-        let back: ObjectLockConfiguration = persisted_to_s3s(&persisted).expect("convert back");
-        assert_eq!(back, input);
-    }
-
-    #[test]
-    fn encryption_cors_and_website_round_trip() {
-        let encryption = ServerSideEncryptionConfiguration {
-            rules: vec![ServerSideEncryptionRule {
-                apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
-                    kms_master_key_id: Some("key".to_owned()),
-                    sse_algorithm: ServerSideEncryption::from_static(ServerSideEncryption::AWS_KMS),
-                }),
-                blocked_encryption_types: None,
-                bucket_key_enabled: Some(true),
-            }],
-        };
-        let persisted: PersistedBucketEncryptionConfiguration = persisted_from_s3s(&encryption).expect("convert");
-        let back: ServerSideEncryptionConfiguration = persisted_to_s3s(&persisted).expect("convert back");
-        assert_eq!(back, encryption);
-
-        let cors = CORSConfiguration {
-            cors_rules: vec![CORSRule {
-                allowed_headers: Some(vec!["*".to_owned()]),
-                allowed_methods: vec!["GET".to_owned()],
-                allowed_origins: vec!["https://example.com".to_owned()],
-                expose_headers: None,
-                id: Some("r".to_owned()),
-                max_age_seconds: Some(60),
-            }],
-        };
-        let persisted: PersistedCorsConfiguration = persisted_from_s3s(&cors).expect("convert");
-        let back: CORSConfiguration = persisted_to_s3s(&persisted).expect("convert back");
-        assert_eq!(back, cors);
-
-        let website = WebsiteConfiguration {
-            error_document: Some(ErrorDocument {
-                key: "404.html".to_owned(),
-            }),
-            index_document: Some(IndexDocument {
-                suffix: "index.html".to_owned(),
-            }),
-            redirect_all_requests_to: None,
-            routing_rules: None,
-        };
-        let persisted: PersistedWebsiteConfiguration = persisted_from_s3s(&website).expect("convert");
-        let back: WebsiteConfiguration = persisted_to_s3s(&persisted).expect("convert back");
-        assert_eq!(back, website);
-    }
-
-    #[test]
-    fn tagging_keeps_keyless_tags() {
-        let tagging = Tagging {
-            tag_set: vec![
-                Tag {
-                    key: Some("k".to_owned()),
-                    value: Some("v".to_owned()),
-                },
-                Tag { key: None, value: None },
-            ],
-        };
-        assert_eq!(tagging_to_s3s(&tagging_from_s3s(&tagging)), tagging);
-    }
-}
+#[path = "storage_api_test.rs"]
+mod bucket_config_compat_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3097,5 +3082,65 @@ mod tests {
             },
         );
         assert!(!apply_active_resync_intents("bucket-a", &mut targets, &only_orphan));
+    }
+}
+
+#[cfg(test)]
+mod legacy_iam_blob_tests {
+    use super::decrypt_legacy_iam_blob;
+
+    /// `config/iam/format.json` exactly as a MinIO server started with
+    /// `MINIO_KMS_SECRET_KEY=compat-key:<the key below>` wrote it, reassembled
+    /// from the drives of a 4-drive erasure set.
+    const MINIO_KMS_IAM_FORMAT_BLOB_HEX: &str = "01c10000007b226b65796964223a22636f6d7061742d6b6579222c226b6d736b6579223a22645a334538415a4d3148566c336148346e33706e74646c6f57366c4d536c66725465546a7070504d786f464e30454e32443373504e4a6c5371623678764c6e4c58384c516f715673723857624654625748537339576a71774a4339643569374157334d3241513d3d222c22616c676f726974686d223a2243686143686132302d506f6c7931333035222c226e6f6e6365223a224d586d54506668593950553d227d88ec07cab8d47f3d2df4055a77f3ed11c6c0e126236afcbfefcd80a0e5";
+
+    /// Base64 of `SHA-256("minio-compat-harness-static-kms-key")`.
+    const MINIO_KMS_SECRET_KEY_B64: &str = "Hv4qNy3f80ZMbV3zdfJDR4067OC1JUf2T/a8ZAS+CaY=";
+
+    const FORMAT_PATH: &str = "config/iam/format.json";
+
+    fn minio_kms_iam_format_blob() -> Vec<u8> {
+        hex_simd::decode_to_vec(MINIO_KMS_IAM_FORMAT_BLOB_HEX).expect("fixture is valid hex")
+    }
+
+    #[test]
+    fn plaintext_iam_records_pass_through_unchanged() {
+        let plaintext = br#"{"version":1}"#;
+        assert_eq!(decrypt_legacy_iam_blob(FORMAT_PATH, plaintext).as_deref(), Some(plaintext.as_slice()));
+    }
+
+    /// The record that kept an m-compatible build from starting on a MinIO drive set
+    /// whose server had a KMS configured: MinIO encrypts even `format.json`.
+    #[cfg(feature = "m-compatible")]
+    #[test]
+    fn minio_kms_encrypted_iam_record_decrypts_under_the_shared_master_key_and_its_path() {
+        let blob = minio_kms_iam_format_blob();
+
+        temp_env::with_var("RUSTFS_SSE_S3_MASTER_KEY", Some(MINIO_KMS_SECRET_KEY_B64), || {
+            assert_eq!(
+                decrypt_legacy_iam_blob(FORMAT_PATH, &blob).as_deref(),
+                Some(br#"{"version":1}"#.as_slice())
+            );
+            assert_eq!(
+                decrypt_legacy_iam_blob("config/iam/users/alice/identity.json", &blob),
+                None,
+                "a record is bound to the path it is stored under"
+            );
+        });
+        temp_env::with_var("RUSTFS_SSE_S3_MASTER_KEY", None::<&str>, || {
+            assert_eq!(decrypt_legacy_iam_blob(FORMAT_PATH, &blob), None, "no shared master key, no plaintext");
+        });
+    }
+
+    /// Without the MinIO read path there is no reader for MinIO's builtin-KMS
+    /// formats: the record stays undecrypted and the migration reports it.
+    #[cfg(not(feature = "m-compatible"))]
+    #[test]
+    fn minio_kms_encrypted_iam_record_stays_sealed_without_the_minio_read_path() {
+        let blob = minio_kms_iam_format_blob();
+
+        temp_env::with_var("RUSTFS_SSE_S3_MASTER_KEY", Some(MINIO_KMS_SECRET_KEY_B64), || {
+            assert_eq!(decrypt_legacy_iam_blob(FORMAT_PATH, &blob), None);
+        });
     }
 }

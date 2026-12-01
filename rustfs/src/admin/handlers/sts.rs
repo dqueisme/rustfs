@@ -48,7 +48,6 @@ use rustfs_policy::{
 };
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::MaskedAccessKey;
-use s3s::dto::{AssumeRoleOutput, Credentials, Timestamp};
 use serde::Deserialize;
 use serde_json::Value;
 use serde_urlencoded::from_bytes;
@@ -121,10 +120,47 @@ fn sts_session_publication_error(error: IamError) -> S3Error {
     }
 }
 
+/// Map internal JWT verification diagnostics to safe, static client-facing reasons.
+///
+/// Full operator diagnostics (including internal discovery/JWKS URLs when metadata refresh
+/// fails) are logged by the handler and must never be echoed to unauthenticated callers.
+fn sanitize_web_identity_verification_error(message: &str) -> &'static str {
+    // Strip backend metadata-refresh diagnostics before classifying so internal discovery
+    // errors (e.g., `config_url` transport or TLS cert errors) never leak or distort the
+    // client-visible category.
+    let client_reason = message
+        .split("; failed to refresh provider metadata")
+        .next()
+        .unwrap_or(message);
+    let lower = client_reason.to_ascii_lowercase();
+    if lower.contains("missing 'iss' claim") {
+        return "token verification failed: missing issuer claim";
+    }
+    if lower.contains("no oidc provider configured for issuer") {
+        return "token verification failed: untrusted issuer";
+    }
+    if lower.contains("failed to parse jwt") {
+        return "token verification failed: malformed token";
+    }
+    if lower.contains("expired") {
+        return "token verification failed: token expired";
+    }
+    if lower.contains("audience") {
+        return "token verification failed: invalid audience";
+    }
+    if lower.contains("issuer") {
+        return "token verification failed: invalid issuer";
+    }
+    if lower.contains("signature") || lower.contains("signing") || lower.contains("jwk") {
+        return "token verification failed: invalid signature";
+    }
+    "token verification failed"
+}
+
 fn web_identity_federation_error(error: FederationError) -> S3Error {
     match error {
         FederationError::TokenVerification(message) => {
-            S3Error::with_message(S3ErrorCode::AccessDenied, format!("token verification failed: {message}"))
+            S3Error::with_message(S3ErrorCode::AccessDenied, sanitize_web_identity_verification_error(&message))
         }
         FederationError::NoAuthorizationContext => {
             s3_error!(InvalidArgument, "no policies are available for this OIDC token")
@@ -199,7 +235,17 @@ impl Operation for AssumeRoleHandle {
         match body.action.as_str() {
             ASSUME_ROLE_ACTION => {
                 let remote_addr = req.policy_source_addr();
-                handle_assume_role(req.credentials(), req.uri(), req.headers(), remote_addr, body, store, &audit).await
+                handle_assume_role(
+                    req.credentials(),
+                    req.uri(),
+                    req.headers(),
+                    remote_addr,
+                    req.client_info(),
+                    body,
+                    store,
+                    &audit,
+                )
+                .await
             }
             ASSUME_ROLE_WITH_WEB_IDENTITY_ACTION => handle_assume_role_with_web_identity(body).await,
             _ => Err(s3_error!(InvalidArgument, "unsupported Action")),
@@ -208,11 +254,13 @@ impl Operation for AssumeRoleHandle {
 }
 
 /// Handle the standard AssumeRole action (requires SigV4 credentials).
+#[allow(clippy::too_many_arguments)]
 async fn handle_assume_role(
     credentials: Option<&RequestCredentials>,
     uri: &http::Uri,
     headers: &http::HeaderMap,
     remote_addr: Option<std::net::SocketAddr>,
+    client_info: Option<&rustfs_trusted_proxies::ClientInfo>,
     body: AssumeRoleRequest,
     store: Option<std::sync::Arc<crate::admin::storage_api::runtime::ECStore>>,
     audit: &AccountAuditContext,
@@ -241,7 +289,7 @@ async fn handle_assume_role(
     let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
         return Err(s3_error!(InvalidRequest, "iam not init"));
     };
-    let mut conditions = crate::auth::get_condition_values(headers, &cred, None, None, remote_addr);
+    let mut conditions = crate::auth::get_condition_values_with_client_info(headers, &cred, None, None, remote_addr, client_info);
     let exp = set_assume_role_duration_condition(&mut conditions, body.duration_seconds);
     if !iam_store
         .is_allowed(&Args {
@@ -337,33 +385,35 @@ async fn handle_assume_role(
         warn!("site replication STS hook failed, err: {err}");
     }
 
-    let resp = AssumeRoleOutput {
-        credentials: Some(Credentials {
-            access_key_id: new_cred.access_key,
-            expiration: Timestamp::from(
-                new_cred
-                    .expiration
-                    .unwrap_or_else(|| OffsetDateTime::now_utc().saturating_add(Duration::seconds(3600))),
-            ),
-            secret_access_key: new_cred.secret_key,
-            session_token: new_cred.session_token,
-        }),
-        ..Default::default()
-    };
-
-    // getAssumeRoleCredentials
-    let output = serialize_assume_role_output(&resp)
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize assume role output failed: {e}")))?;
-
+    let expiration = new_cred
+        .expiration
+        .unwrap_or_else(|| OffsetDateTime::now_utc().saturating_add(Duration::seconds(3600)));
+    let output = assume_role_response_xml(&new_cred, expiration)?;
     Ok(AdminResponse::new(StatusCode::OK, Body::from(output)))
 }
 
-/// The STS answer is an s3s response body, so the s3s encoder writes it; it
-/// is not a bucket configuration and never goes through the bucket-config codec.
-fn serialize_assume_role_output(output: &AssumeRoleOutput) -> s3s::xml::SerResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(256);
-    s3s::xml::Serialize::serialize(output, &mut s3s::xml::Serializer::new(&mut buf))?;
-    Ok(buf)
+fn assume_role_response_xml(credentials: &rustfs_credentials::Credentials, expiration: OffsetDateTime) -> S3Result<String> {
+    // The STS codec writes local clock fields with millisecond precision and a four-digit year.
+    if !(0..=9999).contains(&expiration.year()) {
+        return Err(s3_error!(InternalError, "cannot serialize STS expiration year"));
+    }
+    let expiration = expiration
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .map_err(|_| s3_error!(InternalError, "cannot serialize STS expiration"))?;
+    Ok(format!(
+        concat!(
+            "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><Credentials>",
+            "<AccessKeyId>{}</AccessKeyId><Expiration>{}</Expiration>",
+            "<SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken>",
+            "</Credentials></AssumeRoleResult></AssumeRoleResponse>"
+        ),
+        xml_escape(&credentials.access_key),
+        expiration,
+        xml_escape(&credentials.secret_key),
+        xml_escape(&credentials.session_token),
+    ))
 }
 
 /// Session claim marking a session that presented a second factor.
@@ -580,6 +630,29 @@ mod tests {
     }
 
     #[test]
+    fn assume_role_xml_matches_the_pinned_sts_response() {
+        let credentials = rustfs_credentials::Credentials {
+            access_key: "access<&".to_owned(),
+            secret_key: "synthetic>'".to_owned(),
+            session_token: "quoted\"token".to_owned(),
+            ..Default::default()
+        };
+        let expiration = time::macros::datetime!(2024-02-29 11:22:33.123456789 +05:30);
+        let answer = assume_role_response_xml(&credentials, expiration).expect("valid timestamp");
+        // Captured from the pinned 5761ddfe STS writer, including field order and escaping.
+        assert_eq!(
+            answer,
+            concat!(
+                "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><Credentials>",
+                "<AccessKeyId>access&lt;&amp;</AccessKeyId><Expiration>2024-02-29T11:22:33.123Z</Expiration>",
+                "<SecretAccessKey>synthetic&gt;&apos;</SecretAccessKey><SessionToken>quoted&quot;token</SessionToken>",
+                "</Credentials></AssumeRoleResult></AssumeRoleResponse>"
+            )
+        );
+        assert!(assume_role_response_xml(&credentials, time::macros::datetime!(-1-01-01 00:00 UTC)).is_err());
+    }
+
+    #[test]
     fn test_xml_escape() {
         assert_eq!(xml_escape("hello"), "hello");
         assert_eq!(xml_escape("<script>"), "&lt;script&gt;");
@@ -721,7 +794,65 @@ mod tests {
             (
                 FederationError::TokenVerification("invalid token".to_string()),
                 S3ErrorCode::AccessDenied,
-                "token verification failed: invalid token",
+                "token verification failed",
+            ),
+            (
+                FederationError::TokenVerification("JWT missing 'iss' claim".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: missing issuer claim",
+            ),
+            (
+                FederationError::TokenVerification(
+                    "no OIDC provider configured for issuer: https://untrusted.example".to_string(),
+                ),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: untrusted issuer",
+            ),
+            (
+                FederationError::TokenVerification("failed to parse JWT as ID token: invalid base64".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: malformed token",
+            ),
+            (
+                FederationError::TokenVerification("ID token verification failed: Token expired".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: token expired",
+            ),
+            (
+                FederationError::TokenVerification("ID token verification failed: Invalid audience".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: invalid audience",
+            ),
+            (
+                FederationError::TokenVerification("ID token verification failed: Invalid issuer".to_string()),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: invalid issuer",
+            ),
+            (
+                FederationError::TokenVerification(
+                    "ID token verification failed: InvalidSignature; failed to refresh provider metadata: \
+                     discovery failed: HTTP status code 503 at http://keycloak.keycloak.svc.cluster.local:8080/realms/rustfs"
+                        .to_string(),
+                ),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: invalid signature",
+            ),
+            (
+                FederationError::TokenVerification(
+                    "ID token verification failed: InvalidSignature; failed to refresh provider metadata: \
+                     TLS certificate expired at http://keycloak.keycloak.svc.cluster.local:8080/realms/rustfs"
+                        .to_string(),
+                ),
+                S3ErrorCode::AccessDenied,
+                "token verification failed: invalid signature",
+            ),
+            (
+                FederationError::TokenVerification(
+                    "discovery failed: HTTP status code 503 at http://keycloak.keycloak.svc.cluster.local:8080/realms/rustfs"
+                        .to_string(),
+                ),
+                S3ErrorCode::AccessDenied,
+                "token verification failed",
             ),
             (
                 FederationError::NoAuthorizationContext,
@@ -743,7 +874,12 @@ mod tests {
         for (error, expected_code, expected_message) in cases {
             let error = web_identity_federation_error(error);
             assert_eq!(error.code(), &expected_code);
-            assert_eq!(error.message(), Some(expected_message));
+            let message = error.message().expect("error should carry a message");
+            assert_eq!(message, expected_message);
+            assert!(
+                !message.contains("keycloak.keycloak.svc.cluster.local"),
+                "internal discovery URL must never leak in client error: {message}"
+            );
         }
     }
 }

@@ -17,6 +17,27 @@ use std::{
 };
 use uuid::Uuid;
 
+fn verify_synced_target(
+    dir: &Path,
+    base: &Path,
+    root: &os::PublicationRoot,
+    length: u64,
+    digest: [u8; 32],
+) -> std::io::Result<()> {
+    // Target version histories are bounded by the prepared receipt, not the source-control record limit.
+    let observed = os::observe_multipart_source_metadata(&dir.join(STORAGE_FORMAT_FILE), base, root, length).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            IoError::other(DiskError::ConditionalDeleteConflict)
+        } else {
+            err
+        }
+    })?;
+    if observed != (length, digest) {
+        return Err(IoError::other(DiskError::ConditionalDeleteConflict));
+    }
+    Ok(())
+}
+
 const STATE: &str = ".mpu-source-state";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,6 +175,36 @@ impl ValidatedOwnedCertificate {
 }
 
 impl LocalDisk {
+    pub(super) async fn get_disk_slot_and_cohort(&self, disk_id: Uuid) -> Result<(usize, usize, Vec<Uuid>)> {
+        {
+            let format_info = self.format_info.read().await;
+            if let Some(cached) = &format_info.slot_cohort
+                && cached.disk_id == disk_id
+                && cached.data.as_ptr() == format_info.data.as_ptr()
+                && cached.data.len() == format_info.data.len()
+            {
+                return Ok((cached.set, cached.physical_slot, cached.disk_ids.clone()));
+            }
+        }
+        let format_bytes = self.format_info.read().await.data.clone();
+        let format = crate::disk::format::FormatV3::try_from(format_bytes.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
+        let (set, physical_slot) = format.find_disk_index_by_disk_id(disk_id)?;
+        let disk_ids = format.erasure.sets.get(set).ok_or(DiskError::CorruptedBackend)?.clone();
+        {
+            let mut format_info = self.format_info.write().await;
+            if format_info.data.as_ptr() == format_bytes.as_ptr() && format_info.data.len() == format_bytes.len() {
+                format_info.slot_cohort = Some(super::CachedSlotCohort {
+                    disk_id,
+                    data: format_bytes,
+                    set,
+                    physical_slot,
+                    disk_ids: disk_ids.clone(),
+                });
+            }
+        }
+        Ok((set, physical_slot, disk_ids))
+    }
+
     pub(super) async fn open_multipart_source_store(
         &self,
         path: &str,
@@ -174,12 +225,9 @@ impl LocalDisk {
             .await?
             .filter(|id| !id.is_nil())
             .ok_or(DiskError::UnformattedDisk)?;
-        let format = self.format_info.read().await.data.clone();
-        let format = crate::disk::format::FormatV3::try_from(format.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
-        let (set, physical_slot) = format.find_disk_index_by_disk_id(disk_id)?;
-        let disk_ids = format.erasure.sets.get(set).ok_or(DiskError::CorruptedBackend)?.clone();
+        let (_set, physical_slot, disk_ids) = self.get_disk_slot_and_cohort(disk_id).await?;
         if (self.endpoint.disk_idx >= 0 && self.endpoint.disk_idx as usize != physical_slot)
-            || (self.endpoint.set_idx >= 0 && self.endpoint.set_idx as usize != set)
+            || (self.endpoint.set_idx >= 0 && self.endpoint.set_idx as usize != _set)
         {
             return Err(DiskError::ConditionalDeleteConflict);
         }
@@ -240,8 +288,8 @@ pub(super) fn read_optional_in_pinned(
         Err(error) => Err(error.into()),
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
@@ -249,9 +297,19 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn from_path(path: &Path) -> Option<Self> {
+    pub(super) fn from_path(path: &Path) -> Option<Self> {
         let meta = std::fs::symlink_metadata(path).ok()?;
-        Some(Self {
+        Some(Self::from_metadata(&meta))
+    }
+
+    #[cfg(unix)]
+    pub(in crate::disk) fn from_file(file: &std::fs::File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        Some(Self::from_metadata(&meta))
+    }
+
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
             len: meta.len(),
             modified: meta.modified().ok(),
             #[cfg(unix)]
@@ -259,7 +317,23 @@ impl FileStamp {
                 use std::os::unix::fs::MetadataExt;
                 meta.ino()
             },
-        })
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn from_stat(st: &rustix::fs::Stat) -> Option<Self> {
+        fn try_u64<T: TryInto<u64>>(v: T) -> Option<u64> {
+            v.try_into().ok()
+        }
+        fn try_u32<T: TryInto<u32>>(v: T) -> Option<u32> {
+            v.try_into().ok()
+        }
+        let len = try_u64(st.st_size)?;
+        let sec = try_u64(st.st_mtime)?;
+        let nsec = try_u32(st.st_mtime_nsec).filter(|&n| n < 1_000_000_000)?;
+        let ino = try_u64(st.st_ino)?;
+        let modified = Some(std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(sec, nsec))?);
+        Some(Self { len, modified, ino })
     }
 }
 
@@ -277,9 +351,14 @@ const ACTIVE_MULTIPART_SOURCE_HEADS_PER_SHARD: usize = 64;
 static ACTIVE_MULTIPART_SOURCE_HEADS: std::sync::LazyLock<os::ShardedPathCache<ActiveMultipartSourceEntry>> =
     std::sync::LazyLock::new(|| os::ShardedPathCache::new(ACTIVE_MULTIPART_SOURCE_HEADS_PER_SHARD));
 
-pub(super) fn put_active_multipart_source_head(source: impl AsRef<Path>, raw: Bytes, fi: FileInfo) {
+pub(super) fn put_active_multipart_source_head_with_stamp(
+    source: impl AsRef<Path>,
+    raw: Bytes,
+    fi: FileInfo,
+    precomputed_stamp: Option<FileStamp>,
+) {
     let source = source.as_ref();
-    let Some(head_stamp) = FileStamp::from_path(&source.join(STORAGE_FORMAT_FILE)) else {
+    let Some(head_stamp) = precomputed_stamp.or_else(|| FileStamp::from_path(&source.join(STORAGE_FORMAT_FILE))) else {
         return;
     };
     ACTIVE_MULTIPART_SOURCE_HEADS.insert(
@@ -295,17 +374,18 @@ pub(super) fn put_active_multipart_source_head(source: impl AsRef<Path>, raw: By
 }
 
 fn stamp_matches_active_disk(source: &Path, expected_head_stamp: FileStamp) -> bool {
-    if FileStamp::from_path(&source.join(STORAGE_FORMAT_FILE)) != Some(expected_head_stamp) {
-        return false;
-    }
+    let stamp_matches = FileStamp::from_path(&source.join(STORAGE_FORMAT_FILE)) == Some(expected_head_stamp);
     #[cfg(test)]
-    if source.join(STATE).exists()
-        || source.join(crate::disk::MULTIPART_RECOVERY_DIR).exists()
-        || source.join(".mpu-completions").exists()
     {
-        return false;
+        stamp_matches
+            && !source.join(STATE).exists()
+            && !source.join(crate::disk::MULTIPART_RECOVERY_DIR).exists()
+            && !source.join(".mpu-completions").exists()
     }
-    true
+    #[cfg(not(test))]
+    {
+        stamp_matches
+    }
 }
 
 pub(super) fn get_active_multipart_source_head(source: &Path) -> Option<(Bytes, FileInfo)> {
@@ -329,10 +409,14 @@ pub(super) fn has_active_multipart_source_head(source: &Path) -> bool {
     true
 }
 
-pub(super) fn has_clean_active_multipart_source(source: &Path) -> bool {
-    let Some((head_stamp, clean)) =
-        ACTIVE_MULTIPART_SOURCE_HEADS.with_get(source, |entry| (entry.head_stamp, entry.unsettled_parts.is_empty()))
-    else {
+pub(super) fn has_clean_active_multipart_source(source: &Path, part_number: Option<usize>) -> bool {
+    let Some((head_stamp, clean)) = ACTIVE_MULTIPART_SOURCE_HEADS.with_get(source, |entry| {
+        let clean = match part_number {
+            Some(num) => !entry.unsettled_parts.contains(&num),
+            None => entry.unsettled_parts.is_empty(),
+        };
+        (entry.head_stamp, clean)
+    }) else {
         return false;
     };
     if !stamp_matches_active_disk(source, head_stamp) {
@@ -342,6 +426,51 @@ pub(super) fn has_clean_active_multipart_source(source: &Path) -> bool {
     clean
 }
 
+#[cfg(test)]
+pub(super) fn has_active_multipart_source_matching(
+    source: &Path,
+    expected_data_dir: Option<Uuid>,
+    expected_mod_time: Option<time::OffsetDateTime>,
+) -> bool {
+    if expected_data_dir.is_none_or(|dir| dir.is_nil()) || expected_mod_time.is_none() {
+        return false;
+    }
+    let Some((head_stamp, matches)) = ACTIVE_MULTIPART_SOURCE_HEADS.with_get(source, |entry| {
+        let matches = !entry.fi.deleted && entry.fi.data_dir == expected_data_dir && entry.fi.mod_time == expected_mod_time;
+        (entry.head_stamp, matches)
+    }) else {
+        return false;
+    };
+    if !stamp_matches_active_disk(source, head_stamp) {
+        ACTIVE_MULTIPART_SOURCE_HEADS.remove(source);
+        return false;
+    }
+    matches
+}
+
+pub(super) fn check_active_multipart_source_matching_and_clean_part(
+    source: &Path,
+    expected_data_dir: Option<Uuid>,
+    expected_mod_time: Option<time::OffsetDateTime>,
+    part_number: usize,
+) -> (bool, bool) {
+    if part_number == 0 || expected_data_dir.is_none_or(|dir| dir.is_nil()) || expected_mod_time.is_none() {
+        return (false, false);
+    }
+    let Some((head_stamp, matches, clean)) = ACTIVE_MULTIPART_SOURCE_HEADS.with_get(source, |entry| {
+        let matches = !entry.fi.deleted && entry.fi.data_dir == expected_data_dir && entry.fi.mod_time == expected_mod_time;
+        let clean = !entry.unsettled_parts.contains(&part_number);
+        (entry.head_stamp, matches, clean)
+    }) else {
+        return (false, false);
+    };
+    if !stamp_matches_active_disk(source, head_stamp) {
+        ACTIVE_MULTIPART_SOURCE_HEADS.remove(source);
+        return (false, false);
+    }
+    (matches, matches && clean)
+}
+
 pub(super) fn begin_active_multipart_part_transaction(source: &Path, part_number: usize) {
     ACTIVE_MULTIPART_SOURCE_HEADS.with_get_mut(source, |entry| {
         entry.unsettled_parts.insert(part_number);
@@ -349,7 +478,19 @@ pub(super) fn begin_active_multipart_part_transaction(source: &Path, part_number
     });
 }
 
-pub(super) fn record_active_multipart_part_committed(source: &Path, part: rustfs_filemeta::ObjectPartInfo) {
+pub(super) fn record_active_multipart_part_committed(
+    source: &Path,
+    part: rustfs_filemeta::ObjectPartInfo,
+    precomputed_stamp: Option<FileStamp>,
+) {
+    if let Some(part_stamp) = precomputed_stamp {
+        ACTIVE_MULTIPART_SOURCE_HEADS.with_get_mut(source, |entry| {
+            if entry.fi.data_dir.is_some_and(|dir| !dir.is_nil()) {
+                entry.parts.insert(part.number, (part_stamp, part));
+            }
+        });
+        return;
+    }
     let Some(data_dir) = ACTIVE_MULTIPART_SOURCE_HEADS
         .with_get(source, |entry| entry.fi.data_dir)
         .flatten()
@@ -382,8 +523,37 @@ pub(super) fn finish_active_multipart_part_transaction(
     ACTIVE_MULTIPART_SOURCE_HEADS.remove_if_mut(source, |entry| !entry.unsettled_parts.remove(&part_number));
 }
 
+#[inline]
+fn data_dir_matches_str(data_dir: Uuid, expected_data_dir: &str) -> bool {
+    let mut buf = Uuid::encode_buffer();
+    data_dir.hyphenated().encode_lower(&mut buf) == expected_data_dir
+}
+
+pub(super) fn has_cached_active_multipart_source_part(source: &Path, expected_data_dir: &str, part_number: usize) -> bool {
+    ACTIVE_MULTIPART_SOURCE_HEADS
+        .with_get(source, |entry| {
+            entry.unsettled_parts.is_empty()
+                && entry
+                    .fi
+                    .data_dir
+                    .filter(|dir| !dir.is_nil())
+                    .is_some_and(|dir| data_dir_matches_str(dir, expected_data_dir))
+                && entry.parts.contains_key(&part_number)
+        })
+        .unwrap_or(false)
+}
+
 pub(super) fn get_active_multipart_source_part_with_head(
     source: &Path,
+    part_number: usize,
+    head_already_verified: bool,
+) -> Option<rustfs_filemeta::ObjectPartInfo> {
+    get_active_multipart_source_part_with_head_in_dir(source, None, part_number, head_already_verified)
+}
+
+pub(super) fn get_active_multipart_source_part_with_head_in_dir(
+    source: &Path,
+    expected_data_dir: Option<&str>,
     part_number: usize,
     head_already_verified: bool,
 ) -> Option<rustfs_filemeta::ObjectPartInfo> {
@@ -393,6 +563,11 @@ pub(super) fn get_active_multipart_source_part_with_head(
                 return None;
             }
             let data_dir = entry.fi.data_dir.filter(|dir| !dir.is_nil())?;
+            if let Some(expected_dir) = expected_data_dir
+                && !data_dir_matches_str(data_dir, expected_dir)
+            {
+                return None;
+            }
             let (expected_stamp, part) = entry.parts.get(&part_number)?;
             Some((entry.head_stamp, data_dir, *expected_stamp, part.clone()))
         })
@@ -585,11 +760,13 @@ impl SourceStore {
         let disk_id = self.disk_id;
         let physical_slot = self.physical_slot;
         let disk_ids = self.disk_ids.clone();
+        // Keep the loaded state out of each blocking-queue and oneshot poll frame.
         os::run_blocking_namespace_operation(self.lease.clone(), move || {
-            Ok(load_source(&source, &base, &root, &path, disk_id, physical_slot, &disk_ids))
+            Ok(load_source(&source, &base, &root, &path, disk_id, physical_slot, &disk_ids).map(Box::new))
         })
         .await
         .map_err(DiskError::from)?
+        .map(|loaded| *loaded)
     }
     pub async fn persist(&self, state: &SourceState) -> Result<()> {
         self.persist_with_source_sync(state, false).await.map(|_| ())
@@ -731,7 +908,7 @@ impl SourceStore {
             .await?;
         Ok(state)
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub async fn write_owned_backup(&self, owner: Uuid, target: bool, bytes: &[u8]) -> Result<()> {
         if owner.is_nil() {
             return Err(DiskError::FileCorrupt);
@@ -946,6 +1123,7 @@ impl SourceStore {
         if certificate.round.round != round || round.is_nil() {
             return Err(DiskError::FileCorrupt);
         }
+        invalidate_active_multipart_source_head(&self.source);
         let raw = encode(certificate)?;
         let digest = raw_sha(&raw);
         let path = certificate_path(&self.source, round, ready);
@@ -1563,10 +1741,8 @@ impl LocalDisk {
         if self.root != proof.root || self.io_root() != proof.base || self.get_disk_id().await? != Some(proof.disk_id) {
             return Err(DiskError::ConditionalDeleteConflict);
         }
-        let format = self.format_info.read().await.data.clone();
-        let format = crate::disk::format::FormatV3::try_from(format.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
-        let (set, slot) = format.find_disk_index_by_disk_id(proof.disk_id)?;
-        if slot != proof.physical_slot || format.erasure.sets.get(set) != Some(&proof.disk_ids) {
+        let (_set, slot, cohort) = self.get_disk_slot_and_cohort(proof.disk_id).await?;
+        if slot != proof.physical_slot || cohort != proof.disk_ids {
             return Err(DiskError::ConditionalDeleteConflict);
         }
         let volume = proof.publication.lineage.bucket.clone();
@@ -1584,7 +1760,7 @@ impl LocalDisk {
         let object_path = self.io_get_object_path(&volume, &object)?;
         let directory = object_path.join(proof.publication.final_data_dir.to_string());
         let lease = os::acquire_namespace_mutation_lease_with_owner(&directory, Some(metadata_owner)).await;
-        let sync = super::effective_durability(&volume).syncs_commit_metadata();
+        let sync = super::effective_durability(&volume).syncs_recovery_protocol_state();
         let result = os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
             let result = (|| {
                 let base = &proof.base;
@@ -2476,30 +2652,7 @@ impl NativeMultipartPublication {
                     return Err(IoError::other(DiskError::ConditionalDeleteConflict));
                 }
                 if target_already_synced {
-                    let pinned = os::pin_multipart_source_directory(&target_dir, base, root).map_err(|error| {
-                        if error.kind() == std::io::ErrorKind::NotFound {
-                            IoError::other(DiskError::ConditionalDeleteConflict)
-                        } else {
-                            error
-                        }
-                    })?;
-                    let target = os::read_multipart_source_metadata_in_pinned(
-                        &pinned,
-                        &target_dir,
-                        std::ffi::OsStr::new(STORAGE_FORMAT_FILE),
-                        base,
-                        root,
-                    )
-                    .map_err(|error| {
-                        if error.kind() == std::io::ErrorKind::NotFound {
-                            IoError::other(DiskError::ConditionalDeleteConflict)
-                        } else {
-                            error
-                        }
-                    })?;
-                    if target.len() as u64 != expected_length || raw_sha(&target) != expected_sha256 {
-                        return Err(IoError::other(DiskError::ConditionalDeleteConflict));
-                    }
+                    verify_synced_target(&target_dir, base, root, expected_length, expected_sha256)?;
                 } else {
                     os::read_and_sync_multipart_target_metadata(
                         &target_dir,
@@ -2676,6 +2829,17 @@ impl SourceStore {
 }
 
 impl LocalDisk {
+    pub(super) fn reject_imported_multipart_anchor_std(source_directory: &Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(source_directory.join(RETIREMENT_ANCHOR)) {
+            Ok(_) => Err(IoError::new(
+                std::io::ErrorKind::PermissionDenied,
+                "TMP cannot import multipart retirement provenance",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// TMP/heal never imports or issues provenance. Conserve only an existing
     /// physical DD owner's immutable record; exact current-FI confirmation is
     /// performed separately when a native proof is requested.
@@ -2691,17 +2855,7 @@ impl LocalDisk {
         let source = source_directory.to_path_buf();
         let base = self.io_root().to_path_buf();
         let root = self.publication_root.clone();
-        os::run_blocking_namespace_operation(lease.clone(), move || {
-            match std::fs::symlink_metadata(source.join(RETIREMENT_ANCHOR)) {
-                Ok(_) => Err(IoError::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "TMP cannot import multipart retirement provenance",
-                )),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            }
-        })
-        .await?;
+        os::run_blocking_namespace_operation(lease.clone(), move || Self::reject_imported_multipart_anchor_std(&source)).await?;
         if !incoming.is_healing() {
             return Ok(());
         }
@@ -2754,10 +2908,7 @@ impl LocalDisk {
             .await?
             .filter(|id| !id.is_nil())
             .ok_or(DiskError::UnformattedDisk)?;
-        let format = self.format_info.read().await.data.clone();
-        let format = crate::disk::format::FormatV3::try_from(format.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
-        let (set, slot) = format.find_disk_index_by_disk_id(disk_id)?;
-        let cohort = format.erasure.sets.get(set).ok_or(DiskError::CorruptedBackend)?;
+        let (_set, slot, cohort) = self.get_disk_slot_and_cohort(disk_id).await?;
         if anchor.protocol_version != MULTIPART_SOURCE_PROTOCOL_VERSION
             || anchor.disk_id != disk_id
             || anchor.physical_slot != slot
@@ -2783,5 +2934,31 @@ impl LocalDisk {
         })
         .await
         .map_err(DiskError::from)
+    }
+}
+
+#[cfg(test)]
+mod target_receipt_tests {
+    use super::*;
+    #[test]
+    fn synced_target_uses_prepared_receipt_for_large_history() {
+        let tmp = tempfile::tempdir().expect("temporary publication root");
+        let base = tmp.path().canonicalize().expect("absolute root");
+        let dir = base.join("target");
+        std::fs::create_dir(&dir).expect("target directory");
+        let root = os::PublicationRoot::new(&base).expect("publication root");
+        let block = [0u8; 64 * 1024];
+        let length = 16 * 1024 * 1024 + 1;
+        std::fs::File::create(dir.join(STORAGE_FORMAT_FILE))
+            .expect("target head")
+            .set_len(length)
+            .expect("sparse head");
+        let mut hash = Sha256::new();
+        for _ in 0..256 {
+            hash.update(block);
+        }
+        hash.update([0]);
+        verify_synced_target(&dir, &base, &root, length, hash.finalize().into()).expect("matching receipt");
+        assert!(verify_synced_target(&dir, &base, &root, length - 1, [0; 32]).is_err());
     }
 }

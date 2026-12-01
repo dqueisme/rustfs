@@ -16,28 +16,35 @@
 
 use super::shared::{LOG_COMPONENT_APP, LOG_SUBSYSTEM_OBJECT};
 use super::*;
+use crate::app::RequestEnvelope;
 use crate::app::storage_api::object_usecase::DeleteObjectCondition;
-use s3s::dto::ObjectIdentifier;
+use crate::app::storage_api::object_usecase::access::AuthorizationRequest as _;
+use rustfs_gateway_types::dto as gateway_dto;
+use rustfs_s3_types::{S3ErrorCode, S3Result};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 const EVENT_DELETE_OBJECTS_STORAGE_RESULT: &str = "delete_objects_storage_result";
 
-async fn authorize_recursive_delete<T>(
-    req: &mut S3Request<T>,
+// Keep the all-or-nothing authorization pass bounded even for deep version histories.
+const MAX_RECURSIVE_DELETE_VERSIONS: usize = 16_384;
+
+async fn authorize_recursive_delete(
+    envelope: &mut RequestEnvelope,
     store: &Arc<ECStore>,
     bucket: &str,
     prefix: &str,
-    versioned: bool,
+    versioned_bucket: bool,
     replica: bool,
-) -> S3Result<()> {
-    let original_info = req_info_ref(req)?.clone();
+) -> S3Result<Vec<(String, Uuid)>> {
+    let original_info = req_info_ref(envelope)?.clone();
     let descendant_prefix = if prefix.ends_with('/') {
         prefix.to_owned()
     } else {
         format!("{prefix}/")
     };
     let result = async {
+        let mut targets = Vec::new();
         let mut marker = None;
         let mut version_marker = None;
         loop {
@@ -52,36 +59,42 @@ async fn authorize_recursive_delete<T>(
                 if object.name != prefix && !object.name.starts_with(&descendant_prefix) {
                     continue;
                 }
+                validate_object_key(&object.name, "DeleteObject")?;
                 let object_version = object.version_id.filter(|version| !version.is_nil());
-                let version_id = (versioned || object_version.is_some())
+                let version_id = (versioned_bucket || object_version.is_some())
                     .then(|| object_version.map_or_else(|| "null".to_owned(), |id| id.to_string()));
-                let info = req_info_mut(req)?;
+                let info = req_info_mut(envelope)?;
                 info.object = Some(object.name.clone());
                 info.version_id = version_id.clone();
-                authorize_request(req, delete_object_authorize_action(version_id.as_deref())).await?;
+                authorize_request(envelope, delete_object_authorize_action(version_id.as_deref())).await?;
                 if replica {
-                    authorize_request(req, Action::S3Action(S3Action::ReplicateDeleteAction)).await?;
+                    authorize_request(envelope, Action::S3Action(S3Action::ReplicateDeleteAction)).await?;
                 }
-                if has_bypass_governance_header(&req.headers) {
-                    authorize_request(req, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await?;
+                if has_bypass_governance_header(envelope.headers()) {
+                    authorize_request(envelope, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await?;
                 }
                 validate_table_catalog_object_mutation(bucket, &object.name).await?;
+                // Bound the complete preflight before handing any work to storage.
+                if targets.len() == MAX_RECURSIVE_DELETE_VERSIONS {
+                    return Err(rustfs_s3_types::s3_error!(
+                        InvalidRequest,
+                        "Recursive delete plan is too large; use version-specific DeleteObjects batches"
+                    ));
+                }
+                targets.push((object.name, object_version.unwrap_or_else(Uuid::nil)));
             }
             if !page.is_truncated {
-                return Ok(());
+                return Ok(targets);
             }
             if page.next_marker.is_none() || (marker == page.next_marker && version_marker == page.next_version_idmarker) {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::InternalError,
-                    "Recursive delete listing did not advance",
-                ));
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Recursive delete listing did not advance"));
             }
             marker = page.next_marker;
             version_marker = page.next_version_idmarker;
         }
     }
     .await;
-    req.extensions.insert(original_info);
+    envelope.install_req_info(original_info);
     result
 }
 
@@ -91,7 +104,13 @@ fn normalize_delete_object_key(key: &str) -> Cow<'_, str> {
     if !key.starts_with('/') {
         return Cow::Borrowed(key);
     }
-    let mut normalized = key.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("/");
+    let mut normalized = String::with_capacity(key.len());
+    for part in key.split('/').filter(|part| !part.is_empty()) {
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(part);
+    }
     if key.ends_with('/') {
         normalized.push('/');
     }
@@ -99,11 +118,10 @@ fn normalize_delete_object_key(key: &str) -> Cow<'_, str> {
 }
 
 fn successful_delete_audit_objects(
-    delete: &s3s::dto::Delete,
+    objects: &[DeleteBatchEntry],
     successful_results: impl IntoIterator<Item = bool>,
 ) -> Vec<AuditObjectVersion> {
-    delete
-        .objects
+    objects
         .iter()
         .zip(successful_results)
         .filter(|(_, successful)| *successful)
@@ -116,21 +134,27 @@ fn successful_delete_audit_objects(
 fn normalize_delete_objects_version_id(
     version_id: Option<String>,
 ) -> std::result::Result<(Option<String>, Option<Uuid>), String> {
-    let version_id = version_id.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    match version_id {
-        Some(id) => {
-            if id.eq_ignore_ascii_case("null") {
-                Ok((Some("null".to_string()), Some(Uuid::nil())))
-            } else {
-                let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-                Ok((Some(id), Some(uuid)))
-            }
-        }
-        None => Ok((None, None)),
+    let Some(raw) = version_id else {
+        return Ok((None, None));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, None));
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        Ok((Some("null".to_string()), Some(Uuid::nil())))
+    } else {
+        let uuid = Uuid::parse_str(trimmed).map_err(|e| e.to_string())?;
+        let normalized = if trimmed.len() == raw.len() {
+            raw
+        } else {
+            trimmed.to_string()
+        };
+        Ok((Some(normalized), Some(uuid)))
     }
 }
 
-fn parse_delete_objects_condition(object: &ObjectIdentifier) -> Result<Option<DeleteObjectCondition>, s3s::dto::Error> {
+fn parse_delete_objects_condition(object: &DeleteBatchEntry) -> Result<Option<DeleteObjectCondition>, DeleteBatchError> {
     let Some(etag) = object.e_tag.as_ref() else {
         return Ok(None);
     };
@@ -139,15 +163,15 @@ fn parse_delete_objects_condition(object: &ObjectIdentifier) -> Result<Option<De
             S3ErrorCode::InvalidRequest,
             "An ETag condition cannot be combined with an explicit VersionId".to_string(),
         )
-    } else if let Some(etag) = etag.as_strong() {
-        match DeleteObjectCondition::parse(etag) {
+    } else if !etag.weak {
+        match DeleteObjectCondition::parse(&etag.value) {
             Ok(condition) => return Ok(Some(condition)),
             Err(error) => (S3ErrorCode::InvalidArgument, error.to_string()),
         }
     } else {
         (S3ErrorCode::InvalidArgument, "A delete ETag condition must use a strong ETag".to_string())
     };
-    Err(s3s::dto::Error {
+    Err(DeleteBatchError {
         code: Some(code.as_str().to_string()),
         key: Some(object.key.clone()),
         message: Some(message),
@@ -340,9 +364,34 @@ async fn replica_delete_fanout_state(
     replica_delete_fanout_state_from_config(config, replication_source, version_id, &site_peer_deployment_ids)
 }
 
+/// Whether this delete may clear GOVERNANCE retention on the addressed version.
+///
+/// An explicit bypass header was already authorized for `s3:BypassGovernanceRetention`
+/// by the access layer. A replicated version purge carries no bypass header (#6850),
+/// so we quietly probe `s3:BypassGovernanceRetention` for the caller: `s3:ReplicateDelete`
+/// is part of `s3:*` and must not stand in for the bypass permission or override an
+/// explicit Deny on it. Without the permission, the delete proceeds as a plain version
+/// delete and the WORM gate decides.
+async fn delete_may_bypass_governance(envelope: &mut RequestEnvelope, opts: &ObjectOptions) -> S3Result<bool> {
+    if has_bypass_governance_header(envelope.headers()) {
+        return Ok(true);
+    }
+    if !(opts.replication_request && opts.version_id.is_some()) {
+        return Ok(false);
+    }
+    let suppress_denial_log = std::mem::replace(&mut req_info_mut(envelope)?.suppress_denial_log, true);
+    let auth_res = authorize_request(envelope, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await;
+    req_info_mut(envelope)?.suppress_denial_log = suppress_denial_log;
+    match auth_res {
+        Ok(()) => Ok(true),
+        Err(err) if err.code() == &S3ErrorCode::AccessDenied => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn validate_undo_delete_version(expected: Option<&str>, requested: Option<&str>) -> S3Result<()> {
     if expected.is_some() && expected != requested {
-        return Err(s3_error!(PreconditionFailed));
+        return Err(rustfs_s3_types::S3Error::with_default_message(S3ErrorCode::PreconditionFailed));
     }
     Ok(())
 }
@@ -400,6 +449,17 @@ async fn apply_delete_memory_update(bucket: &str, update: Option<DeleteMemoryUpd
     }
 }
 
+pub(super) async fn apply_managed_delete_accounting(
+    bucket: &str,
+    accounting: &crate::app::storage_api::managed::DeleteAccounting,
+) {
+    apply_delete_memory_update(
+        bucket,
+        delete_memory_update(false, false, true, accounting.size, accounting.removed_current_object),
+    )
+    .await;
+}
+
 /// `DeleteObjects` is idempotent. A raw filesystem `NotFound` can cross the
 /// distributed delete path instead of its usual typed missing-object error.
 fn is_delete_objects_not_found(error: &EcstoreError) -> bool {
@@ -413,31 +473,18 @@ fn is_delete_objects_not_found(error: &EcstoreError) -> bool {
 /// a 1000-key batch from serializing while capping the disk fanout pressure.
 const DELETE_OBJECTS_PRE_STAT_CONCURRENCY: usize = 16;
 
-/// backlog#929 (HP-8): whether the pre-delete `get_object_info` for one entry
-/// of a DeleteObjects batch can be skipped without changing behavior.
-///
-/// The stat result feeds four consumers, and each must be provably idle:
-/// - the app-layer object-lock admission check never runs for deletes that
-///   create a delete marker, and non-lock buckets cannot hold retention or
-///   legal-hold metadata (`bucket_lock_enabled == false`);
-/// - replication reads its authoritative source metadata later while the
-///   SetDisks write lock is held, so it does not consume this advisory stat;
-/// - usage accounting for delete-marker creation goes through
-///   `record_bucket_delete_marker_memory` and never reads the object size
-///   (`accounting_creates_delete_marker` is computed from the same versioning
-///   snapshot the accounting branch uses);
-/// - transitioned-object (ILM tier) cleanup journaling is a no-op for
-///   delete-marker creation because no version is removed, so `ObjSweeper`
-///   produces no journal entry regardless of the stat result.
-///
-/// Object-lock enabled buckets always keep the stat, so their delete path is
-/// byte-for-byte the pre-#929 one (see PR #4297).
+/// Plain deletes get authoritative metadata for accounting, retention and tier
+/// cleanup under the storage write lock. An advisory read would take a second
+/// namespace lock per request entry, including duplicates of a busy key.
 fn can_skip_delete_objects_pre_stat(
     bucket_lock_enabled: bool,
     opts: &ObjectOptions,
     accounting_creates_delete_marker: bool,
+    has_entry_condition: bool,
 ) -> bool {
-    !bucket_lock_enabled && delete_creates_delete_marker(opts) && accounting_creates_delete_marker
+    !bucket_lock_enabled
+        && ((delete_creates_delete_marker(opts) && accounting_creates_delete_marker)
+            || (!opts.versioned && opts.version_id.is_none() && opts.http_preconditions.is_none() && !has_entry_condition))
 }
 
 fn complete_delete_noop(
@@ -445,7 +492,7 @@ fn complete_delete_noop(
     bucket: String,
     key: String,
     version_id: Option<String>,
-) -> (S3Result<S3Response<DeleteObjectOutput>>, OperationHelper) {
+) -> (rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput>, OperationHelper) {
     let helper = helper
         .event_name(EventName::ObjectRemovedNoOP)
         .object(ObjectInfo {
@@ -454,8 +501,8 @@ fn complete_delete_noop(
             ..Default::default()
         })
         .version_id(version_id.unwrap_or_default());
-    let result = Ok(S3Response::with_status(DeleteObjectOutput::default(), StatusCode::NO_CONTENT));
-    let helper = helper.complete(&result);
+    let result = Ok(gateway_dto::DeleteObjectOutput::default());
+    let helper = helper.complete_owned(&result, StatusCode::NO_CONTENT, &HeaderMap::new());
     (result, helper)
 }
 
@@ -484,12 +531,12 @@ fn project_delete_objects_pre_stat_error(
     object: ObjectToDelete,
     synthetic_version_id: bool,
     error: ApiError,
-) -> S3Result<s3s::dto::Error> {
+) -> S3Result<DeleteBatchError> {
     // Bucket loss invalidates the shared request, not just one object.
-    if error.code == S3ErrorCode::NoSuchBucket {
+    if error.code == rustfs_s3_types::S3ErrorCode::NoSuchBucket {
         return Err(error.into());
     }
-    Ok(s3s::dto::Error {
+    Ok(DeleteBatchError {
         code: Some(error.code.as_str().to_string()),
         key: Some(object.object_name),
         message: Some(error.message),
@@ -523,12 +570,12 @@ fn reduce_delete_objects_result<'a>(
     deleted: &'a StorageDeletedObject,
     error: Option<&EcstoreError>,
     synthetic_version_id: bool,
-) -> Result<&'a StorageDeletedObject, s3s::dto::Error> {
+) -> Result<&'a StorageDeletedObject, DeleteBatchError> {
     match delete_objects_reported_storage_error(object, error) {
         None => Ok(deleted),
         Some(error) => {
             let api_error = ApiError::from(error.clone());
-            Err(s3s::dto::Error {
+            Err(DeleteBatchError {
                 code: Some(api_error.code.as_str().to_string()),
                 key: Some(object.object_name.clone()),
                 message: Some(api_error.message),
@@ -581,50 +628,54 @@ fn delete_objects_storage_error_counts(
 }
 
 impl DefaultObjectUsecase {
-    #[instrument(level = "debug", skip(self, req))]
-    pub async fn execute_delete_objects(&self, req: S3Request<DeleteObjectsInput>) -> S3Result<S3Response<DeleteObjectsOutput>> {
+    #[instrument(level = "debug", skip(self, envelope, input))]
+    pub(crate) async fn execute_delete_objects(
+        &self,
+        envelope: RequestEnvelope,
+        input: DeleteBatchInput,
+    ) -> S3Result<DeleteBatchOutput> {
         let owner = self.clone();
-        run_owned_mutation(async move { Box::pin(owner.execute_delete_objects_owned(req)).await }).await
+        run_owned_mutation(async move { Box::pin(owner.execute_delete_objects_owned(envelope, input)).await }).await
     }
 
     async fn execute_delete_objects_owned(
         &self,
-        mut req: S3Request<DeleteObjectsInput>,
-    ) -> S3Result<S3Response<DeleteObjectsOutput>> {
+        mut envelope: RequestEnvelope,
+        input: DeleteBatchInput,
+    ) -> S3Result<DeleteBatchOutput> {
         if let Some(context) = &self.context {
             let _ = context.object_store();
         }
 
-        let helper = OperationHelper::new(&req, EventName::ObjectRemovedDelete, S3Operation::DeleteObjects).suppress_event();
-        let request_context = helper.request_context_or_from_request(&req);
-        let (bucket, delete) = {
-            let bucket = req.input.bucket.clone();
-            let delete = req.input.delete.clone();
-            (bucket, delete)
-        };
+        let view = envelope.audit_view();
+        let helper =
+            OperationHelper::from_view(&view, EventName::ObjectRemovedDelete, S3Operation::DeleteObjects).suppress_event();
+        let request_context = helper.request_context_or_from_view(&view);
+        // Both edges carry LastModifiedTime and Size. The batch engine only evaluates ETag.
+        let DeleteBatchInput { bucket, objects, quiet } = input;
 
-        if delete.objects.is_empty() || delete.objects.len() > 1000 {
-            return Err(S3Error::with_message(
-                S3ErrorCode::InvalidArgument,
-                "No objects to delete or too many objects to delete".to_string(),
+        if objects.is_empty() || objects.len() > 1000 {
+            return Err(rustfs_s3_types::s3_error!(
+                InvalidArgument,
+                "No objects to delete or too many objects to delete"
             ));
         }
 
         let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
         };
         // Capture the bucket generation before per-object authorization, but
         // do not expose a bucket-state error unless at least one object is authorized.
-        let bucket_generation = load_bucket_generation_from_store(store.as_ref(), &req, &bucket).await;
+        let bucket_generation = load_bucket_generation_from_store(store.as_ref(), &envelope, &bucket).await;
         #[cfg(test)]
         wait_for_delete_objects_generation_test_hook(&bucket).await;
 
-        let bypass_governance = has_bypass_governance_header(&req.headers);
+        let bypass_governance = has_bypass_governance_header(envelope.headers());
 
         #[derive(Default, Clone)]
         struct DeleteResult {
             delete_object: Option<StorageDeletedObject>,
-            error: Option<s3s::dto::Error>,
+            error: Option<DeleteBatchError>,
             emit_side_effects: bool,
             synthetic_version_id: bool,
             version_suspended: bool,
@@ -635,29 +686,39 @@ impl DefaultObjectUsecase {
             requested_version_id: Option<Uuid>,
         }
 
-        let mut delete_results = vec![DeleteResult::default(); delete.objects.len()];
+        let mut delete_results = vec![DeleteResult::default(); objects.len()];
 
         struct AuthorizedDelete {
             idx: usize,
             object: ObjectToDelete,
         }
 
-        let mut authorized_deletes = Vec::with_capacity(delete.objects.len());
+        let mut authorized_deletes = Vec::with_capacity(objects.len());
         // Issue #5740: keep the first per-key denial of this bulk request at
         // warn and demote the rest to debug, so a denied 1000-key DeleteObjects
         // cannot flood the log.
         let mut bulk_denial_logged = false;
         // Per-key denials are audited once per denied action, in aggregate, after the loop.
-        let mut bulk_denials = crate::storage::access::BulkDenialAudit::start(&mut req)?;
-        for (idx, obj_id) in delete.objects.iter().enumerate() {
+        let mut bulk_denials = crate::storage::denial_audit::BulkDenialAudit::start_owned(&mut envelope)?;
+        for (idx, obj_id) in objects.iter().enumerate() {
             // Authorization and every storage side effect must address the same
             // normalized object; retain the request key only for response entries.
             let key = normalize_delete_object_key(&obj_id.key);
-            if let Err(err) = validate_object_key(&key, "DeleteObjects") {
-                delete_results[idx].error = Some(s3s::dto::Error {
-                    code: Some(err.code().as_str().to_string()),
+            // A rejected wire key has no authorization resource. Its normalized text cannot become a target.
+            let key_error = if obj_id.key_too_long {
+                let code = rustfs_s3_types::S3ErrorCode::InvalidArgument;
+                let message = ApiError::error_code_to_message(&code);
+                Some((code, message))
+            } else {
+                validate_object_key(&key, "DeleteObjects")
+                    .err()
+                    .map(|error| (error.code().clone(), error.to_string()))
+            };
+            if let Some((code, message)) = key_error {
+                delete_results[idx].error = Some(DeleteBatchError {
+                    code: Some(code.as_str().to_string()),
                     key: Some(obj_id.key.clone()),
-                    message: Some(err.to_string()),
+                    message: Some(message),
                     version_id: obj_id.version_id.clone(),
                 });
                 continue;
@@ -673,7 +734,7 @@ impl DefaultObjectUsecase {
             let (version_id, version_uuid) = match normalize_delete_objects_version_id(raw_version_id.clone()) {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    delete_results[idx].error = Some(s3s::dto::Error {
+                    delete_results[idx].error = Some(DeleteBatchError {
                         code: Some("NoSuchVersion".to_string()),
                         key: Some(obj_id.key.clone()),
                         message: Some(err),
@@ -684,29 +745,29 @@ impl DefaultObjectUsecase {
             };
 
             {
-                let req_info = req_info_mut(&mut req)?;
+                let req_info = req_info_mut(&mut envelope)?;
                 req_info.bucket = Some(bucket.clone());
                 req_info.object = Some(key.to_string());
                 req_info.version_id = version_id.clone();
             }
 
             let mut denied_action = delete_object_authorize_action(version_id.as_deref());
-            let mut auth_res = authorize_request(&mut req, denied_action).await;
+            let mut auth_res = authorize_request(&mut envelope, denied_action).await;
             if auth_res.is_ok()
                 && delete_condition
                     .as_ref()
                     .is_some_and(DeleteObjectCondition::requires_read_permission)
             {
                 denied_action = Action::S3Action(S3Action::GetObjectAction);
-                auth_res = authorize_request(&mut req, denied_action).await;
+                auth_res = authorize_request(&mut envelope, denied_action).await;
             }
             if auth_res.is_err() {
                 bulk_denials.denied(denied_action);
                 if !bulk_denial_logged {
                     bulk_denial_logged = true;
-                    req_info_mut(&mut req)?.suppress_denial_log = true;
+                    req_info_mut(&mut envelope)?.suppress_denial_log = true;
                 }
-                delete_results[idx].error = Some(s3s::dto::Error {
+                delete_results[idx].error = Some(DeleteBatchError {
                     code: Some("AccessDenied".to_string()),
                     key: Some(obj_id.key.clone()),
                     message: Some("Access Denied".to_string()),
@@ -716,14 +777,15 @@ impl DefaultObjectUsecase {
             }
 
             if bypass_governance {
-                let auth_res = authorize_request(&mut req, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await;
+                let auth_res =
+                    authorize_request(&mut envelope, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await;
                 if auth_res.is_err() {
                     bulk_denials.denied(Action::S3Action(S3Action::BypassGovernanceRetentionAction));
                     if !bulk_denial_logged {
                         bulk_denial_logged = true;
-                        req_info_mut(&mut req)?.suppress_denial_log = true;
+                        req_info_mut(&mut envelope)?.suppress_denial_log = true;
                     }
-                    delete_results[idx].error = Some(s3s::dto::Error {
+                    delete_results[idx].error = Some(DeleteBatchError {
                         code: Some("AccessDenied".to_string()),
                         key: Some(obj_id.key.clone()),
                         message: Some("Access Denied".to_string()),
@@ -734,7 +796,7 @@ impl DefaultObjectUsecase {
             }
 
             if let Err(err) = validate_table_catalog_object_mutation(&bucket, &key).await {
-                delete_results[idx].error = Some(s3s::dto::Error {
+                delete_results[idx].error = Some(DeleteBatchError {
                     code: Some("InvalidRequest".to_string()),
                     key: Some(obj_id.key.clone()),
                     message: Some(err.to_string()),
@@ -757,19 +819,18 @@ impl DefaultObjectUsecase {
             authorized_deletes.push(AuthorizedDelete { idx, object });
         }
 
-        bulk_denials.finish(&mut req)?;
+        bulk_denials.finish_owned(&mut envelope, RequestEnvelope::audit_view)?;
 
         if authorized_deletes.is_empty() {
-            let output = DeleteObjectsOutput {
-                deleted: (!delete.quiet.unwrap_or_default()).then(Vec::new),
+            let output = DeleteBatchOutput {
+                deleted: (!quiet.unwrap_or_default()).then(Vec::new),
                 errors: Some(delete_results.into_iter().filter_map(|result| result.error).collect()),
-                ..Default::default()
             };
-            let result = Ok(S3Response::new(output));
-            let _ = helper.complete(&result);
+            let result = Ok(output);
+            let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
             return result;
         }
-        req.extensions.insert(bucket_generation?);
+        envelope.install_bucket_generation(bucket_generation?);
         let bucket_lock_enabled = object_lock_checks_required(&bucket).await;
 
         let delete_config_snapshot = Arc::new(
@@ -794,7 +855,7 @@ impl DefaultObjectUsecase {
         // DeleteObjects names each key explicitly. The force-delete header is a
         // DeleteObject/DeleteBucket extension and must not change this batch,
         // including by rejecting a non-boolean value.
-        let mut batch_headers = req.headers.clone();
+        let mut batch_headers = envelope.headers().clone();
         batch_headers.remove("x-rustfs-force-delete");
         batch_headers.remove("x-minio-force-delete");
         let mut prepared_deletes: Vec<PreparedDelete> = Vec::with_capacity(authorized_deletes.len());
@@ -818,7 +879,12 @@ impl DefaultObjectUsecase {
             // so evaluate it here with the same inputs to keep the stat-skip
             // decision and the accounting path provably consistent.
             let accounting_creates_delete_marker = object.version_id.is_none() && opts.versioned && !opts.version_suspended;
-            let skip_stat = can_skip_delete_objects_pre_stat(bucket_lock_enabled, &opts, accounting_creates_delete_marker);
+            let skip_stat = can_skip_delete_objects_pre_stat(
+                bucket_lock_enabled,
+                &opts,
+                accounting_creates_delete_marker,
+                object.delete_condition.is_some(),
+            );
 
             prepared_deletes.push(PreparedDelete {
                 idx,
@@ -882,9 +948,9 @@ impl DefaultObjectUsecase {
 
         // Phase 3 (serial): apply outcomes in the original request order so
         // per-key success/failure reporting is unchanged.
-        let mut object_to_delete = Vec::new();
-        let mut object_to_delete_idx = Vec::new();
-        let mut object_versioning = Vec::new();
+        let mut object_to_delete = Vec::with_capacity(pre_stat_deletes.len());
+        let mut object_to_delete_idx = Vec::with_capacity(pre_stat_deletes.len());
+        let mut object_versioning = Vec::with_capacity(pre_stat_deletes.len());
         for admitted in pre_stat_deletes {
             if let Some(error) = admitted.error {
                 delete_results[admitted.idx].error = Some(project_delete_objects_pre_stat_error(
@@ -899,11 +965,17 @@ impl DefaultObjectUsecase {
             object_to_delete.push(admitted.object);
         }
         let cache_adapter = self.object_data_cache();
-        let cache_keys_before_delete = object_to_delete
-            .iter()
-            .map(|object| object.object_name.clone())
-            .collect::<Vec<_>>();
-        invalidate_object_data_cache_objects_before_mutation(&cache_adapter, &bucket, cache_keys_before_delete.iter()).await;
+        fn object_to_delete_name(object: &ObjectToDelete) -> &String {
+            &object.object_name
+        }
+        invalidate_object_data_cache_objects_before_mutation(
+            &cache_adapter,
+            &bucket,
+            object_to_delete
+                .iter()
+                .map(object_to_delete_name as for<'a> fn(&'a ObjectToDelete) -> &'a String),
+        )
+        .await;
 
         let mut storage_delete_opts = ObjectOptions {
             versioned: version_cfg.enabled(),
@@ -912,7 +984,8 @@ impl DefaultObjectUsecase {
             object_lock_delete: Some(StorageObjectLockDeleteOptions { bypass_governance }),
             ..Default::default()
         };
-        apply_bucket_generation_guard(&req, &bucket, &mut storage_delete_opts)?;
+        apply_bucket_generation_guard(&envelope, &bucket, &mut storage_delete_opts)?;
+        let incarnation_id = storage_delete_opts.expected_bucket_incarnation_id;
         let storage_started = std::time::Instant::now();
         let (dobjs, errs, accounting) = store
             .delete_objects_with_tier_delete_journal_and_accounting(&bucket, object_to_delete.clone(), storage_delete_opts)
@@ -951,33 +1024,33 @@ impl DefaultObjectUsecase {
         super::super::storage_api::object_usecase::helper::pause_committed_mutation_for_test(&bucket).await;
         let _manager = get_concurrency_manager();
         if !errs.is_empty() && errs.iter().all(|err| err.as_ref().is_some_and(is_err_bucket_not_found)) {
-            let result = Err(S3Error::with_message(S3ErrorCode::NoSuchBucket, "Bucket not found".to_string()));
-            let _ = helper.complete(&result);
+            let result = Err(rustfs_s3_types::s3_error!(NoSuchBucket, "Bucket not found"));
+            let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
             return result;
         }
 
-        let mut committed_actions = HashSet::new();
-        for (i, err) in errs.iter().enumerate() {
+        debug_assert_eq!(dobjs.len(), errs.len());
+        let mut committed_actions = HashSet::with_capacity(errs.len());
+        for (i, (dobj, err)) in dobjs.into_iter().zip(errs.iter()).enumerate() {
             let didx = object_to_delete_idx[i];
 
             match reduce_delete_objects_result(
                 &object_to_delete[i],
-                &dobjs[i],
+                &dobj,
                 err.as_ref(),
                 delete_results[didx].synthetic_version_id,
             ) {
-                Ok(deleted_object) => {
+                Ok(_) => {
                     let (versioned, version_suspended) = object_versioning[i];
-                    delete_results[didx].delete_object = Some(deleted_object.clone());
+                    let committed_delete_marker = dobj.delete_marker;
+                    let action_identity = delete_objects_action_identity(&dobj, delete_results[didx].requested_version_id);
+                    delete_results[didx].delete_object = Some(dobj);
                     delete_results[didx].version_suspended = version_suspended;
-                    if !committed_actions
-                        .insert(delete_objects_action_identity(deleted_object, delete_results[didx].requested_version_id))
-                    {
+                    if !committed_actions.insert(action_identity) {
                         continue;
                     }
                     delete_results[didx].emit_side_effects = true;
                     let creates_delete_marker = object_to_delete[i].version_id.is_none() && versioned && !version_suspended;
-                    let committed_delete_marker = dobjs[i].delete_marker;
                     let delete_accounting = accounting.get(i).and_then(Option::as_ref);
                     // `requested_version_id` distinguishes marker creation
                     // (no version in the request) from marker removal by
@@ -1000,19 +1073,19 @@ impl DefaultObjectUsecase {
             }
         }
 
-        let deleted = (!delete.quiet.unwrap_or_default()).then(|| {
+        let deleted = (!quiet.unwrap_or_default()).then(|| {
             delete_results
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, result)| result.delete_object.as_ref().map(|object| (idx, result, object)))
-                .map(|(idx, result, object)| DeletedObject {
+                .map(|(idx, result, object)| DeleteBatchSuccess {
                     delete_marker: { if object.delete_marker { Some(true) } else { None } },
                     delete_marker_version_id: delete_marker_response_version_id(
                         object.delete_marker_version_id,
                         object.delete_marker && result.version_suspended && result.requested_version_id.is_none(),
                         result.synthetic_version_id,
                     ),
-                    key: Some(delete.objects[idx].key.clone()),
+                    key: Some(objects[idx].key.clone()),
                     version_id: delete_entry_response_version_id(
                         object.version_id,
                         object.delete_marker,
@@ -1033,18 +1106,17 @@ impl DefaultObjectUsecase {
             .enumerate()
             .filter_map(|(idx, result)| {
                 let mut error = result.error.clone()?;
-                error.key = Some(delete.objects[idx].key.clone());
+                error.key = Some(objects[idx].key.clone());
                 Some(error)
             })
-            .collect::<Vec<s3s::dto::Error>>();
-        let output = DeleteObjectsOutput {
+            .collect::<Vec<_>>();
+        let output = DeleteBatchOutput {
             deleted,
             errors: Some(errors),
-            ..Default::default()
         };
         let helper = if helper.wants_audit_object_info() {
             let audit_objects =
-                successful_delete_audit_objects(&delete, delete_results.iter().map(|result| result.delete_object.is_some()));
+                successful_delete_audit_objects(&objects, delete_results.iter().map(|result| result.delete_object.is_some()));
             helper.audit_objects(audit_objects)
         } else {
             helper
@@ -1065,19 +1137,24 @@ impl DefaultObjectUsecase {
             let bucket_for_replication = bucket.clone();
             let replication_task = tokio::spawn(async move {
                 let _activity_guard = DeleteTailActivityGuard::new(DeleteTailStage::Replication);
-                schedule_replication_deletes(replication_deletes, bucket_for_replication, REPLICATE_INCOMING_DELETE.to_string())
-                    .await;
+                schedule_replication_deletes(
+                    replication_deletes,
+                    bucket_for_replication,
+                    REPLICATE_INCOMING_DELETE.to_string(),
+                    incarnation_id,
+                )
+                .await;
             });
             // The spawned task owns every locally committed delete. Dropping the
             // join handle on request cancellation therefore cannot lose the tail.
             let _ = replication_task.await;
         }
 
-        let req_headers = req.headers.clone();
         let notify = current_notify_interface_for_context(self.context.as_deref());
-        let req_params = rustfs_targets::extract_params_header(&req_headers);
-        let resp_elements =
-            build_event_resp_elements(&S3Response::new(DeleteObjectsOutput::default()), &request_context.request_id);
+        let req_params = rustfs_targets::extract_params_header(envelope.headers());
+        let req_host = get_request_host(envelope.headers());
+        let req_user_agent = get_request_user_agent(envelope.headers());
+        let resp_elements = build_owned_event_resp_elements(&HeaderMap::new(), &request_context.request_id);
         let deleted_any = delete_results.iter().any(|result| result.delete_object.is_some());
         let delete_producers = delete_results
             .iter()
@@ -1128,11 +1205,12 @@ impl DefaultObjectUsecase {
                             ..Default::default()
                         },
                     )
+                    .bucket_incarnation_id(incarnation_id)
                     .version_id(version_id.unwrap_or_default())
                     .req_params(req_params.clone())
                     .resp_elements(resp_elements.clone())
-                    .host(get_request_host(&req_headers))
-                    .user_agent(get_request_user_agent(&req_headers))
+                    .host(req_host.clone())
+                    .user_agent(req_user_agent.clone())
                     .build();
 
                     #[cfg(test)]
@@ -1142,8 +1220,8 @@ impl DefaultObjectUsecase {
             }
         });
 
-        let result = Ok(S3Response::new(output));
-        let _ = helper.complete(&result);
+        let result = Ok(output);
+        let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
         if deleted_any {
             rustfs_scanner::record_dirty_usage_bucket_from_producers(&bucket, delete_producers);
         }
@@ -1155,55 +1233,79 @@ impl DefaultObjectUsecase {
         result
     }
 
-    #[instrument(level = "info", skip(self, req))]
-    pub async fn execute_delete_object(&self, req: S3Request<DeleteObjectInput>) -> S3Result<S3Response<DeleteObjectOutput>> {
+    /// The access phase has installed `ReqInfo` and the pending bucket-generation guard; this
+    /// adds `ReplicateDelete` for a replica delete, repeats `ForceDeleteObject` for a non-owner,
+    /// and authorizes every descendant of a recursive force delete.
+    #[instrument(level = "info", skip(self, envelope, input))]
+    pub async fn execute_delete_object(
+        &self,
+        envelope: RequestEnvelope,
+        input: gateway_dto::DeleteObjectInput,
+    ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput> {
+        self.execute_delete_object_fields(
+            envelope,
+            input.bucket.as_str().to_owned(),
+            input.key.as_str().to_owned(),
+            input.version_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_delete_object_fields(
+        &self,
+        envelope: RequestEnvelope,
+        bucket: String,
+        key: String,
+        version_id: Option<String>,
+    ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput> {
         let owner = self.clone();
-        run_owned_mutation(async move { Box::pin(owner.execute_delete_object_owned(req)).await }).await
+        run_owned_mutation(async move { Box::pin(owner.execute_delete_object_owned(envelope, bucket, key, version_id)).await })
+            .await
     }
 
     async fn execute_delete_object_owned(
         &self,
-        mut req: S3Request<DeleteObjectInput>,
-    ) -> S3Result<S3Response<DeleteObjectOutput>> {
+        mut envelope: RequestEnvelope,
+        bucket: String,
+        key: String,
+        version_id: Option<String>,
+    ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput> {
         if let Some(context) = &self.context {
             let _ = context.object_store();
         }
 
-        let mut helper = OperationHelper::new(&req, EventName::ObjectRemovedDelete, S3Operation::DeleteObject);
-        let DeleteObjectInput {
-            bucket, key, version_id, ..
-        } = req.input.clone();
-
+        let mut helper =
+            OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectRemovedDelete, S3Operation::DeleteObject);
         // Validate object key
         validate_object_key(&key, "DELETE")?;
         reject_veeam_sosapi_mutation(|| self.object_store(), &bucket, &key).await?;
 
-        let replica = req
-            .headers
+        let replica = envelope
+            .headers()
             .get(AMZ_BUCKET_REPLICATION_STATUS)
             .map(|v| v.to_str().unwrap_or_default() == ReplicationStatusType::Replica.as_str())
             .unwrap_or_default();
-        let force_header = match rustfs_utils::http::force_delete_header(&req.headers) {
+        let force_header = match rustfs_utils::http::force_delete_header(envelope.headers()) {
             Ok(value) => value.unwrap_or(false),
-            Err(_) => return Err(S3Error::with_message(S3ErrorCode::InvalidRequest, "Invalid force-delete header value")),
+            Err(_) => return Err(rustfs_s3_types::s3_error!(InvalidRequest, "Invalid force-delete header value")),
         };
 
         if replica {
-            authorize_request(&mut req, Action::S3Action(S3Action::ReplicateDeleteAction)).await?;
+            authorize_request(&mut envelope, Action::S3Action(S3Action::ReplicateDeleteAction)).await?;
         }
 
-        let authenticated = req_info_ref(&req).is_ok_and(|info| info.is_owner || info.cred.is_some());
-        if !recursive_force_delete_has_authenticated_caller(&req.headers, authenticated, replica) {
-            return Err(S3Error::with_message(
-                S3ErrorCode::AccessDenied,
-                "Recursive force-delete requires an authenticated caller",
+        let authenticated = envelope.req_info().is_some_and(|info| info.is_owner || info.cred.is_some());
+        if !recursive_force_delete_has_authenticated_caller(envelope.headers(), authenticated, replica) {
+            return Err(rustfs_s3_types::s3_error!(
+                AccessDenied,
+                "Recursive force-delete requires an authenticated caller"
             ));
         }
         // The access layer checks the same action. Repeat it here so a direct
         // usecase call cannot skip the dedicated permission. Root bypasses IAM.
         // A caller-supplied REPLICA header does not.
-        if force_header && !req_info_ref(&req).is_ok_and(|info| info.is_owner) {
-            authorize_request(&mut req, Action::S3Action(S3Action::ForceDeleteObjectAction)).await?;
+        if force_header && !envelope.req_info().is_some_and(|info| info.is_owner) {
+            authorize_request(&mut envelope, Action::S3Action(S3Action::ForceDeleteObjectAction)).await?;
         }
         validate_table_catalog_object_mutation(&bucket, &key).await?;
 
@@ -1213,7 +1315,7 @@ impl DefaultObjectUsecase {
         // through the request-bound server context (backlog#1052 S6), not the
         // process-global handle.
         let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
         };
         validate_bucket_exists(&store, &bucket).await?;
 
@@ -1233,7 +1335,7 @@ impl DefaultObjectUsecase {
             None
         };
 
-        let metadata = extract_metadata(&req.headers);
+        let metadata = extract_metadata(envelope.headers());
         // Clone version_id before it's moved
         let version_id_clone = version_id.clone();
         let synthetic_version_id = version_id_clone.is_none() && is_dir_object(&key);
@@ -1247,19 +1349,28 @@ impl DefaultObjectUsecase {
         wait_for_delete_snapshot_test_hook(&bucket).await;
         let version_cfg = delete_config_snapshot.versioning_config();
         let mut opts: ObjectOptions =
-            del_opts_with_versioning(&bucket, &key, version_id, &req.headers, metadata, version_cfg, replica)
+            del_opts_with_versioning(&bucket, &key, version_id, envelope.headers(), metadata, version_cfg, replica)
                 .map_err(ApiError::from)?;
         opts.delete_replication_config_snapshot = Some(Arc::clone(&delete_config_snapshot));
-        opts.object_lock_delete = Some(StorageObjectLockDeleteOptions {
-            bypass_governance: has_bypass_governance_header(&req.headers),
-        });
-        apply_bucket_generation_guard(&req, &bucket, &mut opts)?;
+        let bypass_governance = delete_may_bypass_governance(&mut envelope, &opts).await?;
+        opts.object_lock_delete = Some(StorageObjectLockDeleteOptions { bypass_governance });
+        apply_bucket_generation_guard(&envelope, &bucket, &mut opts)?;
         let force_delete = opts.delete_prefix;
 
         if let Some(guard) = &recursive_delete_guard {
             opts.add_bucket_lifecycle_lock_guard(guard);
-            authorize_recursive_delete(&mut req, &store, &bucket, &key, opts.versioned || opts.version_suspended, replica)
-                .await?;
+            // Exclusions on the parent directory must not hide descendant null
+            // versions: this operation permanently removes each planned version.
+            let targets = authorize_recursive_delete(
+                &mut envelope,
+                &store,
+                &bucket,
+                &key,
+                version_cfg.enabled() || version_cfg.suspended(),
+                replica,
+            )
+            .await?;
+            opts.recursive_delete_targets = Some(targets.into());
         }
 
         // let mut vid = opts.version_id.clone();
@@ -1272,9 +1383,9 @@ impl DefaultObjectUsecase {
             // }
         }
 
-        let expected_current_version_id = expected_current_version_id(&req.headers)?;
+        let expected_current_version_id = expected_current_version_id(envelope.headers())?;
         if expected_current_version_id.is_some() && (force_delete || !opts.versioned) {
-            return Err(s3_error!(
+            return Err(rustfs_s3_types::s3_error!(
                 InvalidRequest,
                 "Expected current version precondition requires a version-specific delete in a versioned bucket"
             ));
@@ -1282,7 +1393,13 @@ impl DefaultObjectUsecase {
         validate_undo_delete_version(expected_current_version_id.as_deref(), opts.version_id.as_deref())?;
         opts.expected_current_version_id = expected_current_version_id.clone();
 
-        let replicate_force_delete = force_delete && !replica && has_active_delete_rule(&delete_config_snapshot, &key);
+        let replicate_force_delete = force_delete
+            && opts
+                .recursive_delete_targets
+                .as_ref()
+                .is_some_and(|targets| !targets.is_empty())
+            && !replica
+            && has_active_delete_rule(&delete_config_snapshot, &key);
         let mut force_delete_intent = None;
 
         // A version purge needs the original marker identity for replication.
@@ -1345,7 +1462,7 @@ impl DefaultObjectUsecase {
                         );
                     }
                     if is_err_bucket_not_found(&err) {
-                        return Err(S3Error::with_message(S3ErrorCode::NoSuchBucket, "Bucket not found".to_string()));
+                        return Err(rustfs_s3_types::s3_error!(NoSuchBucket, "Bucket not found"));
                     }
 
                     if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
@@ -1359,14 +1476,13 @@ impl DefaultObjectUsecase {
                             None => Box::pin(store.get_object_info_for_delete(&bucket, &key, &opts)).await.ok(),
                         };
                         if let Some(existing_object_info) = existing_object_info.as_ref()
-                            && let Some(reason) = check_object_lock_for_deletion(
-                                &bucket,
-                                existing_object_info,
-                                has_bypass_governance_header(&req.headers),
-                            )
-                            .await
+                            && let Some(reason) =
+                                check_object_lock_for_deletion(&bucket, existing_object_info, bypass_governance).await
                         {
-                            return Err(S3Error::with_message(S3ErrorCode::AccessDenied, reason.error_message()));
+                            return Err(rustfs_s3_types::S3Error::with_message(
+                                rustfs_s3_types::S3ErrorCode::AccessDenied,
+                                reason.error_message(),
+                            ));
                         }
                     }
 
@@ -1425,6 +1541,7 @@ impl DefaultObjectUsecase {
                     },
                     bucket.clone(),
                     REPLICATE_INCOMING_DELETE.to_string(),
+                    opts.expected_bucket_incarnation_id,
                 )
                 .await;
             } else if replicate_force_delete {
@@ -1447,7 +1564,13 @@ impl DefaultObjectUsecase {
                 ) {
                     set_deleted_object_replication_state(&mut delete_object, &replication_state);
                 }
-                schedule_replication_delete(delete_object, bucket.clone(), REPLICATE_INCOMING_DELETE.to_string()).await;
+                schedule_replication_delete(
+                    delete_object,
+                    bucket.clone(),
+                    REPLICATE_INCOMING_DELETE.to_string(),
+                    opts.expected_bucket_incarnation_id,
+                )
+                .await;
             }
             // Prefix/force-delete returns empty ObjectInfo; still emit bucket notification so webhooks match S3 DELETE.
             helper = helper
@@ -1458,11 +1581,11 @@ impl DefaultObjectUsecase {
                     ..Default::default()
                 })
                 .version_id(String::new());
-            let result = Ok(S3Response::with_status(DeleteObjectOutput::default(), StatusCode::NO_CONTENT));
+            let result = Ok(gateway_dto::DeleteObjectOutput::default());
             // Match non-empty delete path: capacity manager write-op telemetry.
             let manager = get_capacity_manager();
             manager.record_write_operation().await;
-            let _ = helper.complete(&result);
+            let _ = helper.complete_owned(&result, StatusCode::NO_CONTENT, &HeaderMap::new());
             rustfs_scanner::record_dirty_usage_bucket_from_producer(
                 &bucket,
                 rustfs_scanner::SegmentInvalidationProducerIdentity::DeleteObject,
@@ -1528,36 +1651,45 @@ impl DefaultObjectUsecase {
                 set_deleted_object_replication_state(&mut deleted_object, &replication_state_source.replication_state());
                 enrich_delete_replication_state_if_needed(&delete_config_snapshot, &mut deleted_object, replication_state_source);
             }
-            schedule_replication_delete(deleted_object, bucket.clone(), REPLICATE_INCOMING_DELETE.to_string()).await;
+            schedule_replication_delete(
+                deleted_object,
+                bucket.clone(),
+                REPLICATE_INCOMING_DELETE.to_string(),
+                opts.expected_bucket_incarnation_id,
+            )
+            .await;
         }
 
         let delete_marker = obj_info.delete_marker;
         let version_id = obj_info.version_id;
         let response_version_id = delete_response_version_id(version_id, synthetic_version_id);
 
-        let output = DeleteObjectOutput {
-            delete_marker: Some(delete_marker),
-            version_id: response_version_id.clone(),
-            ..Default::default()
-        };
-
         // `DeleteMarkerCreated` is a creation event; a delete marker removed
         // by an explicit version id is a plain versioned delete (issue #6745).
         let event_name = delete_event_name_for_marker(delete_marker && version_id_clone.is_none());
 
         helper = helper.event_name(event_name);
-        helper = helper
-            .object(ObjectInfo {
-                version_id: version_id.filter(|_| !synthetic_version_id),
-                ..obj_info
-            })
-            .version_id(response_version_id.unwrap_or_default());
+        if helper.wants_object_info() {
+            helper = helper
+                .object(ObjectInfo {
+                    version_id: version_id.filter(|_| !synthetic_version_id),
+                    ..obj_info
+                })
+                .version_id(response_version_id.clone().unwrap_or_default());
+        }
 
-        let result = Ok(S3Response::new(output));
+        let output = gateway_dto::DeleteObjectOutput {
+            delete_marker: Some(delete_marker),
+            version_id: response_version_id,
+            ..Default::default()
+        };
+
+        let result = Ok(output);
         // Record write operation for capacity management (inline to avoid per-request tokio::spawn overhead)
         let manager = get_capacity_manager();
         manager.record_write_operation().await;
-        let _ = helper.complete(&result);
+        // Preserve the existing audit status for this path.
+        let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
         let producer = if delete_marker && version_id_clone.is_none() {
             rustfs_scanner::SegmentInvalidationProducerIdentity::DeleteMarker
         } else {
@@ -1571,6 +1703,86 @@ impl DefaultObjectUsecase {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn recursive_delete_null_versions_require_version_permission_under_excluded_parents() {
+        crate::app::gating_test_env::run_large_stack_test("recursive-delete-null-permissions", || async {
+            use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use rustfs_gateway_types::persistence::PersistedVersioningConfiguration;
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+            let slot = crate::app::runtime_sources::ServerContextSlot::new();
+            assert!(slot.install(Arc::new(AppContext::new(store.clone(), ambient.iam(), ambient.kms()))));
+            let bucket = format!("recursive-null-{}", Uuid::new_v4());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            store
+                .put_object(
+                    &bucket,
+                    "team/null",
+                    &mut PutObjReader::from_vec(b"null version".to_vec()),
+                    &ObjectOptions::default(),
+                )
+                .await
+                .expect("seed a stored null version");
+            store
+                .update_bucket_metadata_config(
+                    &bucket,
+                    crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&serde_json::json!({"Version":"2012-10-17","Statement":[
+                        {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:DeleteObject","Resource":format!("arn:aws:s3:::{bucket}/*")},
+                        {"Effect":"Deny","Principal":{"AWS":"*"},"Action":"s3:DeleteObjectVersion","Resource":format!("arn:aws:s3:::{bucket}/*")}
+                    ]})).expect("encode policy"),
+                )
+                .await
+                .expect("install null version deletion deny");
+            for status in [None, Some("Enabled"), Some("Suspended")] {
+                let version_cfg = PersistedVersioningConfiguration {
+                    status: status.map(str::to_owned),
+                    exclude_folders: Some(true),
+                    excluded_prefixes: Some(vec![Some("team/".to_owned())]),
+                    ..Default::default()
+                };
+                assert!(!crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi::prefix_enabled(
+                    &version_cfg,
+                    "team/"
+                ));
+                let mut extensions = http::Extensions::new();
+                extensions.insert(slot.clone());
+                extensions.insert(crate::storage::req_info::ReqInfo {
+                    bucket: Some(bucket.clone()),
+                    object: Some("team/".to_owned()),
+                    ..Default::default()
+                });
+                let mut envelope = delete_envelope(Method::DELETE, http::Uri::from_static("/"), extensions);
+                let result = authorize_recursive_delete(
+                    &mut envelope,
+                    &store,
+                    &bucket,
+                    "team/",
+                    version_cfg.enabled() || version_cfg.suspended(),
+                    false,
+                )
+                .await;
+                if status.is_some() {
+                    assert_eq!(
+                        result
+                            .expect_err("stored null versions require version deletion authority")
+                            .code(),
+                        &rustfs_s3_types::S3ErrorCode::AccessDenied
+                    );
+                } else {
+                    assert_eq!(
+                        result.expect("unversioned DeleteObject remains allowed"),
+                        vec![("team/null".to_owned(), Uuid::nil())]
+                    );
+                }
+                assert_eq!(req_info_ref(&envelope).expect("request info restored").object.as_deref(), Some("team/"));
+            }
+        });
+    }
+
+    #[test]
     fn recursive_replica_delete_checks_each_descendant_delete_permission() {
         crate::app::gating_test_env::run_large_stack_test("recursive-replica-permissions", || async {
             use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
@@ -1578,6 +1790,8 @@ mod tests {
             let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
             let slot = crate::app::runtime_sources::ServerContextSlot::new();
             assert!(slot.install(Arc::new(AppContext::new(store.clone(), ambient.iam(), ambient.kms()))));
+            let mut unrestored = Vec::new();
+            let mut unexpected = Vec::new();
             for versioned in [false, true] {
                 let bucket = format!("recursive-replica-{}", Uuid::new_v4());
                 store
@@ -1613,10 +1827,19 @@ mod tests {
                     .expect("list fixture")
                     .objects
                     .len();
-                for (grant_delete, deny_delete) in [(false, false), (true, true), (true, false)] {
+                for (grant_delete, deny_delete, denied_action) in [
+                    (false, false, None),
+                    (true, true, None),
+                    (true, false, None),
+                    (true, false, Some("s3:ReplicateDelete")),
+                    (true, false, Some("s3:BypassGovernanceRetention")),
+                ] {
                     let mut statements = vec![
-                        serde_json::json!({"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:ReplicateDelete","Resource":format!("arn:aws:s3:::{bucket}/*")}),
+                        serde_json::json!({"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:ReplicateDelete","s3:BypassGovernanceRetention"],"Resource":format!("arn:aws:s3:::{bucket}/*")}),
                     ];
+                    if let Some(action) = denied_action {
+                        statements.push(serde_json::json!({"Effect":"Deny","Principal":{"AWS":"*"},"Action":action,"Resource":format!("arn:aws:s3:::{bucket}/team/secret")}));
+                    }
                     if grant_delete {
                         statements.push(serde_json::json!({"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:DeleteObject","s3:DeleteObjectVersion"],"Resource":format!("arn:aws:s3:::{bucket}/*")}));
                     }
@@ -1631,28 +1854,38 @@ mod tests {
                         )
                         .await
                         .expect("publish policy");
-                    for replica in [false, true] {
-                        let mut req = build_request((), Method::DELETE);
-                        req.extensions.insert(slot.clone());
-                        req.extensions.insert(crate::storage::access::ReqInfo {
+                    for (replica, bypass) in [(false, false), (true, false), (false, true), (true, true)] {
+                        let mut extensions = http::Extensions::new();
+                        extensions.insert(slot.clone());
+                        extensions.insert(crate::storage::req_info::ReqInfo {
                             bucket: Some(bucket.clone()),
                             object: Some("team/".to_owned()),
                             ..Default::default()
                         });
-                        let result = authorize_recursive_delete(&mut req, &store, &bucket, "team/", versioned, replica).await;
-                        if grant_delete && !deny_delete {
-                            result.expect("ordinary and replication deletes allowed");
-                        } else {
-                            assert_eq!(
-                                result.expect_err("descendant delete permission must be enforced").code(),
-                                &S3ErrorCode::AccessDenied
-                            );
+                        let mut envelope = delete_envelope(Method::DELETE, http::Uri::from_static("/"), extensions);
+                        if bypass {
+                            envelope
+                                .headers_mut()
+                                .insert("x-amz-bypass-governance-retention", HeaderValue::from_static("true"));
                         }
-                        assert_eq!(
-                            req_info_ref(&req).unwrap().object.as_deref(),
-                            Some("team/"),
-                            "restore original authorization context"
-                        );
+                        let result =
+                            authorize_recursive_delete(&mut envelope, &store, &bucket, "team/", versioned, replica).await;
+                        let allowed = grant_delete
+                            && !deny_delete
+                            && !(replica && denied_action == Some("s3:ReplicateDelete"))
+                            && !(bypass && denied_action == Some("s3:BypassGovernanceRetention"));
+                        let observed = result.map_err(|error| error.code().clone());
+                        let matched = match &observed {
+                            Ok(_) => allowed,
+                            Err(code) => !allowed && code == &rustfs_s3_types::S3ErrorCode::AccessDenied,
+                        };
+                        if !matched {
+                            unexpected.push((versioned, grant_delete, deny_delete, denied_action, replica, bypass, observed));
+                        }
+                        let info = req_info_ref(&envelope).unwrap();
+                        if (info.object.as_deref(), info.version_id.as_deref()) != (Some("team/"), None) {
+                            unrestored.push((versioned, grant_delete, deny_delete, denied_action, replica, bypass));
+                        }
                         assert_eq!(
                             store
                                 .clone()
@@ -1666,17 +1899,21 @@ mod tests {
                     }
                 }
             }
+            assert!(unrestored.is_empty(), "authorization context was not restored: {unrestored:?}");
+            assert!(unexpected.is_empty(), "unexpected descendant authorization results: {unexpected:?}");
         });
     }
 
     use super::*;
+    use crate::app::test_seams::{
+        get_envelope, get_object_gateway, get_object_input, head_envelope, head_object_gateway, head_object_input, read_get_body,
+    };
     use http::{HeaderMap, HeaderValue, Method};
     use rustfs_gateway_types::dto::Status;
     use rustfs_gateway_types::persistence::{
         PersistedOptionalReplicationStatus, PersistedReplicationConfiguration, PersistedReplicationDestination,
         PersistedReplicationRule, PersistedReplicationStatus, PersistedSourceSelectionCriteria,
     };
-    use s3s::dto::{Delete, ObjectIdentifier};
     use std::sync::Arc;
 
     #[test]
@@ -1753,33 +1990,29 @@ mod tests {
                         }
                         let mut response_versions = vec![None; keys.len()];
                         if let Some(quiet) = batch_quiet {
-                            let input = DeleteObjectsInput::builder()
-                                .bucket(bucket.clone())
-                                .delete(Delete {
-                                    objects: keys
-                                        .iter()
-                                        .zip(&versions)
-                                        .map(|(key, version_id)| ObjectIdentifier {
-                                            key: (*key).to_string(),
-                                            version_id: version_id.clone(),
-                                            ..Default::default()
-                                        })
-                                        .collect(),
-                                    quiet: Some(quiet),
-                                })
-                                .build()
-                                .expect("batch delete input");
-                            let mut req = build_request(input, Method::POST);
-                            req.extensions.insert(crate::storage::access::ReqInfo {
+                            let input = DeleteBatchInput {
+                                bucket: bucket.clone(),
+                                objects: keys
+                                    .iter()
+                                    .zip(&versions)
+                                    .map(|(key, version_id)| DeleteBatchEntry {
+                                        key: (*key).to_owned(),
+                                        version_id: version_id.clone(),
+                                        ..Default::default()
+                                    })
+                                    .collect(),
+                                quiet: Some(quiet),
+                            };
+                            let mut envelope = method_only_delete_envelope(Method::POST);
+                            envelope.install_req_info(crate::storage::req_info::ReqInfo {
                                 bucket: Some(bucket.clone()),
                                 cred: Some(rustfs_credentials::Credentials::default()),
                                 is_owner: true,
                                 ..Default::default()
                             });
-                            let output = Box::pin(usecase.execute_delete_objects(req))
+                            let output = Box::pin(usecase.execute_delete_objects(envelope, input))
                                 .await
-                                .expect("batch delete")
-                                .output;
+                                .expect("batch delete");
                             assert!(output.errors.as_ref().is_none_or(Vec::is_empty), "{:?}", output.errors);
                             if quiet {
                                 assert!(output.deleted.is_none(), "quiet mode must still emit notifications");
@@ -1797,24 +2030,22 @@ mod tests {
                                 }
                             }
                         } else {
-                            let input = DeleteObjectInput::builder()
-                                .bucket(bucket.clone())
-                                .key(keys[0].to_string())
-                                .version_id(versions[0].clone())
-                                .build()
-                                .expect("single delete input");
-                            let mut req = build_request(input, Method::DELETE);
-                            req.extensions.insert(crate::storage::access::ReqInfo {
+                            let mut envelope = method_only_delete_envelope(Method::DELETE);
+                            envelope.install_req_info(crate::storage::req_info::ReqInfo {
                                 bucket: Some(bucket.clone()),
                                 object: Some(keys[0].to_string()),
                                 cred: Some(rustfs_credentials::Credentials::default()),
                                 is_owner: true,
                                 ..Default::default()
                             });
-                            let output = Box::pin(usecase.execute_delete_object(req))
-                                .await
-                                .expect("single delete")
-                                .output;
+                            let output = Box::pin(usecase.execute_delete_object_fields(
+                                envelope,
+                                bucket.clone(),
+                                keys[0].to_owned(),
+                                versions[0].clone(),
+                            ))
+                            .await
+                            .expect("single delete");
                             assert_eq!(output.delete_marker, Some(status.is_some()));
                             response_versions[0] = output.version_id;
                         }
@@ -1884,7 +2115,6 @@ mod tests {
     #[serial_test::serial]
     fn repeated_versioned_delete_returns_204_with_legacy_residue() {
         crate::app::gating_test_env::run_large_stack_test("repeated-versioned-delete-http", || async {
-            use crate::app::storage_api::s3::{Body, S3ServiceBuilder};
             use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
             use http_body_util::BodyExt;
 
@@ -1892,8 +2122,8 @@ mod tests {
             let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
             let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
             let slot = crate::app::runtime_sources::ServerContextSlot::new();
-            assert!(slot.install(context));
-            let service = S3ServiceBuilder::new(FS::with_server_ctx(slot)).build();
+            assert!(slot.install(Arc::clone(&context)));
+            let gateway = crate::server::TestGateway::over(&context, slot);
             let bucket = format!("repeated-delete-http-{}", Uuid::new_v4());
             let key = "history";
             let payload = b"historical version behind repeated delete markers";
@@ -1919,26 +2149,14 @@ mod tests {
                 )
                 .await
                 .expect("write historical version");
-            // Exercise HTTP decoding and serialization with the production FS
-            // dispatcher. Authentication is supplied by the owner fixture.
-            let request = |method: Method, uri: String| {
-                http::Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .header("host", "localhost")
-                    .extension(crate::storage::access::ReqInfo {
-                        cred: Some(rustfs_credentials::Credentials::default()),
-                        is_owner: true,
-                        ..Default::default()
-                    })
-                    .body(Body::empty())
-                    .expect("HTTP request")
-            };
+            // HTTP decoding and serialization through the gateway stack, signed by its root.
+            let gateway = &gateway;
+            let request =
+                |method: Method, uri: String| async move { gateway.signed(method, &uri, Vec::new(), Bytes::new()).await };
             let mut marker_ids = Vec::new();
             let mut backup = None;
             for attempt in 0..2 {
-                let response = service
-                    .call(request(Method::DELETE, format!("/{bucket}/{key}")))
+                let response = request(Method::DELETE, format!("/{bucket}/{key}"))
                     .await
                     .expect("DELETE HTTP response");
                 assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -1974,13 +2192,12 @@ mod tests {
             }
             let (path, bytes) = backup.expect("legacy backup fixture");
             assert_eq!(tokio::fs::read(path).await.expect("legacy backup remains"), bytes);
-            let response = service
-                .call(request(
-                    Method::GET,
-                    format!("/{bucket}/{key}?versionId={}", original.version_id.expect("historical version ID")),
-                ))
-                .await
-                .expect("historical GET HTTP response");
+            let response = request(
+                Method::GET,
+                format!("/{bucket}/{key}?versionId={}", original.version_id.expect("historical version ID")),
+            )
+            .await
+            .expect("historical GET HTTP response");
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 BodyExt::collect(response.into_body())
@@ -2073,36 +2290,22 @@ mod tests {
 
                     for explicit in [false, true] {
                         let requested_version = explicit.then(|| marker_id.clone());
-                        let get = GetObjectInput::builder()
-                            .bucket(bucket.clone())
-                            .key(key.to_string())
-                            .version_id(requested_version.clone())
-                            .build()
-                            .expect("GET request");
-                        let head = HeadObjectInput::builder()
-                            .bucket(bucket.clone())
-                            .key(key.to_string())
-                            .version_id(requested_version)
-                            .build()
-                            .expect("HEAD request");
-                        let get_error = crate::app::test_seams::get_object(&usecase, build_request(get, Method::GET))
-                            .await
-                            .expect_err("marker GET");
-                        let head_error = crate::app::test_seams::head_object(&usecase, build_request(head, Method::HEAD))
-                            .await
-                            .expect_err("marker HEAD");
-                        for (method, error) in [("GET", get_error), ("HEAD", head_error)] {
-                            assert_eq!(
-                                error.code(),
-                                if explicit {
-                                    &S3ErrorCode::MethodNotAllowed
-                                } else {
-                                    &S3ErrorCode::NoSuchKey
-                                }
-                            );
-                            let headers = error
-                                .headers()
-                                .unwrap_or_else(|| panic!("{method} marker response omitted headers"));
+                        let get = get_object_input(&bucket, key, requested_version.clone());
+                        let head = head_object_input(&bucket, key, requested_version);
+                        let get_error =
+                            get_object_gateway(&usecase, get_envelope(HeaderMap::new(), http::Extensions::new()), get)
+                                .await
+                                .expect_err("marker GET");
+                        let head_error =
+                            head_object_gateway(&usecase, head_envelope(HeaderMap::new(), http::Extensions::new()), head)
+                                .await
+                                .expect_err("marker HEAD");
+                        for (method, code, headers) in [
+                            ("GET", get_error.code().as_str(), get_error.headers()),
+                            ("HEAD", head_error.code().as_str(), head_error.headers()),
+                        ] {
+                            assert_eq!(code, if explicit { "MethodNotAllowed" } else { "NoSuchKey" });
+                            let headers = headers.unwrap_or_else(|| panic!("{method} marker response omitted headers"));
                             assert_eq!(headers.get("x-amz-delete-marker").expect("marker header"), "true");
                             assert_eq!(headers.get("x-amz-version-id").expect("version header"), marker_id.as_str());
                             if explicit {
@@ -2113,82 +2316,68 @@ mod tests {
                                     .expect("HTTP date");
                                 assert_eq!(headers.get("last-modified").expect("marker timestamp header"), modified.as_str());
                             }
-                            let wire = error.to_http_response().expect("serialize marker error response");
+                        }
+
+                        // Retain the pinned XML error contract for both use-case results.
+                        let get_wire = get_error
+                            .to_http_response()
+                            .expect("serialize GET marker error")
+                            .into_parts()
+                            .0;
+                        let head_wire = head_error
+                            .to_http_response()
+                            .expect("serialize HEAD marker error")
+                            .into_parts()
+                            .0;
+                        for wire in [get_wire, head_wire] {
                             assert_eq!(
-                                wire.status(),
+                                wire.status,
                                 if explicit {
                                     StatusCode::METHOD_NOT_ALLOWED
                                 } else {
                                     StatusCode::NOT_FOUND
                                 }
                             );
-                            assert_eq!(wire.headers()["x-amz-delete-marker"], "true");
-                            assert_eq!(wire.headers()["x-amz-version-id"], marker_id.as_str());
-                            assert_eq!(wire.headers()[http::header::CONTENT_TYPE], "application/xml");
+                            assert_eq!(wire.headers["x-amz-delete-marker"], "true");
+                            assert_eq!(wire.headers["x-amz-version-id"], marker_id.as_str());
+                            assert_eq!(wire.headers[http::header::CONTENT_TYPE], "application/xml");
                         }
                     }
 
                     let original_id = original.version_id.expect("historical version id").to_string();
-                    let get = GetObjectInput::builder()
-                        .bucket(bucket.clone())
-                        .key(key.to_string())
-                        .version_id(Some(original_id.clone()))
-                        .build()
-                        .expect("historical GET request");
-                    let response = crate::app::test_seams::get_object(&usecase, build_request(get, Method::GET))
+                    let get = get_object_input(&bucket, key, Some(original_id.clone()));
+                    let response = get_object_gateway(&usecase, get_envelope(HeaderMap::new(), http::Extensions::new()), get)
                         .await
                         .expect("historical GET");
                     assert!(!response.headers.contains_key("x-amz-delete-marker"));
-                    let mut body = response.output.body.expect("historical body");
-                    let mut actual = Vec::new();
-                    while let Some(chunk) = body.next().await {
-                        actual.extend_from_slice(&chunk.expect("historical data remains readable"));
-                    }
-                    assert_eq!(actual, payload);
-                    let head = HeadObjectInput::builder()
-                        .bucket(bucket.clone())
-                        .key(key.to_string())
-                        .version_id(Some(original_id.clone()))
-                        .build()
-                        .expect("historical HEAD request");
-                    let response = crate::app::test_seams::head_object(&usecase, build_request(head, Method::HEAD))
+                    let body = response.output.body.expect("historical body");
+                    assert_eq!(read_get_body(body).await.as_ref(), payload);
+                    let head = head_object_input(&bucket, key, Some(original_id.clone()));
+                    let response = head_object_gateway(&usecase, head_envelope(HeaderMap::new(), http::Extensions::new()), head)
                         .await
                         .expect("historical HEAD");
-                    assert_eq!(response.output.content_length, Some(i64::try_from(payload.len()).unwrap()));
-                    assert_eq!(response.output.version_id.as_deref(), Some(original_id.as_str()));
+                    assert_eq!(response.output.dto.content_length, Some(i64::try_from(payload.len()).unwrap()));
+                    assert_eq!(response.output.dto.version_id.as_deref(), Some(original_id.as_str()));
                     assert!(!response.headers.contains_key("x-amz-delete-marker"));
 
                     for (absent_key, version) in [("missing", None), (key, Some(Uuid::new_v4().to_string()))] {
-                        let get = GetObjectInput::builder()
-                            .bucket(bucket.clone())
-                            .key(absent_key.to_string())
-                            .version_id(version.clone())
-                            .build()
-                            .expect("missing GET request");
-                        let head = HeadObjectInput::builder()
-                            .bucket(bucket.clone())
-                            .key(absent_key.to_string())
-                            .version_id(version)
-                            .build()
-                            .expect("missing HEAD request");
-                        let get_error = crate::app::test_seams::get_object(&usecase, build_request(get, Method::GET))
-                            .await
-                            .expect_err("missing GET");
-                        let head_error = crate::app::test_seams::head_object(&usecase, build_request(head, Method::HEAD))
-                            .await
-                            .expect_err("missing HEAD");
-                        for error in [get_error, head_error] {
-                            assert_eq!(error.code().status_code(), Some(StatusCode::NOT_FOUND));
-                            assert!(
-                                error
-                                    .headers()
-                                    .is_none_or(|headers| !headers.contains_key("x-amz-delete-marker"))
-                            );
-                            assert!(
-                                error
-                                    .headers()
-                                    .is_none_or(|headers| !headers.contains_key("x-amz-version-id"))
-                            );
+                        let get = get_object_input(&bucket, absent_key, version.clone());
+                        let head = head_object_input(&bucket, absent_key, version);
+                        let get_error =
+                            get_object_gateway(&usecase, get_envelope(HeaderMap::new(), http::Extensions::new()), get)
+                                .await
+                                .expect_err("missing GET");
+                        let head_error =
+                            head_object_gateway(&usecase, head_envelope(HeaderMap::new(), http::Extensions::new()), head)
+                                .await
+                                .expect_err("missing HEAD");
+                        for (status, headers) in [
+                            (get_error.code().status_code(), get_error.headers()),
+                            (head_error.code().status_code(), head_error.headers()),
+                        ] {
+                            assert_eq!(status, Some(StatusCode::NOT_FOUND));
+                            assert!(headers.is_none_or(|headers| !headers.contains_key("x-amz-delete-marker")));
+                            assert!(headers.is_none_or(|headers| !headers.contains_key("x-amz-version-id")));
                         }
                     }
                 }
@@ -2263,76 +2452,63 @@ mod tests {
                     assert!(marker.delete_marker);
                     let marker_id = delete_response_version_id(marker.version_id, false).expect("marker has a version identity");
                     assert_eq!(marker_id == "null", suspended);
-                    let get = GetObjectInput::builder()
-                        .bucket(bucket.clone())
-                        .key(key.to_string())
-                        .version_id(Some(marker_id.clone()))
-                        .build()
-                        .unwrap();
-                    let get_err = Box::pin(crate::app::test_seams::get_object(&usecase, build_request(get, Method::GET)))
-                        .await
-                        .expect_err("GET of a marker remains forbidden");
-                    assert_eq!(get_err.code(), &S3ErrorCode::MethodNotAllowed);
-                    let head = HeadObjectInput::builder()
-                        .bucket(bucket.clone())
-                        .key(key.to_string())
-                        .version_id(Some(marker_id.clone()))
-                        .build()
-                        .unwrap();
-                    let head_err = Box::pin(crate::app::test_seams::head_object(&usecase, build_request(head, Method::HEAD)))
-                        .await
-                        .expect_err("HEAD of a marker remains forbidden");
-                    assert_eq!(head_err.code(), &S3ErrorCode::MethodNotAllowed);
+                    let get = get_object_input(&bucket, key, Some(marker_id.clone()));
+                    let get_err =
+                        Box::pin(get_object_gateway(&usecase, get_envelope(HeaderMap::new(), http::Extensions::new()), get))
+                            .await
+                            .expect_err("GET of a marker remains forbidden");
+                    assert_eq!(get_err.code(), &rustfs_s3_types::S3ErrorCode::MethodNotAllowed);
+                    let head = head_object_input(&bucket, key, Some(marker_id.clone()));
+                    let head_err = Box::pin(head_object_gateway(
+                        &usecase,
+                        head_envelope(HeaderMap::new(), http::Extensions::new()),
+                        head,
+                    ))
+                    .await
+                    .expect_err("HEAD of a marker remains forbidden");
+                    assert_eq!(head_err.code(), &rustfs_s3_types::S3ErrorCode::MethodNotAllowed);
 
                     if batch {
-                        let mut req = build_request(
-                            DeleteObjectsInput::builder()
-                                .bucket(bucket.clone())
-                                .delete(Delete {
-                                    objects: vec![ObjectIdentifier {
-                                        key: key.to_string(),
-                                        version_id: Some(marker_id.clone()),
-                                        ..Default::default()
-                                    }],
-                                    quiet: None,
-                                })
-                                .build()
-                                .unwrap(),
-                            Method::POST,
-                        );
-                        req.extensions.insert(crate::storage::access::ReqInfo {
+                        let input = DeleteBatchInput {
+                            bucket: bucket.clone(),
+                            objects: vec![DeleteBatchEntry {
+                                key: key.to_string(),
+                                version_id: Some(marker_id.clone()),
+                                ..Default::default()
+                            }],
+                            quiet: None,
+                        };
+                        let mut req = method_only_delete_envelope(Method::POST);
+                        req.install_req_info(crate::storage::req_info::ReqInfo {
                             cred: Some(rustfs_credentials::Credentials::default()),
                             is_owner: true,
                             ..Default::default()
                         });
-                        let response = Box::pin(usecase.execute_delete_objects(req))
+                        let response = Box::pin(usecase.execute_delete_objects(req, input))
                             .await
                             .expect("batch marker delete must reach the authoritative mutation");
-                        assert!(response.output.errors.as_ref().is_none_or(Vec::is_empty), "{:?}", response.output.errors);
-                        let deleted = response.output.deleted.expect("batch deleted entries");
+                        assert!(response.errors.as_ref().is_none_or(Vec::is_empty), "{:?}", response.errors);
+                        let deleted = response.deleted.expect("batch deleted entries");
                         assert_eq!(deleted.len(), 1);
                         assert_eq!(deleted[0].version_id.as_deref(), Some(marker_id.as_str()));
                         assert_eq!(deleted[0].delete_marker, Some(true));
                     } else {
-                        let mut req = build_request(
-                            DeleteObjectInput::builder()
-                                .bucket(bucket.clone())
-                                .key(key.to_string())
-                                .version_id(Some(marker_id.clone()))
-                                .build()
-                                .unwrap(),
-                            Method::DELETE,
-                        );
-                        req.extensions.insert(crate::storage::access::ReqInfo {
+                        let mut req = method_only_delete_envelope(Method::DELETE);
+                        req.install_req_info(crate::storage::req_info::ReqInfo {
                             cred: Some(rustfs_credentials::Credentials::default()),
                             is_owner: true,
                             ..Default::default()
                         });
-                        let response = Box::pin(usecase.execute_delete_object(req))
-                            .await
-                            .expect("single marker delete must reach the authoritative mutation");
-                        assert_eq!(response.output.version_id.as_deref(), Some(marker_id.as_str()));
-                        assert_eq!(response.output.delete_marker, Some(true));
+                        let response = Box::pin(usecase.execute_delete_object_fields(
+                            req,
+                            bucket.clone(),
+                            key.to_owned(),
+                            Some(marker_id.clone()),
+                        ))
+                        .await
+                        .expect("single marker delete must reach the authoritative mutation");
+                        assert_eq!(response.version_id.as_deref(), Some(marker_id.as_str()));
+                        assert_eq!(response.delete_marker, Some(true));
                     }
                     let remaining = store
                         .get_object_info(
@@ -2349,34 +2525,26 @@ mod tests {
                     assert_eq!(remaining.version_id, original.version_id);
                     assert!(!remaining.delete_marker);
                     assert_eq!(remaining.size, payload.len() as i64);
-                    let removed = GetObjectInput::builder()
-                        .bucket(bucket.clone())
-                        .key(key.to_string())
-                        .version_id(Some(marker_id))
-                        .build()
-                        .unwrap();
-                    let missing = Box::pin(crate::app::test_seams::get_object(&usecase, build_request(removed, Method::GET)))
-                        .await
-                        .expect_err("the marker version must actually be gone");
+                    let removed = get_object_input(&bucket, key, Some(marker_id));
+                    let missing = Box::pin(get_object_gateway(
+                        &usecase,
+                        get_envelope(HeaderMap::new(), http::Extensions::new()),
+                        removed,
+                    ))
+                    .await
+                    .expect_err("the marker version must actually be gone");
                     assert_eq!(
                         missing.code(),
-                        &S3ErrorCode::NoSuchVersion,
+                        &rustfs_s3_types::S3ErrorCode::NoSuchVersion,
                         "pool_count={pool_count} suspended={suspended} batch={batch}: removed marker lookup returned {missing:?}"
                     );
-                    let get = GetObjectInput::builder()
-                        .bucket(bucket.clone())
-                        .key(key.to_string())
-                        .build()
-                        .unwrap();
-                    let response = Box::pin(crate::app::test_seams::get_object(&usecase, build_request(get, Method::GET)))
-                        .await
-                        .expect("GET restores the historical payload");
-                    let mut body = response.output.body.expect("GET body");
-                    let mut actual = Vec::new();
-                    while let Some(chunk) = body.next().await {
-                        actual.extend_from_slice(&chunk.expect("historical data remains readable"));
-                    }
-                    assert_eq!(actual, payload);
+                    let get = get_object_input(&bucket, key, None);
+                    let response =
+                        Box::pin(get_object_gateway(&usecase, get_envelope(HeaderMap::new(), http::Extensions::new()), get))
+                            .await
+                            .expect("GET restores the historical payload");
+                    let body = response.output.body.expect("GET body");
+                    assert_eq!(read_get_body(body).await.as_ref(), payload);
                 }
             }
         });
@@ -2433,7 +2601,7 @@ mod tests {
                     )
                     .await
                     .expect("write batch fixture");
-                objects.push(ObjectIdentifier {
+                objects.push(DeleteBatchEntry {
                     key: key.to_string(),
                     version_id: original.version_id.map(|id| id.to_string()),
                     ..Default::default()
@@ -2450,12 +2618,12 @@ mod tests {
                 )
                 .await
                 .expect("create explicit marker fixture");
-            objects.push(ObjectIdentifier {
+            objects.push(DeleteBatchEntry {
                 key: "marker".to_string(),
                 version_id: marker.version_id.map(|id| id.to_string()),
                 ..Default::default()
             });
-            objects.push(ObjectIdentifier {
+            objects.push(DeleteBatchEntry {
                 key: "invalid-version".to_string(),
                 version_id: Some("not-a-uuid".to_string()),
                 ..Default::default()
@@ -2473,28 +2641,26 @@ mod tests {
                 }
             }
             assert!(corrupted >= 3, "the corrupt-metadata failure must cover read quorum");
-            let mut req = build_request(
-                DeleteObjectsInput::builder()
-                    .bucket(bucket.clone())
-                    .delete(Delete { objects, quiet: None })
-                    .build()
-                    .unwrap(),
-                Method::POST,
-            );
-            req.extensions.insert(crate::storage::access::ReqInfo {
+            let input = DeleteBatchInput {
+                bucket: bucket.clone(),
+                objects,
+                quiet: None,
+            };
+            let mut req = method_only_delete_envelope(Method::POST);
+            req.install_req_info(crate::storage::req_info::ReqInfo {
                 cred: Some(rustfs_credentials::Credentials::default()),
                 is_owner: true,
                 ..Default::default()
             });
-            let response = Box::pin(usecase.execute_delete_objects(req))
+            let response = Box::pin(usecase.execute_delete_objects(req, input))
                 .await
                 .expect("a pre-stat failure must not abort independent batch entries");
-            let deleted = response.output.deleted.expect("per-key successes");
+            let deleted = response.deleted.expect("per-key successes");
             assert_eq!(
                 deleted.iter().map(|item| item.key.as_deref().unwrap()).collect::<Vec<_>>(),
                 vec!["healthy", "marker"]
             );
-            let errors = response.output.errors.expect("per-key errors");
+            let errors = response.errors.expect("per-key errors");
             assert_eq!(
                 errors.iter().map(|item| item.key.as_deref().unwrap()).collect::<Vec<_>>(),
                 vec!["damaged", "retained", "invalid-version"]
@@ -2504,27 +2670,22 @@ mod tests {
             assert_eq!(errors[1].code.as_deref(), Some("AccessDenied"));
             assert_eq!(errors[2].code.as_deref(), Some("NoSuchVersion"));
             for quiet in [false, true] {
-                let mut req = build_request(
-                    DeleteObjectsInput::builder()
-                        .bucket(bucket.clone())
-                        .delete(Delete {
-                            objects: all_pre_stat_failures.clone(),
-                            quiet: Some(quiet),
-                        })
-                        .build()
-                        .unwrap(),
-                    Method::POST,
-                );
-                req.extensions.insert(crate::storage::access::ReqInfo {
+                let input = DeleteBatchInput {
+                    bucket: bucket.clone(),
+                    objects: all_pre_stat_failures.clone(),
+                    quiet: Some(quiet),
+                };
+                let mut req = method_only_delete_envelope(Method::POST);
+                req.install_req_info(crate::storage::req_info::ReqInfo {
                     cred: Some(rustfs_credentials::Credentials::default()),
                     is_owner: true,
                     ..Default::default()
                 });
-                let response = Box::pin(usecase.execute_delete_objects(req))
+                let response = Box::pin(usecase.execute_delete_objects(req, input))
                     .await
                     .expect("all pre-stat failures still produce per-key results");
-                assert!(response.output.deleted.as_ref().is_none_or(Vec::is_empty));
-                let errors = response.output.errors.expect("quiet mode must not suppress errors");
+                assert!(response.deleted.as_ref().is_none_or(Vec::is_empty));
+                let errors = response.errors.expect("quiet mode must not suppress errors");
                 assert_eq!(
                     errors.iter().map(|item| item.key.as_deref().unwrap()).collect::<Vec<_>>(),
                     vec!["damaged", "invalid-version"]
@@ -2533,24 +2694,17 @@ mod tests {
                 assert_eq!(errors[0].version_id, all_pre_stat_failures[0].version_id);
                 assert_eq!(errors[1].code.as_deref(), Some("NoSuchVersion"));
             }
-            let mut req = build_request(
-                DeleteObjectInput::builder()
-                    .bucket(bucket.clone())
-                    .key("retained".to_string())
-                    .version_id(retained_id.clone())
-                    .build()
-                    .unwrap(),
-                Method::DELETE,
-            );
-            req.extensions.insert(crate::storage::access::ReqInfo {
+            let mut req = method_only_delete_envelope(Method::DELETE);
+            req.install_req_info(crate::storage::req_info::ReqInfo {
                 cred: Some(rustfs_credentials::Credentials::default()),
                 is_owner: true,
                 ..Default::default()
             });
-            let error = Box::pin(usecase.execute_delete_object(req))
-                .await
-                .expect_err("single delete must also retain Object Lock protection");
-            assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+            let error =
+                Box::pin(usecase.execute_delete_object_fields(req, bucket.clone(), "retained".to_owned(), retained_id.clone()))
+                    .await
+                    .expect_err("single delete must also retain Object Lock protection");
+            assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
             store
                 .get_object_info(
                     &bucket,
@@ -2588,7 +2742,7 @@ mod tests {
             ApiError::from(StorageError::BucketNotFound("missing".to_string())),
         )
         .expect_err("shared bucket loss remains a request failure");
-        assert_eq!(error.code(), &S3ErrorCode::NoSuchBucket);
+        assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::NoSuchBucket);
 
         let version = Uuid::new_v4();
         for (version_id, synthetic, expected) in [
@@ -2670,19 +2824,36 @@ mod tests {
         assert_eq!(delete_entry_response_version_id(None, true, Some(Uuid::nil()), true), None);
     }
 
+    fn method_only_delete_envelope(method: Method) -> RequestEnvelope {
+        delete_envelope(method, http::Uri::from_static("/"), http::Extensions::new())
+    }
+
+    fn delete_envelope(method: Method, uri: http::Uri, extensions: http::Extensions) -> RequestEnvelope {
+        RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method,
+                uri,
+                headers: HeaderMap::new(),
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        )
+    }
+
     #[tokio::test]
     async fn execute_delete_object_rejects_invalid_object_key() {
-        let input = DeleteObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("bad\0key".to_string())
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::DELETE);
         let usecase = DefaultObjectUsecase::without_context();
-
-        let err = Box::pin(usecase.execute_delete_object(req)).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        let err = Box::pin(usecase.execute_delete_object_fields(
+            method_only_delete_envelope(Method::DELETE),
+            "test-bucket".to_owned(),
+            "bad\0key".to_owned(),
+            None,
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
     }
 
     #[test]
@@ -2690,26 +2861,23 @@ mod tests {
         temp_env::with_var(rustfs_config::ENV_NOTIFY_ENABLE, Some("true"), || {
             crate::server::refresh_notify_module_enabled();
             for (version_id, expected_version) in [(None, ""), (Some("requested-version".to_string()), "requested-version")] {
-                let input = DeleteObjectInput::builder()
-                    .bucket("test-bucket".to_string())
-                    .key("missing-key".to_string())
-                    .version_id(version_id.clone())
-                    .build()
-                    .expect("delete input should build");
-                let mut req = build_request(input, Method::DELETE);
-                req.extensions.insert(crate::storage::access::ReqInfo {
+                let mut envelope = method_only_delete_envelope(Method::DELETE);
+                envelope.install_req_info(crate::storage::req_info::ReqInfo {
                     bucket: Some("test-bucket".to_string()),
                     object: Some("missing-key".to_string()),
                     version_id: version_id.clone(),
                     ..Default::default()
                 });
-                let helper = OperationHelper::new(&req, EventName::ObjectRemovedDelete, S3Operation::DeleteObject);
+                let helper =
+                    OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectRemovedDelete, S3Operation::DeleteObject);
 
                 let (result, helper) =
                     complete_delete_noop(helper, "test-bucket".to_string(), "missing-key".to_string(), version_id);
                 let event = helper.event_args().expect("successful no-op delete should retain an event");
 
-                assert_eq!(result.expect("no-op delete should succeed").status, Some(StatusCode::NO_CONTENT));
+                // The answer carries no member; its 204 is the operation's declared status on both edges.
+                let output = result.expect("no-op delete should succeed");
+                assert_eq!((output.delete_marker, output.version_id), (None, None));
                 assert_eq!(event.event_name, EventName::ObjectRemovedNoOP);
                 assert_eq!(event.bucket_name, "test-bucket");
                 assert_eq!(event.object.name, "missing-key");
@@ -2723,80 +2891,172 @@ mod tests {
     fn undo_delete_requires_version_id_to_match_expected_current() {
         let expected = Uuid::new_v4().to_string();
         assert!(validate_undo_delete_version(Some(&expected), Some(&expected)).is_ok());
-        assert_eq!(
-            validate_undo_delete_version(Some(&expected), Some(&Uuid::new_v4().to_string()))
-                .unwrap_err()
-                .code(),
-            &S3ErrorCode::PreconditionFailed
-        );
-        assert_eq!(
-            validate_undo_delete_version(Some(&expected), None).unwrap_err().code(),
-            &S3ErrorCode::PreconditionFailed
-        );
+        let different = Uuid::new_v4().to_string();
+        for requested in [Some(different.as_str()), None] {
+            let error = validate_undo_delete_version(Some(&expected), requested).unwrap_err();
+            assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+            assert_eq!(error.message(), Some("At least one of the preconditions you specified did not hold."));
+            assert_eq!(error.status_code(), Some(http::StatusCode::PRECONDITION_FAILED));
+        }
         assert!(validate_undo_delete_version(None, None).is_ok());
+        assert!(validate_undo_delete_version(None, Some(&expected)).is_ok());
     }
 
     #[tokio::test]
     async fn execute_delete_objects_rejects_empty_object_list() {
-        let input = DeleteObjectsInput::builder()
-            .bucket("test-bucket".to_string())
-            .delete(Delete {
-                objects: vec![],
-                quiet: None,
-            })
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::POST);
+        let input = DeleteBatchInput {
+            bucket: "test-bucket".to_owned(),
+            objects: Vec::new(),
+            quiet: None,
+        };
         let usecase = DefaultObjectUsecase::without_context();
-
-        let err = usecase.execute_delete_objects(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        let err = usecase
+            .execute_delete_objects(method_only_delete_envelope(Method::POST), input)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
     }
 
     #[tokio::test]
     async fn execute_delete_objects_rejects_more_than_one_thousand_objects_before_store_lookup() {
-        let objects = (0..1001)
-            .map(|idx| ObjectIdentifier {
-                key: format!("test-key-{idx}"),
-                version_id: None,
-                ..Default::default()
-            })
-            .collect();
-        let input = DeleteObjectsInput::builder()
-            .bucket("test-bucket".to_string())
-            .delete(Delete { objects, quiet: None })
-            .build()
-            .expect("delete objects input should build");
-
-        let req = build_request(input, Method::POST);
+        let input = DeleteBatchInput {
+            bucket: "test-bucket".to_owned(),
+            objects: (0..1001)
+                .map(|idx| DeleteBatchEntry {
+                    key: format!("test-key-{idx}"),
+                    ..Default::default()
+                })
+                .collect(),
+            quiet: None,
+        };
         let usecase = DefaultObjectUsecase::without_context();
-
-        let err = usecase.execute_delete_objects(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        let err = usecase
+            .execute_delete_objects(method_only_delete_envelope(Method::POST), input)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
     }
 
     #[tokio::test]
     async fn execute_delete_objects_returns_internal_error_when_store_uninitialized() {
-        let input = DeleteObjectsInput::builder()
-            .bucket("test-bucket".to_string())
-            .delete(Delete {
-                objects: vec![ObjectIdentifier {
-                    key: "test-key".to_string(),
-                    version_id: None,
-                    ..Default::default()
-                }],
-                quiet: None,
-            })
-            .build()
-            .unwrap();
-
-        let req = build_request(input, Method::POST);
+        let input = DeleteBatchInput {
+            bucket: "test-bucket".to_owned(),
+            objects: vec![DeleteBatchEntry {
+                key: "test-key".to_owned(),
+                ..Default::default()
+            }],
+            quiet: None,
+        };
         let usecase = DefaultObjectUsecase::without_context();
-
-        let err = usecase.execute_delete_objects(req).await.unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
+        let err = usecase
+            .execute_delete_objects(method_only_delete_envelope(Method::POST), input)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
         assert_eq!(err.message(), Some("Not init"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn execute_plain_unversioned_bulk_delete_reaches_storage_for_disabled_and_suspended_buckets() {
+        use crate::app::storage_api::test::DeleteAfterObjectLockSnapshotBarrier;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+        let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+        for suspended in [false, true] {
+            let bucket = format!("delete-objects-contended-{}", Uuid::new_v4());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create authorized bucket");
+            let mut reader = PutObjReader::from_vec(b"contended object".to_vec());
+            store
+                .put_object(&bucket, "object", &mut reader, &ObjectOptions::default())
+                .await
+                .expect("put contended object");
+            if suspended {
+                store
+                    .update_bucket_metadata_config(
+                        &bucket,
+                        crate::app::storage_api::test::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+                        b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".to_vec(),
+                    )
+                    .await
+                    .expect("suspend fixture versioning");
+            }
+
+            let policy_json = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:DeleteObject"],"Resource":["arn:aws:s3:::{bucket}/*"]}}]}}"#
+            );
+            let mut metadata = (*store
+                .get_bucket_metadata(&bucket)
+                .await
+                .expect("authorized bucket metadata should be cached"))
+            .clone();
+            metadata.policy_config = Some(serde_json::from_str(&policy_json).expect("test policy should parse"));
+            metadata.policy_config_json = policy_json.clone().into_bytes();
+            crate::storage::storage_api::set_bucket_metadata(bucket.clone(), metadata)
+                .await
+                .expect("publish test bucket policy");
+
+            let writer = store
+                .new_ns_lock(&bucket, "object")
+                .await
+                .expect("open object namespace lock")
+                .get_write_lock(tokio::time::Duration::from_secs(5))
+                .await
+                .expect("hold a concurrent writer's lock");
+            let admission = DeleteAfterObjectLockSnapshotBarrier::install(&bucket);
+            let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+            let input = DeleteBatchInput {
+                bucket: bucket.clone(),
+                objects: (0..16)
+                    .map(|_| DeleteBatchEntry {
+                        key: "object".to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                quiet: None,
+            };
+            let mut req = method_only_delete_envelope(Method::POST);
+            req.install_req_info(crate::storage::req_info::ReqInfo::default());
+            let delete = tokio::spawn(async move { usecase.execute_delete_objects(req, input).await });
+
+            tokio::time::timeout(tokio::time::Duration::from_secs(5), admission.wait_until_paused())
+                .await
+                .expect("a plain batch must reach storage admission without acquiring an advisory read lock");
+            drop(writer);
+            admission.release();
+            let response = tokio::time::timeout(tokio::time::Duration::from_secs(10), delete)
+                .await
+                .expect("delete finishes once the writer releases the key")
+                .expect("delete task joins")
+                .expect("delete returns per-entry results");
+            let deleted = response.deleted.expect("non-quiet delete");
+            assert_eq!(deleted.len(), 16);
+            assert!(
+                deleted
+                    .iter()
+                    .all(|entry| entry.delete_marker.unwrap_or_default() == suspended)
+            );
+            assert!(response.errors.is_none_or(|errors| errors.is_empty()));
+            let read = store
+                .get_object_reader(&bucket, "object", None, HeaderMap::new(), &ObjectOptions::default())
+                .await;
+            assert!(matches!(read, Err(ref error) if is_err_object_not_found(error) || is_err_version_not_found(error)));
+            store
+                .delete_bucket(
+                    &bucket,
+                    &DeleteBucketOptions {
+                        force: suspended,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("remove verification bucket");
+        }
     }
 
     #[tokio::test]
@@ -2833,26 +3093,23 @@ mod tests {
             .await
             .expect("publish test bucket policy");
 
-        let input = DeleteObjectsInput::builder()
-            .bucket(bucket.clone())
-            .delete(Delete {
-                objects: vec![ObjectIdentifier {
-                    key: "object".to_string(),
-                    version_id: None,
-                    ..Default::default()
-                }],
-                quiet: None,
-            })
-            .build()
-            .expect("delete objects input should build");
-        let mut req = build_request(input, Method::POST);
-        req.extensions.insert(crate::storage::access::ReqInfo::default());
+        let input = DeleteBatchInput {
+            bucket: bucket.clone(),
+            objects: vec![DeleteBatchEntry {
+                key: "object".to_string(),
+                version_id: None,
+                ..Default::default()
+            }],
+            quiet: None,
+        };
+        let mut req = method_only_delete_envelope(Method::POST);
+        req.install_req_info(crate::storage::req_info::ReqInfo::default());
         let loaded = Arc::new(tokio::sync::Barrier::new(2));
         let resume = Arc::new(tokio::sync::Barrier::new(2));
         install_delete_objects_generation_test_hook(bucket.clone(), Arc::clone(&loaded), Arc::clone(&resume));
 
         let usecase = DefaultObjectUsecase::with_context(Some(context));
-        let delete = tokio::spawn(async move { usecase.execute_delete_objects(req).await });
+        let delete = tokio::spawn(async move { usecase.execute_delete_objects(req, input).await });
         loaded.wait().await;
 
         store
@@ -2889,7 +3146,7 @@ mod tests {
             .await
             .expect("delete objects task should join")
             .expect_err("the captured generation must not delete from the recreated bucket");
-        assert_eq!(err.code(), &S3ErrorCode::NoSuchBucket);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::NoSuchBucket);
         store
             .get_object_info(&bucket, "object", &ObjectOptions::default())
             .await
@@ -2898,62 +3155,71 @@ mod tests {
 
     #[tokio::test]
     async fn execute_delete_object_allows_non_force_request_without_req_info_until_store_lookup() {
-        let input = DeleteObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("test-key".to_string())
-            .build()
-            .unwrap();
-
         let err = DefaultObjectUsecase::without_context()
-            .execute_delete_object(build_request(input, Method::DELETE))
+            .execute_delete_object_fields(
+                method_only_delete_envelope(Method::DELETE),
+                "test-bucket".to_owned(),
+                "test-key".to_owned(),
+                None,
+            )
             .await
             .expect_err("an uninitialized store should be reported after non-force admission");
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
         assert_eq!(err.message(), Some("Not init"));
     }
 
     #[test]
-    fn delete_objects_key_normalization_matches_s3s_path_keys() {
-        use s3s::path::{
-            parse_path_style_with_validation_and_normalization, parse_virtual_hosted_style_with_validation_and_normalization,
-        };
-        use s3s::validation::AwsNameValidation;
+    fn delete_objects_key_normalization_matches_addressed_path_keys() {
+        use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+        use rustfs_gateway::{Limits, MetaView, TargetKind, WireRequest};
+        use rustfs_gateway_types::{BucketName, NamePolicy, NameRejection, SlashPolicy};
 
-        for key in [
-            "plain",
-            "/a/b",
-            "//a/b",
-            "/dir///sub//file",
-            "/dir///",
-            "/",
-            "///",
-            "dir//file",
-            "/literal%2F+名",
-            "/dir/../file",
-            "/dir/./file",
-            "/dir\\file",
-            "/a\0b",
+        const PATH_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/');
+        let names = NamePolicy::default()
+            .with_legacy_rustfs_key_floor()
+            .with_legacy_rustfs_path_split()
+            .with_slash_policy(SlashPolicy::RustfsLegacy);
+        let bucket = BucketName::materialize("test-bucket", &names).unwrap();
+        // Both addressing styles in s3s 5761ddf returned these keys after the URL had been decoded.
+        for (key, expected) in [
+            ("plain", "plain"),
+            ("/a/b", "a/b"),
+            ("//a/b", "a/b"),
+            ("/dir///sub//file", "dir/sub/file"),
+            ("/dir///", "dir/"),
+            ("/", "/"),
+            ("///", "/"),
+            ("dir//file", "dir//file"),
+            ("/literal%2F+名", "literal%2F+名"),
+            ("/dir/../file", "dir/../file"),
+            ("/dir/./file", "dir/./file"),
+            ("/dir\\file", "dir\\file"),
+            ("/a\0b", "a\0b"),
         ] {
-            let normalized = normalize_delete_object_key(key);
-            let path = parse_path_style_with_validation_and_normalization(
-                &format!("/test-bucket/{key}"),
-                &AwsNameValidation::new(),
-                true,
-            )
-            .expect("path-style key should parse before storage validation");
-            let virtual_host = parse_virtual_hosted_style_with_validation_and_normalization(
-                Some("test-bucket"),
-                &format!("/{key}"),
-                &AwsNameValidation::new(),
-                true,
-            )
-            .expect("virtual-hosted key should parse before storage validation");
-            assert_eq!(Some(normalized.as_ref()), path.get_object_key(), "path-style mismatch for {key:?}");
-            assert_eq!(
-                Some(normalized.as_ref()),
-                virtual_host.get_object_key(),
-                "virtual-hosted mismatch for {key:?}"
-            );
+            assert_eq!(normalize_delete_object_key(key), expected, "XML key {key:?}");
+            // XML keys are decoded data. Supply the same bytes, encoded once, to the HTTP reader.
+            let encoded = utf8_percent_encode(key, PATH_ESCAPE).to_string();
+            for (path, host, host_bucket) in [
+                (format!("/test-bucket/{encoded}"), "localhost", None),
+                (format!("/{encoded}"), "test-bucket.localhost", Some(bucket.clone())),
+            ] {
+                let request = http::Request::builder()
+                    .method(Method::DELETE)
+                    .uri(path)
+                    .header("host", host)
+                    .body(())
+                    .unwrap();
+                let wire = WireRequest::accept(request, &Limits::default()).expect("valid wire request");
+                let view = MetaView::addressed_with(&wire, TargetKind::Object, host_bucket, &names);
+                if key.contains('\0') {
+                    // The native key floor rejects NUL before storage receives it.
+                    assert_eq!(view.unwrap_err().key_rejection(), Some(&NameRejection::Nul), "{host} {key:?}");
+                } else {
+                    let view = view.expect("valid object path");
+                    assert_eq!(view.bucket(), Some(&bucket), "{host} {key:?}");
+                    assert_eq!(view.key().unwrap().as_str(), expected, "{host} {key:?}");
+                }
+            }
         }
         assert_eq!(normalize_delete_object_key(""), "");
     }
@@ -2961,30 +3227,24 @@ mod tests {
     #[test]
     fn delete_objects_audit_details_include_only_successful_request_entries() {
         let requested = vec![
-            ObjectIdentifier {
+            DeleteBatchEntry {
                 key: "/first-key".to_string(),
                 version_id: None,
                 ..Default::default()
             },
-            ObjectIdentifier {
+            DeleteBatchEntry {
                 key: "denied-key".to_string(),
                 version_id: Some(Uuid::new_v4().to_string()),
                 ..Default::default()
             },
-            ObjectIdentifier {
+            DeleteBatchEntry {
                 key: "//versioned-key".to_string(),
                 version_id: Some("requested-version".to_string()),
                 ..Default::default()
             },
         ];
 
-        let objects = successful_delete_audit_objects(
-            &Delete {
-                objects: requested,
-                quiet: Some(true),
-            },
-            [true, false, true],
-        );
+        let objects = successful_delete_audit_objects(&requested, [true, false, true]);
 
         assert_eq!(
             objects,
@@ -2997,22 +3257,13 @@ mod tests {
 
     #[test]
     fn delete_objects_audit_details_are_empty_when_every_entry_fails() {
-        let requested = vec![ObjectIdentifier {
+        let requested = vec![DeleteBatchEntry {
             key: "failed-key".to_string(),
             version_id: None,
             ..Default::default()
         }];
 
-        assert!(
-            successful_delete_audit_objects(
-                &Delete {
-                    objects: requested,
-                    quiet: None,
-                },
-                [false]
-            )
-            .is_empty()
-        );
+        assert!(successful_delete_audit_objects(&requested, [false]).is_empty());
     }
 
     #[test]
@@ -3031,14 +3282,17 @@ mod tests {
 
     #[test]
     fn delete_objects_condition_parser_preserves_presence_and_rejects_version_combinations() {
-        let object = ObjectIdentifier {
+        let object = DeleteBatchEntry {
             key: "key".to_string(),
             ..Default::default()
         };
         assert_eq!(parse_delete_objects_condition(&object).expect("missing ETag is unconditional"), None);
         for etag in ["", "\"\"", " \t "] {
-            let error = parse_delete_objects_condition(&ObjectIdentifier {
-                e_tag: Some(ETag::Strong(etag.to_string())),
+            let error = parse_delete_objects_condition(&DeleteBatchEntry {
+                e_tag: Some(DeleteBatchETag {
+                    value: etag.to_string(),
+                    weak: false,
+                }),
                 ..object.clone()
             })
             .expect_err("an explicit empty ETag must never become an unconditional delete");
@@ -3046,8 +3300,11 @@ mod tests {
             assert_eq!(error.key.as_deref(), Some("key"));
         }
         for version in ["null", "", "bad-version"] {
-            let error = parse_delete_objects_condition(&ObjectIdentifier {
-                e_tag: Some(ETag::Strong("*".to_string())),
+            let error = parse_delete_objects_condition(&DeleteBatchEntry {
+                e_tag: Some(DeleteBatchETag {
+                    value: "*".to_string(),
+                    weak: false,
+                }),
                 version_id: Some(version.to_string()),
                 ..object.clone()
             })
@@ -3086,9 +3343,12 @@ mod tests {
     #[test]
     fn delete_objects_condition_parser_rejects_weak_validators_without_dropping_the_condition() {
         for value in ["current-etag", "*", ""] {
-            let object = ObjectIdentifier {
+            let object = DeleteBatchEntry {
                 key: "key".to_string(),
-                e_tag: Some(ETag::Weak(value.to_string())),
+                e_tag: Some(DeleteBatchETag {
+                    value: value.to_string(),
+                    weak: true,
+                }),
                 ..Default::default()
             };
             let error = parse_delete_objects_condition(&object)
@@ -3096,9 +3356,12 @@ mod tests {
             assert_eq!(error.code.as_deref(), Some("InvalidArgument"));
             assert_eq!(error.key.as_deref(), Some("key"));
         }
-        let object = ObjectIdentifier {
+        let object = DeleteBatchEntry {
             key: "key".to_string(),
-            e_tag: Some(ETag::Strong("current-etag".to_string())),
+            e_tag: Some(DeleteBatchETag {
+                value: "current-etag".to_string(),
+                weak: false,
+            }),
             ..Default::default()
         };
         assert_eq!(
@@ -3271,70 +3534,67 @@ mod tests {
             crate::storage::storage_api::set_bucket_metadata(bucket.clone(), metadata)
                 .await
                 .expect("publish conditional delete authorization policy");
+            let strong = |value| DeleteBatchETag { value, weak: false };
             let requests = vec![
-                ObjectIdentifier {
+                DeleteBatchEntry {
                     key: "readable".to_string(),
-                    e_tag: Some(ETag::Strong(readable_etag.clone())),
+                    e_tag: Some(strong(readable_etag.clone())),
                     ..Default::default()
                 },
-                ObjectIdentifier {
+                DeleteBatchEntry {
                     key: "readable".to_string(),
-                    e_tag: Some(ETag::Strong("stale-etag".to_string())),
+                    e_tag: Some(strong("stale-etag".to_string())),
                     ..Default::default()
                 },
-                ObjectIdentifier {
+                DeleteBatchEntry {
                     key: "readable".to_string(),
-                    e_tag: Some(ETag::Strong(readable_etag)),
+                    e_tag: Some(strong(readable_etag)),
                     ..Default::default()
                 },
-                ObjectIdentifier {
+                DeleteBatchEntry {
                     key: "denied".to_string(),
-                    e_tag: Some(ETag::Strong(denied_etag)),
+                    e_tag: Some(strong(denied_etag)),
                     ..Default::default()
                 },
-                ObjectIdentifier {
+                DeleteBatchEntry {
                     key: "wildcard".to_string(),
-                    e_tag: Some(ETag::Strong("*".to_string())),
+                    e_tag: Some(strong("*".to_string())),
                     ..Default::default()
                 },
-                ObjectIdentifier {
+                DeleteBatchEntry {
                     key: "missing".to_string(),
-                    e_tag: Some(ETag::Strong("*".to_string())),
+                    e_tag: Some(strong("*".to_string())),
                     ..Default::default()
                 },
-                ObjectIdentifier {
+                DeleteBatchEntry {
                     key: "invalid".to_string(),
-                    e_tag: Some(ETag::Strong("".to_string())),
+                    e_tag: Some(strong("".to_string())),
                     ..Default::default()
                 },
-                ObjectIdentifier {
+                DeleteBatchEntry {
                     key: "version-combination".to_string(),
-                    e_tag: Some(ETag::Strong("*".to_string())),
+                    e_tag: Some(strong("*".to_string())),
                     version_id: Some("null".to_string()),
                     ..Default::default()
                 },
-                ObjectIdentifier {
+                DeleteBatchEntry {
                     key: "unconditional".to_string(),
                     ..Default::default()
                 },
             ];
-            let input = DeleteObjectsInput::builder()
-                .bucket(bucket.clone())
-                .delete(Delete {
-                    objects: requests,
-                    quiet: Some(false),
-                })
-                .build()
-                .expect("build mixed conditional batch");
-            let mut req = build_request(input, Method::POST);
-            req.extensions.insert(crate::storage::access::ReqInfo::default());
+            let input = DeleteBatchInput {
+                bucket: bucket.clone(),
+                objects: requests,
+                quiet: Some(false),
+            };
+            let mut req = method_only_delete_envelope(Method::POST);
+            req.install_req_info(crate::storage::req_info::ReqInfo::default());
             let usecase = DefaultObjectUsecase::from_global();
             let response = usecase
-                .execute_delete_objects(req)
+                .execute_delete_objects(req, input)
                 .await
                 .expect("mixed batch returns per-entry outcomes");
             let deleted = response
-                .output
                 .deleted
                 .expect("non-quiet batch reports every successful input entry");
             assert_eq!(
@@ -3342,7 +3602,7 @@ mod tests {
                 vec![Some("readable"), Some("readable"), Some("wildcard"), Some("unconditional")],
                 "duplicate actions preserve both original input results"
             );
-            let errors = response.output.errors.expect("failed entries remain visible in Quiet mode");
+            let errors = response.errors.expect("failed entries remain visible in Quiet mode");
             let actual = errors
                 .iter()
                 .map(|error| (error.key.as_deref(), error.code.as_deref()))
@@ -3382,29 +3642,29 @@ mod tests {
                 "duplicate success and failed conditions must not subtract additional object bytes"
             );
 
-            let quiet_input = DeleteObjectsInput::builder()
-                .bucket(bucket.clone())
-                .delete(Delete {
-                    objects: vec![
-                        ObjectIdentifier {
-                            key: "unconditional".to_string(),
-                            ..Default::default()
-                        },
-                        ObjectIdentifier {
-                            key: "missing".to_string(),
-                            e_tag: Some(ETag::Strong("*".to_string())),
-                            ..Default::default()
-                        },
-                    ],
-                    quiet: Some(true),
-                })
-                .build()
-                .expect("build quiet mixed batch");
-            let mut quiet_req = build_request(quiet_input, Method::POST);
-            quiet_req.extensions.insert(crate::storage::access::ReqInfo::default());
-            let quiet_response = usecase.execute_delete_objects(quiet_req).await.expect("quiet batch succeeds");
-            assert!(quiet_response.output.deleted.is_none(), "Quiet hides only successful entries");
-            let quiet_errors = quiet_response.output.errors.expect("Quiet preserves errors");
+            let quiet_input = DeleteBatchInput {
+                bucket: bucket.clone(),
+                objects: vec![
+                    DeleteBatchEntry {
+                        key: "unconditional".to_string(),
+                        ..Default::default()
+                    },
+                    DeleteBatchEntry {
+                        key: "missing".to_string(),
+                        e_tag: Some(strong("*".to_string())),
+                        ..Default::default()
+                    },
+                ],
+                quiet: Some(true),
+            };
+            let mut quiet_req = method_only_delete_envelope(Method::POST);
+            quiet_req.install_req_info(crate::storage::req_info::ReqInfo::default());
+            let quiet_response = usecase
+                .execute_delete_objects(quiet_req, quiet_input)
+                .await
+                .expect("quiet batch succeeds");
+            assert!(quiet_response.deleted.is_none(), "Quiet hides only successful entries");
+            let quiet_errors = quiet_response.errors.expect("Quiet preserves errors");
             assert_eq!(quiet_errors.len(), 1);
             assert_eq!(quiet_errors[0].key.as_deref(), Some("missing"));
             assert_eq!(quiet_errors[0].code.as_deref(), Some("NoSuchKey"));
@@ -3418,6 +3678,29 @@ mod tests {
                 )
                 .await
                 .expect("remove fixture bucket");
+        });
+    }
+
+    #[test]
+    fn invalid_delete_key_still_records_an_audit() {
+        crate::app::gating_test_env::run_large_stack_test("invalid-delete-audit", || async {
+            let bucket = format!("invalid-delete-audit-{}", Uuid::new_v4());
+            let probe = crate::app::storage_api::object_usecase::helper::MutationCompletionProbe::install(&bucket);
+            let envelope =
+                delete_envelope(Method::DELETE, format!("/{bucket}/key").parse().expect("URI"), http::Extensions::new());
+            let error = Box::pin(DefaultObjectUsecase::from_global().execute_delete_object_fields(
+                envelope,
+                bucket,
+                "bad\0key".to_owned(),
+                None,
+            ))
+            .await
+            .expect_err("invalid key");
+            assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+            let audits = probe.audits.lock().expect("audits");
+            assert_eq!(audits.len(), 1);
+            assert_eq!(audits[0].api.status.as_deref(), Some("failure"));
+            assert!(probe.events.lock().expect("events").is_empty());
         });
     }
 
@@ -3455,33 +3738,34 @@ mod tests {
                 let request_bucket = bucket.clone();
                 let deletion = tokio::spawn(async move {
                     if batch {
-                        let input = DeleteObjectsInput::builder()
-                            .bucket(request_bucket.clone())
-                            .delete(Delete {
-                                objects: ["first", "second"]
-                                    .into_iter()
-                                    .map(|key| ObjectIdentifier {
-                                        key: key.to_owned(),
-                                        ..Default::default()
-                                    })
-                                    .collect(),
-                                quiet: Some(false),
-                            })
-                            .build()
-                            .expect("batch input");
-                        let mut request = build_request(input, Method::POST);
-                        request.uri = format!("/{request_bucket}").parse().expect("URI");
-                        request.extensions.insert(crate::storage::access::ReqInfo::default());
-                        usecase.execute_delete_objects(request).await.map(|_| ())
+                        let input = DeleteBatchInput {
+                            bucket: request_bucket.clone(),
+                            objects: ["first", "second"]
+                                .into_iter()
+                                .map(|key| DeleteBatchEntry {
+                                    key: key.to_owned(),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            quiet: Some(false),
+                        };
+                        let mut request = delete_envelope(
+                            Method::POST,
+                            format!("/{request_bucket}").parse().expect("URI"),
+                            http::Extensions::new(),
+                        );
+                        request.install_req_info(crate::storage::req_info::ReqInfo::default());
+                        usecase.execute_delete_objects(request, input).await.map(|_| ())
                     } else {
-                        let input = DeleteObjectInput::builder()
-                            .bucket(request_bucket.clone())
-                            .key("first".to_owned())
-                            .build()
-                            .expect("delete input");
-                        let mut request = build_request(input, Method::DELETE);
-                        request.uri = format!("/{request_bucket}/first").parse().expect("URI");
-                        usecase.execute_delete_object(request).await.map(|_| ())
+                        let envelope = delete_envelope(
+                            Method::DELETE,
+                            format!("/{request_bucket}/first").parse().expect("URI"),
+                            http::Extensions::new(),
+                        );
+                        usecase
+                            .execute_delete_object_fields(envelope, request_bucket, "first".to_owned(), None)
+                            .await
+                            .map(|_| ())
                     }
                 });
                 tokio::time::timeout(std::time::Duration::from_secs(10), entered.wait())
@@ -3545,14 +3829,10 @@ mod tests {
                 .await
                 .expect("publish test policy");
 
-            let input = DeleteObjectInput::builder()
-                .bucket(bucket.clone())
-                .key("folder/".to_owned())
-                .build()
-                .expect("build force delete");
-            let mut req = build_request(input, Method::DELETE);
-            req.headers.insert("x-rustfs-force-delete", HeaderValue::from_static("true"));
-            req.extensions.insert(crate::storage::access::ReqInfo {
+            let mut req = method_only_delete_envelope(Method::DELETE);
+            req.headers_mut()
+                .insert("x-rustfs-force-delete", HeaderValue::from_static("true"));
+            req.install_req_info(crate::storage::req_info::ReqInfo {
                 is_owner: true,
                 bucket: Some(bucket.clone()),
                 object: Some("folder/".to_owned()),
@@ -3562,7 +3842,12 @@ mod tests {
             let resume = Arc::new(tokio::sync::Barrier::new(2));
             install_delete_source_test_hook(bucket.clone(), Arc::clone(&loaded), Arc::clone(&resume));
             let usecase = DefaultObjectUsecase::with_context(Some(context));
-            let delete = tokio::spawn(async move { usecase.execute_delete_object(req).await });
+            let delete_bucket = bucket.clone();
+            let delete = tokio::spawn(async move {
+                usecase
+                    .execute_delete_object_fields(req, delete_bucket, "folder/".to_owned(), None)
+                    .await
+            });
             tokio::time::timeout(Duration::from_secs(30), loaded.wait())
                 .await
                 .expect("force delete reaches authorized pre-commit pause");
@@ -3628,25 +3913,116 @@ mod tests {
 
     #[tokio::test]
     async fn execute_delete_object_rejects_untrusted_force_delete_before_store_access() {
-        let input = DeleteObjectInput::builder()
-            .bucket("test-bucket".to_string())
-            .key("prefix/object".to_string())
-            .build()
-            .unwrap();
-        let mut req = build_request(input, Method::DELETE);
-        req.headers.insert("x-rustfs-force-delete", HeaderValue::from_static("true"));
-        req.extensions.insert(crate::storage::access::ReqInfo::default());
+        let mut req = method_only_delete_envelope(Method::DELETE);
+        req.headers_mut()
+            .insert("x-rustfs-force-delete", HeaderValue::from_static("true"));
+        req.install_req_info(crate::storage::req_info::ReqInfo::default());
 
         let err = DefaultObjectUsecase::without_context()
-            .execute_delete_object(req)
+            .execute_delete_object_fields(req, "test-bucket".to_owned(), "prefix/object".to_owned(), None)
             .await
             .expect_err("untrusted force-delete must be rejected before storage lookup");
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
     }
 
-    // backlog#929 (HP-8): the pre-delete stat may only be skipped when every
-    // consumer of its result is provably idle. Each guard flips one condition
-    // to prove the skip is fenced on all four data dependencies.
+    #[test]
+    #[serial_test::serial]
+    fn replicated_version_purge_bypasses_governance_only_with_bypass_permission() {
+        crate::app::gating_test_env::run_large_stack_test("replicated-purge-governance-bypass", || async {
+            use crate::app::storage_api::test::contract::bucket::{
+                BucketOperations as _, DeleteBucketOptions, MakeBucketOptions,
+            };
+
+            async fn may_bypass(bucket: &str, statements: &str, opts: &ObjectOptions) -> bool {
+                let policy_json = format!(r#"{{"Version":"2012-10-17","Statement":[{statements}]}}"#).replace("BUCKET", bucket);
+                let mut metadata = (*crate::storage::get_bucket_metadata(bucket).await.expect("load test metadata")).clone();
+                metadata.policy_config = Some(serde_json::from_str(&policy_json).expect("parse test policy"));
+                metadata.policy_config_json = policy_json.into_bytes();
+                crate::storage::storage_api::set_bucket_metadata(bucket.to_owned(), metadata)
+                    .await
+                    .expect("publish test policy");
+
+                let mut envelope = method_only_delete_envelope(Method::DELETE);
+                envelope.install_req_info(crate::storage::req_info::ReqInfo {
+                    bucket: Some(bucket.to_owned()),
+                    object: Some("object".to_owned()),
+                    version_id: opts.version_id.clone(),
+                    ..Default::default()
+                });
+                let allowed = delete_may_bypass_governance(&mut envelope, opts)
+                    .await
+                    .expect("a denied bypass probe is not a request error");
+                assert!(
+                    !req_info_ref(&envelope).expect("request info").suppress_denial_log,
+                    "the quiet probe must restore suppress_denial_log"
+                );
+                allowed
+            }
+
+            const ALLOW_REPLICA_DELETE: &str = r#"{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:DeleteObjectVersion","s3:ReplicateDelete"],"Resource":["arn:aws:s3:::BUCKET/*"]}"#;
+            const ALLOW_BYPASS: &str = r#"{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:BypassGovernanceRetention"],"Resource":["arn:aws:s3:::BUCKET/*"]}"#;
+            const ALLOW_ALL: &str =
+                r#"{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:*"],"Resource":["arn:aws:s3:::BUCKET/*"]}"#;
+            const DENY_BYPASS: &str = r#"{"Effect":"Deny","Principal":{"AWS":"*"},"Action":["s3:BypassGovernanceRetention"],"Resource":["arn:aws:s3:::BUCKET/*"]}"#;
+
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            if current_app_context().is_none() {
+                crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+            }
+            let bucket = format!("replicated-purge-bypass-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create test bucket");
+
+            let replicated_purge = ObjectOptions {
+                replication_request: true,
+                version_id: Some(Uuid::new_v4().to_string()),
+                ..Default::default()
+            };
+            assert!(
+                !may_bypass(&bucket, ALLOW_REPLICA_DELETE, &replicated_purge).await,
+                "s3:ReplicateDelete alone must not clear GOVERNANCE retention"
+            );
+            assert!(
+                !may_bypass(&bucket, &format!("{ALLOW_ALL},{DENY_BYPASS}"), &replicated_purge).await,
+                "an explicit Deny on s3:BypassGovernanceRetention must hold against replica headers"
+            );
+            assert!(
+                may_bypass(&bucket, &format!("{ALLOW_REPLICA_DELETE},{ALLOW_BYPASS}"), &replicated_purge).await,
+                "a replication identity holding s3:BypassGovernanceRetention still purges without the header"
+            );
+
+            let local_version_delete = ObjectOptions {
+                replication_request: false,
+                ..replicated_purge.clone()
+            };
+            assert!(
+                !may_bypass(&bucket, ALLOW_ALL, &local_version_delete).await,
+                "a local version delete without the bypass header never gets bypass"
+            );
+            let replicated_marker_creation = ObjectOptions {
+                version_id: None,
+                ..replicated_purge
+            };
+            assert!(
+                !may_bypass(&bucket, ALLOW_ALL, &replicated_marker_creation).await,
+                "a replicated delete without a version id creates a delete marker and gets no bypass"
+            );
+
+            store
+                .delete_bucket(
+                    &bucket,
+                    &DeleteBucketOptions {
+                        force: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("remove test bucket");
+        });
+    }
+
     fn delete_marker_creating_opts() -> ObjectOptions {
         ObjectOptions {
             version_id: None,
@@ -3658,12 +4034,12 @@ mod tests {
 
     #[test]
     fn delete_objects_pre_stat_skippable_for_delete_marker_on_plain_bucket() {
-        assert!(can_skip_delete_objects_pre_stat(false, &delete_marker_creating_opts(), true));
+        assert!(can_skip_delete_objects_pre_stat(false, &delete_marker_creating_opts(), true, false));
     }
 
     #[test]
     fn delete_objects_pre_stat_kept_for_object_lock_buckets() {
-        assert!(!can_skip_delete_objects_pre_stat(true, &delete_marker_creating_opts(), true));
+        assert!(!can_skip_delete_objects_pre_stat(true, &delete_marker_creating_opts(), true, false));
     }
 
     #[test]
@@ -3674,39 +4050,50 @@ mod tests {
             version_suspended: false,
             ..Default::default()
         };
-        assert!(!can_skip_delete_objects_pre_stat(false, &opts, true));
+        assert!(!can_skip_delete_objects_pre_stat(false, &opts, true, false));
     }
 
     #[test]
-    fn delete_objects_pre_stat_kept_for_unversioned_buckets() {
-        // Unversioned deletes remove the current object: usage accounting needs
-        // the object size and ILM tier cleanup needs the transition metadata.
-        let opts = ObjectOptions {
-            version_id: None,
-            versioned: false,
-            version_suspended: false,
+    fn delete_objects_pre_stat_skips_plain_unversioned_entries() {
+        let opts = ObjectOptions::default();
+        assert!(can_skip_delete_objects_pre_stat(false, &opts, false, false));
+        assert!(!can_skip_delete_objects_pre_stat(true, &opts, false, false));
+        assert!(!can_skip_delete_objects_pre_stat(false, &opts, false, true));
+    }
+
+    #[test]
+    fn delete_objects_pre_stat_keeps_unversioned_http_conditions_and_version_ids() {
+        let header_condition = ObjectOptions {
+            http_preconditions: Some(Default::default()),
             ..Default::default()
         };
-        assert!(!can_skip_delete_objects_pre_stat(false, &opts, false));
+        assert!(!can_skip_delete_objects_pre_stat(false, &header_condition, false, false));
+
+        for synthetic_version_id in [false, true] {
+            let version_address = ObjectOptions {
+                version_id: Some(Uuid::nil().to_string()),
+                synthetic_version_id,
+                ..Default::default()
+            };
+            assert!(!can_skip_delete_objects_pre_stat(false, &version_address, false, false));
+        }
     }
 
     #[test]
-    fn delete_objects_pre_stat_kept_for_suspended_versioning() {
+    fn delete_objects_pre_stat_skips_plain_suspended_entries() {
         let opts = ObjectOptions {
-            version_id: None,
-            versioned: true,
             version_suspended: true,
             ..Default::default()
         };
-        assert!(!can_skip_delete_objects_pre_stat(false, &opts, false));
+        assert!(can_skip_delete_objects_pre_stat(false, &opts, false, false));
+        assert!(!can_skip_delete_objects_pre_stat(true, &opts, false, false));
+        assert!(!can_skip_delete_objects_pre_stat(false, &opts, false, true));
     }
 
     #[test]
     fn delete_objects_pre_stat_kept_when_accounting_snapshot_disagrees() {
-        // If the accounting-side versioning snapshot does not also classify the
-        // delete as a delete-marker creation, the stat must stay so usage
-        // accounting keeps its size input.
-        assert!(!can_skip_delete_objects_pre_stat(false, &delete_marker_creating_opts(), false));
+        // Keep the existing marker-specific skip tied to the accounting decision.
+        assert!(!can_skip_delete_objects_pre_stat(false, &delete_marker_creating_opts(), false, false));
     }
 
     #[test]
@@ -3804,21 +4191,14 @@ mod tests {
                 .expect("compressed fixture object should be written");
         }
 
-        let mut single_req = build_request(
-            DeleteObjectInput::builder()
-                .bucket(bucket.clone())
-                .key("single".to_string())
-                .build()
-                .expect("single delete input should build"),
-            Method::DELETE,
-        );
-        single_req.extensions.insert(crate::storage::access::ReqInfo {
+        let mut single_req = method_only_delete_envelope(Method::DELETE);
+        single_req.install_req_info(crate::storage::req_info::ReqInfo {
             cred: Some(rustfs_credentials::Credentials::default()),
             is_owner: true,
             ..Default::default()
         });
         DefaultObjectUsecase::from_global()
-            .execute_delete_object(single_req)
+            .execute_delete_object_fields(single_req, bucket.clone(), "single".to_owned(), None)
             .await
             .expect("single compressed delete should succeed");
         assert_eq!(
@@ -3832,27 +4212,22 @@ mod tests {
             "quota must retain the pre-delete floor until scanner reconciliation"
         );
 
-        let mut batch_req = build_request(
-            DeleteObjectsInput::builder()
-                .bucket(bucket.clone())
-                .delete(Delete {
-                    objects: vec![ObjectIdentifier {
-                        key: "batch".to_string(),
-                        ..Default::default()
-                    }],
-                    quiet: None,
-                })
-                .build()
-                .expect("batch delete input should build"),
-            Method::POST,
-        );
-        batch_req.extensions.insert(crate::storage::access::ReqInfo {
+        let input = DeleteBatchInput {
+            bucket: bucket.clone(),
+            objects: vec![DeleteBatchEntry {
+                key: "batch".to_string(),
+                ..Default::default()
+            }],
+            quiet: None,
+        };
+        let mut batch_req = method_only_delete_envelope(Method::POST);
+        batch_req.install_req_info(crate::storage::req_info::ReqInfo {
             cred: Some(rustfs_credentials::Credentials::default()),
             is_owner: true,
             ..Default::default()
         });
         DefaultObjectUsecase::from_global()
-            .execute_delete_objects(batch_req)
+            .execute_delete_objects(batch_req, input)
             .await
             .expect("batch compressed delete should succeed");
         assert_eq!(
@@ -4232,10 +4607,10 @@ mod bulk_denial_audit_wiring_tests {
             .next()
             .unwrap();
         let started = source
-            .find("BulkDenialAudit::start(&mut req)")
+            .find("BulkDenialAudit::start_owned(&mut envelope)")
             .expect("per-key denial audit is not suppressed");
         let finished = source
-            .find("bulk_denials.finish(&mut req)")
+            .find("bulk_denials.finish_owned(&mut envelope, RequestEnvelope::audit_view)")
             .expect("the aggregate entry is not emitted");
         assert!(started < finished, "the aggregate must be emitted after the per-key checks");
         assert_eq!(

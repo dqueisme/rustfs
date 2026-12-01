@@ -257,8 +257,6 @@ impl HealManager {
                 let notify_clone = notify.clone();
                 let root_recovery_clone = root_recovery.clone();
                 let manager_cancel_token = cancel_token.clone();
-                let task_type_label_for_spawn = task_type_label.clone();
-                let task_set_label_for_spawn = task_set_label.clone();
                 let config_for_spawn = config.clone();
 
                 // start heal task
@@ -270,12 +268,18 @@ impl HealManager {
                         subsystem = LOG_SUBSYSTEM_MANAGER,
                         task_id,
                         priority = ?task_priority,
-                        heal_type = %task_type_label_for_spawn,
-                        set = %task_set_label_for_spawn,
+                        heal_type = %task_type_label,
+                        set = %task_set_label,
                         state = "task_started",
                         "Heal scheduler task started"
                     );
                     let result = task.execute_owned(parent.clone()).await;
+                    crate::heal::mrf_queue::management::record_heal_source_executed(task.source);
+                    if task.source == HealRequestSource::Mrf
+                        && matches!(&result, Err(err) if err.to_string().contains("recreate_failed"))
+                    {
+                        crate::heal::mrf_queue::management::record_mrf_recreate_failed_loop();
+                    }
                     let retry_request = retry_request_for_result_with_budget(task.as_ref(), &result).await;
                     record_task_disposition(&disposition_cache_clone, task.as_ref(), &result, retry_request.is_some()).await;
                     match &result {
@@ -286,10 +290,28 @@ impl HealManager {
                                 component = LOG_COMPONENT_HEAL,
                                 subsystem = LOG_SUBSYSTEM_MANAGER,
                                 task_id,
-                                heal_type = %task_type_label_for_spawn,
-                                set = %task_set_label_for_spawn,
+                                heal_type = %task_type_label,
+                                set = %task_set_label,
                                 state = "task_completed",
                                 "Heal scheduler task completed"
+                            );
+                        }
+                        Err(Error::Storage(crate::heal::StorageError::DeleteRecoveryGenerationConflict {
+                            bucket,
+                            object,
+                            transaction,
+                        })) => {
+                            error!(
+                                target: "rustfs::heal::manager",
+                                event = EVENT_HEAL_SCHEDULER_STATE,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_MANAGER,
+                                state = "blocked_delete_generation_conflict",
+                                task_id,
+                                bucket,
+                                object,
+                                %transaction,
+                                "Committed delete conflicts with the live object generation"
                             );
                         }
                         Err(e @ Error::LegacyMrfUnverified { .. }) => {
@@ -300,8 +322,8 @@ impl HealManager {
                                 subsystem = LOG_SUBSYSTEM_MANAGER,
                                 state = "verification_unavailable",
                                 task_id,
-                                heal_type = %task_type_label_for_spawn,
-                                set = %task_set_label_for_spawn,
+                                heal_type = %task_type_label,
+                                set = %task_set_label,
                                 detail = %e,
                                 "Heal attempt completed without independent verification"
                             );
@@ -314,8 +336,8 @@ impl HealManager {
                                     component = LOG_COMPONENT_HEAL,
                                     subsystem = LOG_SUBSYSTEM_MANAGER,
                                     task_id,
-                                    heal_type = %task_type_label_for_spawn,
-                                    set = %task_set_label_for_spawn,
+                                    heal_type = %task_type_label,
+                                    set = %task_set_label,
                                     state = "task_retrying",
                                     retry_attempt = task.retry_attempts.saturating_add(1),
                                     error = %e,
@@ -328,8 +350,8 @@ impl HealManager {
                                     subsystem = LOG_SUBSYSTEM_MANAGER,
                                     state = "task_failed",
                                     task_id,
-                                    heal_type = %task_type_label_for_spawn,
-                                    set = %task_set_label_for_spawn,
+                                    heal_type = %task_type_label,
+                                    set = %task_set_label,
                                     error = %e,
                                     "Heal scheduler task failed"
                                 });
@@ -381,7 +403,10 @@ impl HealManager {
                     }
                     let terminal_completion = matches!(
                         completed_status,
-                        HealTaskStatus::Completed | HealTaskStatus::Cancelled | HealTaskStatus::Failed { .. }
+                        HealTaskStatus::Completed
+                            | HealTaskStatus::Cancelled
+                            | HealTaskStatus::Timeout
+                            | HealTaskStatus::Failed { .. }
                     );
                     if (owns_completion || cancelled_completion)
                         && terminal_completion
@@ -494,11 +519,46 @@ impl HealManager {
                         }
                         publish_verified_mrf_repair_events(&notice_targets, &completed_status_for_verified_events);
                         publish_unverified_legacy_mrf_events(&notice_targets, &completed_status_for_verified_events, &result);
+                        if matches!(completed_status, HealTaskStatus::Failed { .. })
+                            && let Err(Error::Storage(crate::heal::StorageError::DeleteRecoveryGenerationConflict {
+                                bucket,
+                                object,
+                                transaction,
+                            })) = &result
+                        {
+                            for anchor in notice_targets.iter().filter_map(|target| target.durable_anchor.as_ref()) {
+                                if anchor.kind == rustfs_common::mrf_channel::MrfKind::PartialWrite
+                                    && anchor.bucket.as_ref() == bucket
+                                    && anchor.object.as_ref() == object
+                                    && Some(anchor.bucket_incarnation_id) == task.expected_mrf_bucket_incarnation_id
+                                {
+                                    crate::heal::mrf_queue::note_delete_generation_conflict(anchor, *transaction);
+                                }
+                            }
+                        }
+                        // Single-object MRF attempts retain one storage result.
+                        // Use the original result even if the report was size
+                        // limited, without certifying independent integrity.
+                        let unverified_repair_bytes = if completed_status == HealTaskStatus::Completed
+                            && matches!(&result, Err(Error::LegacyMrfUnverified { .. }))
+                        {
+                            task.result_items
+                                .read()
+                                .await
+                                .iter()
+                                .find(|(_, item)| item.drives_healed().is_some_and(|healed| healed > 0))
+                                .map(|(_, item)| u64::try_from(item.object_size).unwrap_or(u64::MAX))
+                        } else {
+                            None
+                        };
                         // update statistics
                         let mut stats = statistics_clone.write().await;
                         match completed_status {
                             HealTaskStatus::Completed if matches!(&result, Err(Error::LegacyMrfUnverified { .. })) => {
                                 stats.update_unverified_task_completion();
+                                if let Some(bytes) = unverified_repair_bytes {
+                                    stats.add_unverified_repair(bytes);
+                                }
                             }
                             HealTaskStatus::Completed => {
                                 stats.update_task_completion(true);

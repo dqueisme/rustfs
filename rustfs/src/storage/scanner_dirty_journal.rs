@@ -301,13 +301,20 @@ pub(crate) async fn start_durable_dirty_usage_journal(store: Arc<ECStore>) -> Du
         #[cfg(test)]
         failed_attempts: std::sync::atomic::AtomicU64::new(0),
     });
-    tokio::spawn(run_durable_dirty_usage_journal(store, owner, Arc::downgrade(&shared), changed));
+    let dynamic_store = store.dynamic_handle();
+    drop(store);
+    tokio::spawn(run_durable_dirty_usage_journal(
+        move || dynamic_store.current(),
+        owner,
+        Arc::downgrade(&shared),
+        changed,
+    ));
     DurableDirtyUsageJournal { shared: Some(shared) }
 }
 
 async fn replay_durable_dirty_usage_journal(store: Arc<ECStore>, owner: &str) -> JournalState {
     let path = durable_dirty_usage_replay_object(owner);
-    let bytes = match super::read_config(store, &path).await {
+    let bytes = match super::read_config(store.clone(), &path).await {
         Ok(bytes) if !bytes.is_empty() => bytes,
         Ok(_) | Err(Error::ConfigNotFound) => return JournalState::default(),
         Err(err) => {
@@ -338,7 +345,12 @@ async fn replay_durable_dirty_usage_journal(store: Arc<ECStore>, owner: &str) ->
             ..Default::default()
         };
     };
-    match replay.replay() {
+    // Journal generations never become same-session watch revisions. Revoke
+    // tokens on both sides so a concurrent install cannot bridge the replay.
+    store.invalidate_scanner_usage_watches();
+    let replayed = replay.replay();
+    store.invalidate_scanner_usage_watches();
+    match replayed {
         Ok(replayed) => {
             debug!(
                 event = EVENT_SCANNER_DIRTY_USAGE_JOURNAL,
@@ -411,7 +423,10 @@ fn encode_owned_replay_record(owner: &str, state: &JournalState) -> Result<Vec<u
     Ok(prefix)
 }
 
-async fn run_durable_dirty_usage_journal(store: Arc<ECStore>, owner: String, shared: Weak<SharedJournal>, changed: Arc<Notify>) {
+async fn run_durable_dirty_usage_journal<F>(store_provider: F, owner: String, shared: Weak<SharedJournal>, changed: Arc<Notify>)
+where
+    F: Fn() -> Arc<ECStore> + Send + 'static,
+{
     let mut next_flush = tokio::time::Instant::now() + DURABLE_DIRTY_USAGE_JOURNAL_FLUSH_INTERVAL;
     loop {
         changed.notified().await;
@@ -426,7 +441,7 @@ async fn run_durable_dirty_usage_journal(store: Arc<ECStore>, owner: String, sha
         };
         drop(current);
         let Some((snapshot, revision)) = snapshot else { continue };
-        let saved = flush_durable_dirty_usage_journal(store.clone(), &owner, &snapshot).await;
+        let saved = flush_durable_dirty_usage_journal(store_provider(), &owner, &snapshot).await;
         next_flush = tokio::time::Instant::now()
             + if saved {
                 DURABLE_DIRTY_USAGE_JOURNAL_FLUSH_INTERVAL
@@ -879,8 +894,9 @@ mod tests {
         let handle = DurableDirtyUsageJournal {
             shared: Some(shared.clone()),
         };
+        let dynamic_handle = env.ecstore.dynamic_handle();
         let worker = tokio::spawn(run_durable_dirty_usage_journal(
-            env.ecstore.clone(),
+            move || dynamic_handle.current(),
             owner.clone(),
             Arc::downgrade(&shared),
             changed.clone(),
@@ -941,8 +957,9 @@ mod tests {
         let handle = DurableDirtyUsageJournal {
             shared: Some(shared.clone()),
         };
+        let dynamic_handle = env.ecstore.dynamic_handle();
         let worker = tokio::spawn(run_durable_dirty_usage_journal(
-            env.ecstore.clone(),
+            move || dynamic_handle.current(),
             owner.clone(),
             Arc::downgrade(&shared),
             changed,

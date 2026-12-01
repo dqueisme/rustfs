@@ -118,6 +118,22 @@ impl ProofVerificationContext {
         }
     }
 
+    /// Atomically replace the active local endpoint set on a committed live
+    /// topology hot-reload so removed pools' endpoints are pruned cleanly.
+    pub(crate) fn replace_topology(&self, candidate: &Self) -> Result<()> {
+        match (self, candidate) {
+            (Self::RpcOnly, Self::RpcOnly) => Ok(()),
+            (Self::Local(existing), Self::Local(next)) => {
+                if !Arc::ptr_eq(existing, next) {
+                    let endpoints = next.endpoints.read().clone();
+                    *existing.endpoints.write() = endpoints;
+                }
+                Ok(())
+            }
+            _ => Err(DiskError::InconsistentDisk),
+        }
+    }
+
     pub(crate) fn validate_endpoint(&self, endpoint: &super::endpoint::Endpoint) -> Result<()> {
         if let Self::Local(authority) = self
             && (!endpoint.is_local || !authority.endpoints.read().contains(endpoint))
@@ -165,6 +181,13 @@ pub(crate) fn bind_multipart_proof_snapshot(
                 return Err(DiskError::InconsistentDisk);
             }
             super::Disk::Remote(_) => {}
+            #[cfg(feature = "dst")]
+            super::Disk::Sim(sim) => {
+                if sim.disk_index() != slot {
+                    return Err(DiskError::InconsistentDisk);
+                }
+                sim.bind_multipart_proof_authority(authority)?;
+            }
         }
     }
     Ok(())
@@ -2137,7 +2160,7 @@ mod multipart_proof_authority_tests {
             assert_eq!(expected, snapshot);
             assert_eq!(actual_round, round);
             let publication = PublicationIdentity {
-                lineage: round.lineage.clone(),
+                lineage: round.lineage,
                 source_generation: snapshot.generation,
                 attempt: Uuid::new_v4(),
                 version_id: None,
@@ -2145,7 +2168,7 @@ mod multipart_proof_authority_tests {
                 modified_unix_nanos: nanos,
                 completion_identity: [6; 32],
             };
-            snapshot.publication = Some(publication.clone());
+            snapshot.publication = Some(publication);
             let response = MultipartSourceResponse::TerminalConfirmed(
                 MultipartSourceProof::issue(
                     &authority,

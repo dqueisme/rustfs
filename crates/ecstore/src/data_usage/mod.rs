@@ -14,7 +14,12 @@
 
 // #730: scanner/data-usage state is partially migrated and still owns staged cache helpers.
 
+mod admin_bucket_identity;
+pub(crate) use admin_bucket_identity::current_admin_bucket_incarnations;
+pub use admin_bucket_identity::verified_account_bucket_usage;
 pub mod local_snapshot;
+mod scan_progress;
+pub use scan_progress::load_bucket_scan_progress_for_admin;
 
 use crate::storage_api_contracts::{
     bucket::{BucketOperations as _, BucketOptions},
@@ -56,6 +61,8 @@ pub const DATA_USAGE_ROOT: &str = SLASH_SEPARATOR;
 const DATA_COMPRESSION_TOTAL_NAME: &str = ".compression.json";
 pub const DATA_USAGE_CACHE_NAME: &str = ".usage-cache.bin";
 const DATA_USAGE_CACHE_TTL_SECS: u64 = 30;
+const ADMIN_USAGE_INCARNATION_CONCURRENCY: usize = 4;
+pub(crate) const ADMIN_USAGE_INCARNATION_TIMEOUT: Duration = Duration::from_secs(2);
 // A scanner save invalidates only the saving process's snapshot cache; every
 // other node sees it only after reloading. A fail-closed usage lookup for a
 // bucket the cached snapshot does not mention at all may reload a copy this
@@ -223,12 +230,135 @@ pub async fn lookup_degraded_bucket_usage_baseline(store: Arc<ECStore>, bucket: 
         .and_then(|cached| cached.degraded_baseline.get(bucket).copied())
 }
 
+/// Whether a cached usage snapshot can certify the current bucket's byte count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketUsageStatus {
+    Certified(u64),
+    Pending(BucketUsagePendingReason),
+    Unavailable(BucketUsageUnavailableReason),
+}
+
+/// Why otherwise readable usage cannot yet certify this bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketUsagePendingReason {
+    SnapshotNotReady,
+    BucketPending,
+    MissingBucketProof,
+    PreviousIncarnation,
+}
+
+/// Which part of a purported certification was invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketUsageUnavailableReason {
+    InvalidSnapshotProof,
+    InvalidBucketIncarnation,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SnapshotCertification {
+    Ready,
+    Pending,
+    Invalid,
+}
+
+/// An immutable sample with its bucket certification metadata checked once.
+#[derive(Debug, Clone)]
+struct UsageSnapshot {
+    info: DataUsageInfo,
+    certification: SnapshotCertification,
+}
+
+impl UsageSnapshot {
+    fn new(info: DataUsageInfo, invalid_certification_claim: bool) -> Self {
+        let certification = if invalid_certification_claim
+            || info.usage_snapshot_admin_projection
+            || (info.usage_snapshot_complete && (info.usage_snapshot_partial || info.usage_snapshot_bootstrap_pending))
+        {
+            SnapshotCertification::Invalid
+        } else if info.usage_snapshot_bootstrap_pending || info.usage_snapshot_observational || !info.usage_snapshot_complete {
+            SnapshotCertification::Pending
+        } else if !info.is_complete_bucket_usage_snapshot() {
+            SnapshotCertification::Invalid
+        } else {
+            let pending = &info.usage_snapshot_pending_buckets;
+            if u64::try_from(pending.len()).ok() != Some(info.usage_snapshot_pending_bucket_count) {
+                SnapshotCertification::Invalid
+            } else {
+                match info.usage_snapshot_converged {
+                    Some(true) if pending.is_empty() => SnapshotCertification::Ready,
+                    Some(false) if !pending.is_empty() && pending.windows(2).all(|pair| pair[0] < pair[1]) => {
+                        SnapshotCertification::Ready
+                    }
+                    None if pending.is_empty() => SnapshotCertification::Pending,
+                    _ => SnapshotCertification::Invalid,
+                }
+            }
+        };
+        let certification = match certification {
+            SnapshotCertification::Ready if info.scanner_cycle.is_none() || info.scanner_epoch.is_none() => {
+                SnapshotCertification::Pending
+            }
+            other => other,
+        };
+        Self { info, certification }
+    }
+
+    fn clone_info(&self) -> DataUsageInfo {
+        self.info.clone()
+    }
+
+    fn bucket_usage_certification(&self, bucket: &str, incarnation: uuid::Uuid) -> BucketUsageStatus {
+        use BucketUsagePendingReason::{BucketPending, MissingBucketProof, PreviousIncarnation, SnapshotNotReady};
+        use BucketUsageStatus::{Certified, Pending, Unavailable};
+        use BucketUsageUnavailableReason::{InvalidBucketIncarnation, InvalidSnapshotProof};
+
+        if incarnation.is_nil() {
+            return Unavailable(InvalidBucketIncarnation);
+        }
+        match self.certification {
+            SnapshotCertification::Invalid => return Unavailable(InvalidSnapshotProof),
+            SnapshotCertification::Pending => return Pending(SnapshotNotReady),
+            SnapshotCertification::Ready => {}
+        }
+        if self
+            .info
+            .usage_snapshot_pending_buckets
+            .binary_search_by(|pending| pending.as_str().cmp(bucket))
+            .is_ok()
+        {
+            return Pending(BucketPending);
+        }
+        let Some((usage, proof)) = self
+            .info
+            .buckets_usage
+            .get(bucket)
+            .and_then(|usage| usage.bucket_incarnation.as_deref().map(|proof| (usage, proof)))
+        else {
+            return Pending(MissingBucketProof);
+        };
+        match uuid::Uuid::parse_str(proof) {
+            Ok(id) if id == incarnation => Certified(usage.size),
+            Ok(id) if !id.is_nil() => Pending(PreviousIncarnation),
+            _ => Unavailable(InvalidBucketIncarnation),
+        }
+    }
+}
+
+impl BucketUsageStatus {
+    fn certified_bytes(self) -> Option<u64> {
+        match self {
+            Self::Certified(bytes) => Some(bytes),
+            Self::Pending(_) | Self::Unavailable(_) => None,
+        }
+    }
+}
+
 /// Cached copy of the last persisted data usage snapshot, served to admin
 /// endpoints for up to `DATA_USAGE_CACHE_TTL_SECS` between backend reads.
 #[derive(Debug, Clone)]
 struct CachedDataUsageSnapshot {
     /// Last successful load, retained through failures for lineage comparison.
-    info: Option<DataUsageInfo>,
+    snapshot: Option<UsageSnapshot>,
     /// Controls serving independently from the retained ordering evidence.
     last_load_failed: bool,
     loaded_at: tokio::time::Instant,
@@ -240,8 +370,8 @@ struct CachedDataUsageSnapshot {
 }
 
 impl CachedDataUsageSnapshot {
-    fn result<T>(&self, project: impl FnOnce(&DataUsageInfo) -> T) -> Result<T, Error> {
-        self.info
+    fn result<T>(&self, project: impl FnOnce(&UsageSnapshot) -> T) -> Result<T, Error> {
+        self.snapshot
             .as_ref()
             .filter(|_| !self.last_load_failed)
             .map(project)
@@ -253,7 +383,7 @@ fn fresh_cached_data_usage_snapshot<T>(
     cache: &Option<CachedDataUsageSnapshot>,
     now: tokio::time::Instant,
     ttl: Duration,
-    project: impl FnOnce(&DataUsageInfo) -> T,
+    project: impl FnOnce(&UsageSnapshot) -> T,
 ) -> Option<Result<T, Error>> {
     cache
         .as_ref()
@@ -267,7 +397,7 @@ fn cache_data_usage_snapshot_result<T>(
     loaded_at: tokio::time::Instant,
     refresh_generation: u64,
     current_generation: u64,
-    project: impl FnOnce(&DataUsageInfo) -> T,
+    project: impl FnOnce(&UsageSnapshot) -> T,
 ) -> Option<Result<T, Error>> {
     if current_generation != refresh_generation {
         return None;
@@ -276,6 +406,7 @@ fn cache_data_usage_snapshot_result<T>(
     Some(match result {
         Ok(LoadedUsageBaseline {
             info,
+            invalid_certification_claim,
             mut degraded_baseline,
             observed_unavailable,
         }) => {
@@ -283,12 +414,12 @@ fn cache_data_usage_snapshot_result<T>(
             // retry age without replacing a newer snapshot this process has
             // already read; snapshot size itself is not an ordering signal.
             if let Some(previous) = cache.as_mut()
-                && let Some(cached_info) = previous.info.as_ref()
-                && snapshot_predates(&info, cached_info)
+                && let Some(cached_snapshot) = previous.snapshot.as_ref()
+                && snapshot_predates(&info, &cached_snapshot.info)
             {
                 previous.loaded_at = loaded_at;
                 previous.last_load_failed = false;
-                return Some(Ok(project(cached_info)));
+                return Some(Ok(project(cached_snapshot)));
             }
             // A flaky observed read must not shrink quota coverage for a TTL
             // window: carry the previous refresh's baseline entries forward,
@@ -298,9 +429,10 @@ fn cache_data_usage_snapshot_result<T>(
                     degraded_baseline.entry(bucket.clone()).or_insert(*size);
                 }
             }
-            let projected = project(&info);
+            let snapshot = UsageSnapshot::new(info, invalid_certification_claim);
+            let projected = project(&snapshot);
             *cache = Some(CachedDataUsageSnapshot {
-                info: Some(info),
+                snapshot: Some(snapshot),
                 last_load_failed: false,
                 loaded_at,
                 degraded_baseline,
@@ -311,7 +443,7 @@ fn cache_data_usage_snapshot_result<T>(
             // A failed load is negatively cached, but cannot erase the last
             // good snapshot's ordering proof or grounded quota baseline.
             let cached = cache.get_or_insert_with(|| CachedDataUsageSnapshot {
-                info: None,
+                snapshot: None,
                 last_load_failed: true,
                 loaded_at,
                 degraded_baseline: HashMap::new(),
@@ -505,6 +637,7 @@ fn stale_data_usage_persist_reason_for_source(
 /// Store data usage info to backend storage
 #[instrument(skip(store))]
 pub async fn store_data_usage_in_backend(data_usage_info: DataUsageInfo, store: Arc<ECStore>) -> Result<(), Error> {
+    reject_admin_usage_projection(&data_usage_info)?;
     if data_usage_info.usage_snapshot_converged == Some(false) {
         return Err(Error::other(
             "nonconverged data usage observations cannot replace the quota-authoritative snapshot",
@@ -534,6 +667,7 @@ async fn save_data_usage_in_backend(
     store: Arc<ECStore>,
     expected_publication_epoch: u64,
 ) -> Result<(), Error> {
+    reject_admin_usage_projection(&data_usage_info)?;
     let data =
         serde_json::to_vec(&data_usage_info).map_err(|e| Error::other(format!("Failed to serialize data usage info: {e}")))?;
 
@@ -663,8 +797,9 @@ fn remove_bucket_usage_from_info(data_usage_info: &mut DataUsageInfo, bucket: &s
 
     let removed_usage = data_usage_info.buckets_usage.remove(bucket).is_some();
     let removed_size = data_usage_info.bucket_sizes.remove(bucket).is_some();
+    let removed_observation = data_usage_info.usage_snapshot_bucket_observations.remove(bucket).is_some();
 
-    if !removed_usage && !removed_size {
+    if !removed_usage && !removed_size && !removed_observation {
         return false;
     }
 
@@ -816,7 +951,9 @@ fn map_data_usage_metadata_read_error(err: Error, object: &str) -> Error {
 }
 
 fn data_usage_contains_bucket(data_usage_info: &DataUsageInfo, bucket: &str) -> bool {
-    data_usage_info.buckets_usage.contains_key(bucket) || data_usage_info.bucket_sizes.contains_key(bucket)
+    data_usage_info.buckets_usage.contains_key(bucket)
+        || data_usage_info.bucket_sizes.contains_key(bucket)
+        || data_usage_info.usage_snapshot_bucket_observations.contains_key(bucket)
 }
 
 fn advance_data_usage_last_update(data_usage_info: &mut DataUsageInfo) {
@@ -1137,14 +1274,26 @@ fn record_usage_snapshot_decode_failure(operation: &'static str, object: &str, e
 }
 
 fn parse_usage_snapshot(buf: &[u8]) -> Result<DataUsageInfo, Error> {
-    serde_json::from_slice(buf).map_err(|e| {
+    let mut info: DataUsageInfo = serde_json::from_slice(buf).map_err(|e| {
         Error::other(format!(
             "Failed to deserialize data usage info: {:?} at line {} column {}",
             e.classify(),
             e.line(),
             e.column()
         ))
-    })
+    })?;
+    reject_admin_usage_projection(&info)?;
+    for usage in info.buckets_usage.values_mut() {
+        usage.normalize_usage_provenance();
+    }
+    Ok(info)
+}
+
+fn reject_admin_usage_projection(info: &DataUsageInfo) -> Result<(), Error> {
+    if info.usage_snapshot_admin_projection {
+        return Err(Error::other("admin usage projections cannot be persisted or used as a storage baseline"));
+    }
+    Ok(())
 }
 
 /// Decide which usage snapshot to serve: a primary usage object or its
@@ -1277,6 +1426,8 @@ pub async fn load_data_usage_from_backend(store: Arc<ECStore>) -> Result<DataUsa
 /// baseline derived from it.
 struct LoadedUsageBaseline {
     info: DataUsageInfo,
+    /// Certification failures detected before normalization can demote the sample.
+    invalid_certification_claim: bool,
     degraded_baseline: HashMap<String, u64>,
     /// True when the observed snapshot could not be read (a transport error,
     /// not absence): the cached loader then carries the previous refresh's
@@ -1293,7 +1444,8 @@ async fn load_data_usage_from_backend_with_baseline(store: Arc<ECStore>) -> Resu
     // The observed-newness gate below compares against the snapshot as
     // persisted, before normalization demotes or discards anything.
     let authoritative_as_persisted = loaded_snapshot.snapshot_identity();
-    let (info, mut degraded_baseline) = normalize_loaded_data_usage(loaded_snapshot, source.is_authoritative()).await;
+    let (info, mut degraded_baseline, invalid_certification_claim) =
+        normalize_loaded_data_usage(loaded_snapshot, source.is_authoritative()).await;
 
     // A bucket without a converged scanner cycle behind it — a freshly joined
     // replica whose every cycle is superseded by the sustained replication
@@ -1319,6 +1471,7 @@ async fn load_data_usage_from_backend_with_baseline(store: Arc<ECStore>) -> Resu
 
     Ok(LoadedUsageBaseline {
         info,
+        invalid_certification_claim,
         degraded_baseline,
         observed_unavailable,
     })
@@ -1327,6 +1480,9 @@ async fn load_data_usage_from_backend_with_baseline(store: Arc<ECStore>) -> Resu
 /// Fill quota-baseline gaps from an observed (nonconverged) snapshot without
 /// overriding any bucket the authoritative baseline already covers.
 fn backfill_degraded_baseline_from_observed(degraded_baseline: &mut HashMap<String, u64>, observed: &DataUsageInfo) {
+    if observed.usage_snapshot_admin_projection {
+        return;
+    }
     for (bucket, usage) in &observed.buckets_usage {
         degraded_baseline.entry(bucket.clone()).or_insert(usage.size);
     }
@@ -1407,6 +1563,11 @@ fn select_admin_data_usage_snapshot(
 }
 
 fn merge_partial_observation_for_admin(mut authoritative: DataUsageInfo, observed: DataUsageInfo) -> DataUsageInfo {
+    // The response takes the observation's cycle below. Buckets absent from
+    // that observation retain their old value and original certificate.
+    for usage in authoritative.buckets_usage.values_mut() {
+        usage.mark_carried();
+    }
     for (bucket, usage) in observed.buckets_usage {
         authoritative.buckets_usage.insert(bucket, usage);
     }
@@ -1419,6 +1580,7 @@ fn merge_partial_observation_for_admin(mut authoritative: DataUsageInfo, observe
     authoritative.usage_snapshot_converged = Some(false);
     authoritative.usage_snapshot_authoritative_baseline = observed.usage_snapshot_authoritative_baseline;
     authoritative.usage_snapshot_set_states = observed.usage_snapshot_set_states;
+    authoritative.usage_snapshot_bucket_observations = observed.usage_snapshot_bucket_observations;
     authoritative.usage_snapshot_bootstrap_pending = false;
     authoritative.buckets_count = authoritative.buckets_usage.len() as u64;
     authoritative.bucket_sizes = authoritative
@@ -1437,10 +1599,46 @@ async fn load_admin_data_usage_from_backend(store: Arc<ECStore>) -> Result<DataU
     let (authoritative, source) = load_data_usage_snapshot(store.clone()).await?;
     // For the one-shot admin view a failed observed read degrades to "no
     // observation", same as before the read was fallible.
-    let observed = load_observed_data_usage_snapshot(store).await.ok().flatten();
+    let observed = load_observed_data_usage_snapshot(store.clone()).await.ok().flatten();
     let (selected, selected_is_current_format) =
         select_admin_data_usage_snapshot(authoritative, source.is_authoritative(), observed);
     Ok(normalize_loaded_data_usage(selected, selected_is_current_format).await.0)
+}
+
+async fn project_admin_data_usage_for_current_buckets(
+    store: Arc<ECStore>,
+    mut response: DataUsageInfo,
+    with_memory_overlay: bool,
+) -> DataUsageInfo {
+    if !(response.is_complete_bucket_usage_snapshot() || response.is_valid_partial_snapshot()) {
+        return DataUsageInfo::default();
+    }
+
+    let overlay_authoritative = with_memory_overlay && !runtime_sources::setup_is_dist_erasure().await;
+    let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
+    let mut buckets = response
+        .buckets_usage
+        .keys()
+        .chain(response.usage_snapshot_bucket_observations.keys())
+        .cloned()
+        .collect::<HashSet<_>>();
+    if overlay_authoritative {
+        // Copy names under the memory lock, then release it before storage I/O.
+        buckets.extend(memory_cache().read().await.keys().cloned());
+    }
+    let incarnations = current_admin_bucket_incarnations(store, buckets.into_iter().collect(), deadline).await;
+    response.project_bucket_observations_for_admin(&incarnations);
+    if apply_bucket_usage_memory_overlay_if_authoritative(&mut response, overlay_authoritative).await {
+        response.usage_snapshot_complete = false;
+        response.usage_snapshot_partial = true;
+        response.usage_snapshot_converged = Some(false);
+        response.usage_snapshot_admin_projection = true;
+        response.replication_info.clear();
+        response.tier_stats = None;
+        response.unknown_tier_stats = None;
+    }
+    response.retain_current_bucket_usage_for_admin(&incarnations);
+    response
 }
 
 fn discard_incomplete_bucket_usage(data_usage_info: &mut DataUsageInfo) {
@@ -1453,10 +1651,12 @@ fn discard_incomplete_bucket_usage(data_usage_info: &mut DataUsageInfo) {
     }
 }
 
-fn validate_complete_usage_snapshot(data_usage_info: &mut DataUsageInfo) {
-    if data_usage_info.usage_snapshot_complete && !data_usage_info.is_complete_bucket_usage_snapshot() {
+fn validate_complete_usage_snapshot(data_usage_info: &mut DataUsageInfo) -> bool {
+    let invalid_complete_claim = data_usage_info.usage_snapshot_complete && !data_usage_info.is_complete_bucket_usage_snapshot();
+    if invalid_complete_claim {
         data_usage_info.usage_snapshot_complete = false;
     }
+    invalid_complete_claim
 }
 
 fn populate_backward_compatible_usage_maps(data_usage_info: &mut DataUsageInfo) {
@@ -1491,14 +1691,16 @@ fn populate_backward_compatible_usage_maps(data_usage_info: &mut DataUsageInfo) 
 async fn normalize_loaded_data_usage(
     mut data_usage_info: DataUsageInfo,
     authoritative_format: bool,
-) -> (DataUsageInfo, HashMap<String, u64>) {
+) -> (DataUsageInfo, HashMap<String, u64>, bool) {
     info!("Loaded data usage info from backend with {} buckets", data_usage_info.buckets_count);
 
     if !authoritative_format {
         data_usage_info.usage_snapshot_complete = false;
     }
     populate_backward_compatible_usage_maps(&mut data_usage_info);
-    validate_complete_usage_snapshot(&mut data_usage_info);
+    let invalid_complete_claim = validate_complete_usage_snapshot(&mut data_usage_info);
+    let invalid_certification_claim =
+        invalid_complete_claim || (authoritative_format && data_usage_info.usage_snapshot_observational);
     let degraded_baseline = data_usage_info.bucket_sizes.clone();
     discard_incomplete_bucket_usage(&mut data_usage_info);
 
@@ -1512,7 +1714,7 @@ async fn normalize_loaded_data_usage(
             && !cfg.role.is_empty()
         {
             data_usage_info.replication_info.insert(
-                cfg.role.clone(),
+                cfg.role,
                 BucketTargetUsageInfo {
                     replication_failed_size: bui.replication_failed_size_v1,
                     replication_failed_count: bui.replication_failed_count_v1,
@@ -1525,7 +1727,7 @@ async fn normalize_loaded_data_usage(
         }
     }
 
-    (data_usage_info, degraded_baseline)
+    (data_usage_info, degraded_baseline, invalid_certification_claim)
 }
 
 /// Load the persisted data usage snapshot through a small in-process cache.
@@ -1537,7 +1739,7 @@ async fn normalize_loaded_data_usage(
 /// `save_data_usage_in_backend` invalidates the cache so a fresh scanner save
 /// is visible immediately in the saving process.
 pub async fn load_data_usage_from_backend_cached(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
-    project_data_usage_from_backend_cached(store, DataUsageInfo::clone).await
+    project_data_usage_from_backend_cached(store, UsageSnapshot::clone_info).await
 }
 
 /// Read one bucket's persisted usage without cloning the complete snapshot.
@@ -1546,47 +1748,28 @@ pub async fn load_bucket_usage_from_backend_cached(
     bucket: &str,
     incarnation: uuid::Uuid,
 ) -> Result<Option<u64>, Error> {
-    project_data_usage_from_backend_cached(store, |info| certified_bucket_usage(info, bucket, incarnation)).await
+    Ok(load_bucket_usage_certification_from_backend_cached(store, bucket, incarnation)
+        .await?
+        .certified_bytes())
 }
 
-fn certified_bucket_usage(info: &DataUsageInfo, bucket: &str, incarnation: uuid::Uuid) -> Option<u64> {
-    if incarnation.is_nil()
-        || !info.is_complete_bucket_usage_snapshot()
-        || info.usage_snapshot_observational
-        || info.scanner_cycle.is_none()
-        || info.scanner_epoch.is_none()
-    {
-        return None;
-    }
-    let pending_count = u64::try_from(info.usage_snapshot_pending_buckets.len()).ok()?;
-    if pending_count != info.usage_snapshot_pending_bucket_count {
-        return None;
-    }
-    match info.usage_snapshot_converged {
-        Some(true) if pending_count == 0 => {}
-        Some(false)
-            if pending_count > 0
-                && info.usage_snapshot_pending_buckets.windows(2).all(|pair| pair[0] < pair[1])
-                && info
-                    .usage_snapshot_pending_buckets
-                    .binary_search_by(|pending| pending.as_str().cmp(bucket))
-                    .is_err() => {}
-        _ => return None,
-    }
-    let usage = info.buckets_usage.get(bucket)?;
-    let certified = usage
-        .bucket_incarnation
-        .as_deref()
-        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .filter(|id| !id.is_nil())?;
-    (certified == incarnation).then_some(usage.size)
+/// Inspect the certification for one bucket in the cached authoritative usage snapshot.
+///
+/// # Errors
+/// Returns an error when the snapshot cannot be read or decoded.
+pub async fn load_bucket_usage_certification_from_backend_cached(
+    store: Arc<ECStore>,
+    bucket: &str,
+    incarnation: uuid::Uuid,
+) -> Result<BucketUsageStatus, Error> {
+    project_data_usage_from_backend_cached(store, |snapshot| snapshot.bucket_usage_certification(bucket, incarnation)).await
 }
 
 // Project under the cache guard so scalar readers never copy the snapshot's
 // bucket maps. The owned API shares the same TTL, refresh and invalidation path.
 async fn project_data_usage_from_backend_cached<T>(
     store: Arc<ECStore>,
-    project: impl Fn(&DataUsageInfo) -> T,
+    project: impl Fn(&UsageSnapshot) -> T,
 ) -> Result<T, Error> {
     let ttl = Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS);
 
@@ -1629,17 +1812,14 @@ async fn project_data_usage_from_backend_cached<T>(
     }
 }
 
-/// Load the freshest structurally complete snapshot for authenticated admin
-/// observability. A scan raced by namespace activity may be selected here, but
-/// never by [`load_data_usage_from_backend_cached`], which remains the
-/// converged source for quota admission.
-pub async fn load_admin_data_usage_from_backend_cached(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
+async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
     let ttl = Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS);
 
     loop {
         {
             let cache = admin_data_usage_snapshot_cache().read().await;
-            if let Some(result) = fresh_cached_data_usage_snapshot(&cache, tokio::time::Instant::now(), ttl, DataUsageInfo::clone)
+            if let Some(result) =
+                fresh_cached_data_usage_snapshot(&cache, tokio::time::Instant::now(), ttl, UsageSnapshot::clone_info)
             {
                 return result;
             }
@@ -1651,7 +1831,8 @@ pub async fn load_admin_data_usage_from_backend_cached(store: Arc<ECStore>) -> R
             .await;
         {
             let cache = admin_data_usage_snapshot_cache().read().await;
-            if let Some(result) = fresh_cached_data_usage_snapshot(&cache, tokio::time::Instant::now(), ttl, DataUsageInfo::clone)
+            if let Some(result) =
+                fresh_cached_data_usage_snapshot(&cache, tokio::time::Instant::now(), ttl, UsageSnapshot::clone_info)
             {
                 return result;
             }
@@ -1663,6 +1844,7 @@ pub async fn load_admin_data_usage_from_backend_cached(store: Arc<ECStore>) -> R
             .map(|info| LoadedUsageBaseline {
                 info,
                 degraded_baseline: HashMap::new(),
+                invalid_certification_claim: false,
                 observed_unavailable: false,
             });
         let loaded_at = tokio::time::Instant::now();
@@ -1673,13 +1855,45 @@ pub async fn load_admin_data_usage_from_backend_cached(store: Arc<ECStore>) -> R
             loaded_at,
             refresh_generation,
             admin_data_usage_snapshot_generation(),
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         ) {
             return result;
         }
         drop(cache);
         drop(refresh_guard);
     }
+}
+
+/// Load cached scanner statistics for authenticated admin observability.
+///
+/// Each response verifies bucket identities against current storage metadata,
+/// including cache hits. Missing, failed, or timed-out identity reads leave that
+/// bucket's usage absent (unknown). Legacy values without an incarnation stay
+/// unknown until a scanner snapshot certifies their identity. Per-bucket reads
+/// linearize independently; this is not an atomic namespace snapshot.
+/// Identity reads have a shared deadline and do not outlive cancellation. The
+/// unchanged cached baseline remains independent of quota and persistence.
+///
+/// # Errors
+/// Returns the cached snapshot loading error when no baseline can be loaded.
+pub async fn load_admin_data_usage_from_backend_cached(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
+    let response = load_admin_data_usage_snapshot_cached(store.clone()).await?;
+    Ok(project_admin_data_usage_for_current_buckets(store, response, false).await)
+}
+
+/// Load the admin view with the existing authoritative single-process overlay.
+///
+/// Only a complete or valid partial scanner snapshot can receive memory values.
+/// The final identity check excludes statistics from retired or unverified buckets.
+/// Distributed nodes continue to use scanner statistics without local totals.
+/// Cancellation, unknown values, and per-bucket read semantics are the same as
+/// [`load_admin_data_usage_from_backend_cached`]. No overlay is persisted.
+///
+/// # Errors
+/// Returns the cached snapshot loading error when no baseline can be loaded.
+pub async fn load_admin_data_usage_with_memory_overlay(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
+    let response = load_admin_data_usage_snapshot_cached(store.clone()).await?;
+    Ok(project_admin_data_usage_for_current_buckets(store, response, true).await)
 }
 
 /// Invalidate the process-local persisted usage snapshot cache after a durable
@@ -1725,7 +1939,7 @@ fn merge_snapshot(aggregated: &mut DataUsageInfo, mut snapshot: LocalUsageSnapsh
         match aggregated.buckets_usage.entry(bucket.clone()) {
             Entry::Occupied(mut entry) => entry.get_mut().merge(&usage),
             Entry::Vacant(entry) => {
-                entry.insert(usage.clone());
+                entry.insert(usage);
             }
         }
 
@@ -2082,7 +2296,9 @@ where
 fn apply_live_bucket_usage_to_response(data_usage_info: &mut DataUsageInfo, bucket: &str, usage: &BucketUsageInfo) {
     let inserted_bucket = !data_usage_info.buckets_usage.contains_key(bucket);
     data_usage_info.bucket_sizes.insert(bucket.to_string(), usage.size);
-    data_usage_info.buckets_usage.insert(bucket.to_string(), usage.clone());
+    let mut observed = usage.clone();
+    observed.mark_observed();
+    data_usage_info.buckets_usage.insert(bucket.to_string(), observed);
     if inserted_bucket {
         data_usage_info.usage_snapshot_complete = false;
     }
@@ -2387,7 +2603,7 @@ async fn get_persisted_bucket_usage(bucket: &str) -> Option<u64> {
 }
 
 async fn persisted_bucket_usage(store: Arc<ECStore>, bucket: &str) -> Option<u64> {
-    project_data_usage_from_backend_cached(store, |info| info.buckets_usage.get(bucket).map(|usage| usage.size))
+    project_data_usage_from_backend_cached(store, |snapshot| snapshot.info.buckets_usage.get(bucket).map(|usage| usage.size))
         .await
         .ok()
         .flatten()
@@ -2417,9 +2633,10 @@ fn unknown_bucket_reload_due(cache: &Option<CachedDataUsageSnapshot>, bucket: &s
     if cached.last_load_failed {
         return false;
     }
-    let Some(info) = cached.info.as_ref() else {
+    let Some(snapshot) = cached.snapshot.as_ref() else {
         return false;
     };
+    let info = &snapshot.info;
     if info.buckets_usage.contains_key(bucket)
         || cached.degraded_baseline.contains_key(bucket)
         || now.duration_since(cached.loaded_at) < refresh_age
@@ -2507,7 +2724,7 @@ where
         tokio::time::Instant::now(),
         refresh_generation,
         data_usage_snapshot_generation(),
-        |info| info.buckets_usage.contains_key(bucket),
+        |snapshot| snapshot.info.buckets_usage.contains_key(bucket),
     )
     .is_some_and(|result| matches!(result, Ok(true)))
 }
@@ -2550,6 +2767,16 @@ pub async fn reload_unknown_bucket_usage(bucket: &str) -> Option<u64> {
 }
 
 pub async fn get_bucket_usage_memory(bucket: &str) -> Option<u64> {
+    cached_bucket_usage_size(bucket, |cached| cached.usage.size.saturating_add(cached.pending_negative_delta)).await
+}
+
+/// Read-only statistics show the post-delete value. The local hold on deleted
+/// bytes is an admission precaution, not part of the bucket's measured size.
+pub(crate) async fn get_bucket_usage_for_statistics(bucket: &str) -> Option<u64> {
+    cached_bucket_usage_size(bucket, |cached| cached.usage.size).await
+}
+
+async fn cached_bucket_usage_size(bucket: &str, local_size: impl FnOnce(&CachedBucketUsage) -> u64) -> Option<u64> {
     // A process-local mutation cache is authoritative only when every request
     // is handled by this process. In a distributed deployment it contains an
     // absolute count derived from one node's requests, so applying it as the
@@ -2562,10 +2789,7 @@ pub async fn get_bucket_usage_memory(bucket: &str) -> Option<u64> {
     update_usage_cache_if_needed().await;
 
     let cache = memory_cache().read().await;
-    cache
-        .get(bucket)
-        .filter(|cached| cached.authoritative)
-        .map(|cached| cached.usage.size.saturating_add(cached.pending_negative_delta))
+    cache.get(bucket).filter(|cached| cached.authoritative).map(local_size)
 }
 
 async fn update_usage_cache_if_needed() {
@@ -2742,16 +2966,17 @@ async fn replace_bucket_usage_memory_from_info_if_generation(data_usage_info: &D
     *cache = next_cache;
 }
 
-async fn apply_bucket_usage_memory_overlay_if_authoritative(data_usage_info: &mut DataUsageInfo, authoritative: bool) {
+async fn apply_bucket_usage_memory_overlay_if_authoritative(data_usage_info: &mut DataUsageInfo, authoritative: bool) -> bool {
     if !authoritative {
-        return;
+        return false;
     }
 
     let cache = memory_cache().read().await;
     if cache.is_empty() {
-        return;
+        return false;
     }
 
+    let was_complete = data_usage_info.usage_snapshot_complete;
     let persisted_update = data_usage_info.last_update;
     let mut changed = false;
     let mut added_bucket = false;
@@ -2774,7 +2999,9 @@ async fn apply_bucket_usage_memory_overlay_if_authoritative(data_usage_info: &mu
         }
 
         added_bucket |= !data_usage_info.buckets_usage.contains_key(bucket);
-        data_usage_info.buckets_usage.insert(bucket.clone(), cached.usage.clone());
+        let mut observed = cached.usage.clone();
+        observed.mark_observed();
+        data_usage_info.buckets_usage.insert(bucket.clone(), observed);
         data_usage_info.bucket_sizes.insert(bucket.clone(), cached.usage.size);
         changed = true;
     }
@@ -2786,6 +3013,7 @@ async fn apply_bucket_usage_memory_overlay_if_authoritative(data_usage_info: &mu
         data_usage_info.buckets_count = data_usage_info.buckets_usage.len() as u64;
         data_usage_info.calculate_totals();
     }
+    changed || was_complete != data_usage_info.usage_snapshot_complete
 }
 
 pub async fn apply_bucket_usage_memory_overlay(data_usage_info: &mut DataUsageInfo) {
@@ -3024,6 +3252,7 @@ pub async fn init_compression_total_memory_from_backend(store: Arc<ECStore>) {
 
 #[cfg(test)]
 mod tests {
+    mod companion_projection;
     mod snapshot_projection;
 
     use super::*;
@@ -3678,6 +3907,23 @@ mod tests {
         *cache_updating().write().await = false;
     }
 
+    async fn bind_admin_usage_test_identities(store: &Arc<ECStore>, snapshot: &mut DataUsageInfo) {
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        for (bucket, usage) in &mut snapshot.buckets_usage {
+            store
+                .make_bucket(bucket, &crate::storage_api_contracts::bucket::MakeBucketOptions::default())
+                .await
+                .expect("create a real bucket for current admin identity validation");
+            usage.bucket_incarnation = Some(
+                store
+                    .bucket_incarnation_id_from_disk(bucket)
+                    .await
+                    .expect("read the storage-owned fixture identity")
+                    .to_string(),
+            );
+        }
+    }
+
     fn data_usage_info_for_test(bucket: &str, objects_count: u64, size: u64, last_update: SystemTime) -> DataUsageInfo {
         let mut info = DataUsageInfo {
             last_update: Some(last_update),
@@ -3824,7 +4070,7 @@ mod tests {
         legacy.bucket_sizes.insert("large".to_string(), 0);
         legacy.buckets_count = 2;
 
-        let (normalized, degraded_baseline) = normalize_loaded_data_usage(legacy, false).await;
+        let (normalized, degraded_baseline, _) = normalize_loaded_data_usage(legacy, false).await;
 
         assert_eq!(normalized.buckets_count, 0);
         assert!(normalized.buckets_usage.is_empty());
@@ -3871,7 +4117,7 @@ mod tests {
         info.buckets_usage.insert("empty".to_string(), BucketUsageInfo::default());
         info.buckets_count = 2;
 
-        let (normalized, _) = normalize_loaded_data_usage(info, true).await;
+        let (normalized, _, _) = normalize_loaded_data_usage(info, true).await;
 
         assert_eq!(normalized.buckets_count, 2);
         assert!(normalized.usage_snapshot_complete);
@@ -3906,7 +4152,7 @@ mod tests {
         info.bucket_sizes.insert("partial".to_string(), 196_870_144);
         info.buckets_count = 1;
 
-        let (normalized, _) = normalize_loaded_data_usage(info, true).await;
+        let (normalized, _, _) = normalize_loaded_data_usage(info, true).await;
 
         assert_eq!(normalized.buckets_count, 0);
         assert!(!normalized.buckets_usage.contains_key("control"));
@@ -3921,7 +4167,7 @@ mod tests {
         info.buckets_count = 2;
 
         assert!(!data_usage_contains_bucket(&info, "missing"));
-        let (normalized, _) = normalize_loaded_data_usage(info, true).await;
+        let (normalized, _, _) = normalize_loaded_data_usage(info, true).await;
 
         assert!(!normalized.usage_snapshot_complete);
         assert!(normalized.buckets_usage.is_empty());
@@ -3930,7 +4176,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_empty_snapshot_remains_authoritative() {
-        let (normalized, _) = normalize_loaded_data_usage(
+        let (normalized, _, _) = normalize_loaded_data_usage(
             DataUsageInfo {
                 last_update: Some(SystemTime::UNIX_EPOCH),
                 usage_snapshot_complete: true,
@@ -4019,6 +4265,16 @@ mod tests {
         let mut authoritative = data_usage_info_for_test("cold", 152_318, 80 * 1024 * 1024 * 1024, baseline_time);
         authoritative.scanner_epoch = Some(4);
         authoritative.scanner_cycle = Some(10);
+        let cold_certificate = rustfs_data_usage::BucketUsageCertification {
+            epoch: 4,
+            cycle: 10,
+            certified_at: baseline_time,
+        };
+        authoritative
+            .buckets_usage
+            .get_mut("cold")
+            .expect("cold baseline")
+            .certify(cold_certificate);
         authoritative.buckets_usage.insert(
             "hot".to_string(),
             BucketUsageInfo {
@@ -4080,6 +4336,7 @@ mod tests {
                 objects_count: 34,
                 versions_count: 34,
                 size: 8 * 1024 * 1024,
+                usage_value_state: Some(rustfs_data_usage::BucketUsageValueState::Observed),
                 ..Default::default()
             },
         );
@@ -4095,6 +4352,13 @@ mod tests {
         assert!(selected.is_valid_partial_snapshot());
         assert_eq!(selected.usage_snapshot_converged, Some(false));
         assert_eq!(selected.buckets_count, 2);
+        assert_eq!(selected.scanner_cycle, Some(11));
+        let cold = &selected.buckets_usage["cold"];
+        assert_eq!(cold.usage_value_state, Some(rustfs_data_usage::BucketUsageValueState::Carried));
+        assert_eq!(cold.usage_certification, Some(cold_certificate));
+        let hot = &selected.buckets_usage["hot"];
+        assert_eq!(hot.usage_value_state, Some(rustfs_data_usage::BucketUsageValueState::Observed));
+        assert_eq!(hot.usage_certification, None);
         assert_eq!(
             selected
                 .buckets_usage
@@ -4177,7 +4441,7 @@ mod tests {
     async fn partial_admin_observation_does_not_promote_a_legacy_baseline() {
         let (legacy, observed) = usage_snapshots_with_missing_observed_set();
         let (selected, current_format) = select_admin_data_usage_snapshot(legacy, false, Some(observed));
-        let (normalized, _) = normalize_loaded_data_usage(selected, current_format).await;
+        let (normalized, _, _) = normalize_loaded_data_usage(selected, current_format).await;
 
         assert!(normalized.is_valid_partial_snapshot());
         assert!(!normalized.is_complete_bucket_usage_snapshot());
@@ -4213,7 +4477,11 @@ mod tests {
         use crate::config::com::save_config;
 
         let (_dirs, store) = isolated_store_over_temp_disks().await;
-        let (authoritative, observed) = usage_snapshots_with_missing_observed_set();
+        let (mut authoritative, mut observed) = usage_snapshots_with_missing_observed_set();
+        bind_admin_usage_test_identities(&store, &mut authoritative).await;
+        for (bucket, usage) in &mut observed.buckets_usage {
+            usage.bucket_incarnation = authoritative.buckets_usage[bucket].bucket_incarnation.clone();
+        }
         let primary_bytes = serde_json::to_vec(&authoritative).expect("encode complete usage");
         let observed_bytes = serde_json::to_vec(&observed).expect("encode partial observation");
         save_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str(), primary_bytes.clone())
@@ -4262,6 +4530,11 @@ mod tests {
         reconciled.scanner_epoch = Some(4);
         reconciled.scanner_cycle = Some(12);
         reconciled.usage_snapshot_converged = Some(true);
+        reconciled
+            .buckets_usage
+            .get_mut("large-bucket")
+            .expect("reconciled bucket")
+            .bucket_incarnation = authoritative.buckets_usage["large-bucket"].bucket_incarnation.clone();
         save_config(
             store.clone(),
             DATA_USAGE_OBJ_NAME_PATH.as_str(),
@@ -4290,7 +4563,7 @@ mod tests {
     async fn install_data_usage_snapshot_cache_for_test(info: DataUsageInfo, age: Duration) {
         let degraded_baseline = info.bucket_sizes.clone();
         *data_usage_snapshot_cache().write().await = Some(CachedDataUsageSnapshot {
-            info: Some(info),
+            snapshot: Some(UsageSnapshot::new(info, false)),
             last_load_failed: false,
             loaded_at: tokio::time::Instant::now()
                 .checked_sub(age)
@@ -4326,6 +4599,7 @@ mod tests {
         LoadedUsageBaseline {
             degraded_baseline: info.bucket_sizes.clone(),
             info,
+            invalid_certification_claim: false,
             observed_unavailable: false,
         }
     }
@@ -4343,8 +4617,8 @@ mod tests {
             .read()
             .await
             .as_ref()
-            .and_then(|cached| cached.info.as_ref())
-            .and_then(|info| info.buckets_usage.get(bucket))
+            .and_then(|cached| cached.snapshot.as_ref())
+            .and_then(|snapshot| snapshot.info.buckets_usage.get(bucket))
             .map(|usage| usage.size)
     }
 
@@ -4708,7 +4982,7 @@ mod tests {
             loaded_at,
             refresh_generation,
             data_usage_snapshot_generation(),
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("an uninterrupted refresh should populate the cache");
         assert!(matches!(first, Err(Error::ErasureReadQuorum)));
@@ -4717,7 +4991,7 @@ mod tests {
             &cache,
             loaded_at + Duration::from_secs(1),
             Duration::from_secs(30),
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("the failed load must remain cached within the TTL");
         assert!(cached.is_err());
@@ -4727,7 +5001,7 @@ mod tests {
                 &cache,
                 loaded_at + Duration::from_secs(30),
                 Duration::from_secs(30),
-                DataUsageInfo::clone
+                UsageSnapshot::clone_info
             )
             .is_none()
         );
@@ -4746,12 +5020,13 @@ mod tests {
             Ok(LoadedUsageBaseline {
                 info: expected,
                 degraded_baseline: HashMap::new(),
+                invalid_certification_claim: false,
                 observed_unavailable: false,
             }),
             loaded_at,
             refresh_generation,
             data_usage_snapshot_generation(),
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("an uninterrupted refresh should populate the cache")
         .expect("successful load must be returned");
@@ -4761,7 +5036,7 @@ mod tests {
             &cache,
             loaded_at + Duration::from_secs(1),
             Duration::from_secs(30),
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("successful load must remain cached within the TTL")
         .expect("cached success must remain successful");
@@ -4783,6 +5058,12 @@ mod tests {
         backup.scanner_epoch = Some(4);
         backup.scanner_cycle = Some(10);
         backup.usage_snapshot_converged = Some(true);
+        bind_admin_usage_test_identities(&store, &mut current).await;
+        backup
+            .buckets_usage
+            .get_mut("existing")
+            .expect("backup bucket")
+            .bucket_incarnation = current.buckets_usage["existing"].bucket_incarnation.clone();
         for (path, info) in [
             (DATA_USAGE_OBJ_NAME_PATH.as_str(), &current),
             (DATA_USAGE_OBJ_BACKUP_PATH.as_str(), &backup),
@@ -4805,6 +5086,11 @@ mod tests {
         after_delete.scanner_epoch = current.scanner_epoch;
         after_delete.scanner_cycle = current.scanner_cycle;
         after_delete.usage_snapshot_converged = Some(true);
+        after_delete
+            .buckets_usage
+            .get_mut("existing")
+            .expect("post-delete bucket")
+            .bucket_incarnation = current.buckets_usage["existing"].bucket_incarnation.clone();
         let mut stale_observation =
             data_usage_info_for_test("retired-incarnation", 99, 999, SystemTime::UNIX_EPOCH + Duration::from_secs(4));
         stale_observation.scanner_epoch = Some(4);
@@ -4866,6 +5152,7 @@ mod tests {
         authoritative.scanner_epoch = Some(7);
         authoritative.scanner_cycle = Some(10);
         authoritative.usage_snapshot_converged = Some(true);
+        bind_admin_usage_test_identities(&store, &mut authoritative).await;
         save_config(
             store.clone(),
             DATA_USAGE_OBJ_NAME_PATH.as_str(),
@@ -4880,6 +5167,10 @@ mod tests {
             info.scanner_cycle = Some(cycle);
             info.usage_snapshot_converged = Some(false);
             info.usage_snapshot_authoritative_baseline = Some(authoritative.snapshot_identity());
+            info.buckets_usage
+                .get_mut("bucket")
+                .expect("observed bucket")
+                .bucket_incarnation = authoritative.buckets_usage["bucket"].bucket_incarnation.clone();
             info
         };
         let first = observation(7, 11, 200, 11, 1_100);
@@ -4929,7 +5220,7 @@ mod tests {
         observed.usage_snapshot_converged = Some(false);
         observed.usage_snapshot_authoritative_baseline = Some(baseline.snapshot_identity());
         let mut cache = Some(CachedDataUsageSnapshot {
-            info: Some(observed),
+            snapshot: Some(UsageSnapshot::new(observed, false)),
             last_load_failed: false,
             loaded_at,
             degraded_baseline: HashMap::new(),
@@ -4941,7 +5232,7 @@ mod tests {
             loaded_at,
             1,
             1,
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("matching refresh generation")
         .expect("a newer authority must retire observations of its predecessor");
@@ -4968,7 +5259,7 @@ mod tests {
             (loaded.scanner_epoch, loaded.scanner_cycle) = loaded_position;
             let expected = if accept { &loaded } else { &previous };
             let mut cache = Some(CachedDataUsageSnapshot {
-                info: Some(previous.clone()),
+                snapshot: Some(UsageSnapshot::new(previous.clone(), false)),
                 last_load_failed: false,
                 loaded_at,
                 degraded_baseline: HashMap::new(),
@@ -4979,7 +5270,7 @@ mod tests {
                 loaded_at,
                 1,
                 1,
-                DataUsageInfo::clone,
+                UsageSnapshot::clone_info,
             )
             .expect("matching refresh generation")
             .expect("a valid usage snapshot remains available");
@@ -4995,7 +5286,7 @@ mod tests {
         let loaded_at = tokio::time::Instant::now();
         let expected = data_usage_info_for_test("bucket", 3, 42, SystemTime::UNIX_EPOCH + Duration::from_secs(2));
         let mut cache = Some(CachedDataUsageSnapshot {
-            info: Some(expected.clone()),
+            snapshot: Some(UsageSnapshot::new(expected.clone(), false)),
             last_load_failed: false,
             loaded_at,
             degraded_baseline: HashMap::from([("bucket".to_string(), 42)]),
@@ -5007,7 +5298,7 @@ mod tests {
             refreshed_at,
             1,
             1,
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("matching refresh generation")
         .expect("the newer cached snapshot remains available");
@@ -5016,13 +5307,23 @@ mod tests {
         assert_eq!(retained.degraded_baseline.get("bucket"), Some(&42));
         assert_eq!(retained.loaded_at, refreshed_at, "an older fallback must retain the TTL backoff");
 
-        let result =
-            cache_data_usage_snapshot_result(&mut cache, Err(Error::ErasureReadQuorum), refreshed_at, 1, 1, DataUsageInfo::clone)
-                .expect("matching refresh generation");
+        let result = cache_data_usage_snapshot_result(
+            &mut cache,
+            Err(Error::ErasureReadQuorum),
+            refreshed_at,
+            1,
+            1,
+            UsageSnapshot::clone_info,
+        )
+        .expect("matching refresh generation");
         assert!(matches!(result, Err(Error::ErasureReadQuorum)));
         let failed = cache.as_ref().expect("negative cache should be populated");
         assert!(failed.last_load_failed);
-        assert_eq!(failed.info.as_ref(), Some(&expected), "failure must retain the last good ordering proof");
+        assert_eq!(
+            failed.snapshot.as_ref().map(|snapshot| &snapshot.info),
+            Some(&expected),
+            "failure must retain the last good ordering proof"
+        );
     }
 
     #[test]
@@ -5031,7 +5332,7 @@ mod tests {
         let now = SystemTime::now();
         let future = now + rustfs_data_usage::USAGE_LAST_UPDATE_FUTURE_TOLERANCE + Duration::from_secs(60);
         let mut cache = Some(CachedDataUsageSnapshot {
-            info: Some(data_usage_info_for_test("bucket", 3, 42, future)),
+            snapshot: Some(UsageSnapshot::new(data_usage_info_for_test("bucket", 3, 42, future), false)),
             last_load_failed: false,
             loaded_at,
             degraded_baseline: HashMap::new(),
@@ -5043,7 +5344,7 @@ mod tests {
             loaded_at,
             1,
             1,
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("matching refresh generation")
         .expect("a clock recovery snapshot must not be frozen behind an untrusted timestamp");
@@ -5061,16 +5362,22 @@ mod tests {
             loaded_at,
             1,
             1,
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("matching refresh generation")
         .expect("prime the last successful snapshot");
         assert_eq!(first, current);
 
         let failed_at = loaded_at + Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS);
-        let failure =
-            cache_data_usage_snapshot_result(&mut cache, Err(Error::ErasureReadQuorum), failed_at, 1, 1, DataUsageInfo::clone)
-                .expect("matching refresh generation");
+        let failure = cache_data_usage_snapshot_result(
+            &mut cache,
+            Err(Error::ErasureReadQuorum),
+            failed_at,
+            1,
+            1,
+            UsageSnapshot::clone_info,
+        )
+        .expect("matching refresh generation");
         assert!(matches!(failure, Err(Error::ErasureReadQuorum)));
         assert!(
             fresh_cached_data_usage_snapshot(
@@ -5098,7 +5405,7 @@ mod tests {
             recovered_at,
             1,
             1,
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("matching refresh generation")
         .expect("a readable older backup must preserve the last good lineage");
@@ -5109,8 +5416,9 @@ mod tests {
             "a failed load must not erase the baseline's ordering proof"
         );
         assert_eq!(
-            fresh_cached_data_usage_snapshot(&cache, recovered_at, Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS), |info| info
-                .objects_total_size,)
+            fresh_cached_data_usage_snapshot(&cache, recovered_at, Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS), |snapshot| {
+                snapshot.info.objects_total_size
+            },)
             .expect("the recovered load starts a fresh TTL")
             .expect("the last successful snapshot is available again"),
             42
@@ -5123,7 +5431,10 @@ mod tests {
         let loaded_at = tokio::time::Instant::now();
         let refresh_generation = data_usage_snapshot_generation();
         let mut cache = Some(CachedDataUsageSnapshot {
-            info: Some(data_usage_info_for_test("bucket", 1, 42, SystemTime::UNIX_EPOCH)),
+            snapshot: Some(UsageSnapshot::new(
+                data_usage_info_for_test("bucket", 1, 42, SystemTime::UNIX_EPOCH),
+                false,
+            )),
             last_load_failed: false,
             loaded_at,
             degraded_baseline: HashMap::from([("observed-only".to_string(), 7_u64), ("covered".to_string(), 1)]),
@@ -5134,12 +5445,13 @@ mod tests {
             Ok(LoadedUsageBaseline {
                 info: data_usage_info_for_test("bucket", 1, 42, SystemTime::UNIX_EPOCH),
                 degraded_baseline: HashMap::from([("covered".to_string(), 2_u64)]),
+                invalid_certification_claim: false,
                 observed_unavailable: true,
             }),
             loaded_at,
             refresh_generation,
             data_usage_snapshot_generation(),
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         )
         .expect("an uninterrupted refresh should populate the cache")
         .expect("successful load must be returned");
@@ -5157,7 +5469,10 @@ mod tests {
         let loaded_at = tokio::time::Instant::now();
         let refresh_generation = data_usage_snapshot_generation();
         let mut cache = Some(CachedDataUsageSnapshot {
-            info: Some(data_usage_info_for_test("stale", 1, 42, SystemTime::UNIX_EPOCH)),
+            snapshot: Some(UsageSnapshot::new(
+                data_usage_info_for_test("stale", 1, 42, SystemTime::UNIX_EPOCH),
+                false,
+            )),
             last_load_failed: false,
             loaded_at,
             degraded_baseline: HashMap::new(),
@@ -5169,12 +5484,13 @@ mod tests {
             Ok(LoadedUsageBaseline {
                 info: data_usage_info_for_test("stale", 1, 42, SystemTime::UNIX_EPOCH),
                 degraded_baseline: HashMap::new(),
+                invalid_certification_claim: false,
                 observed_unavailable: false,
             }),
             loaded_at,
             refresh_generation,
             data_usage_snapshot_generation(),
-            DataUsageInfo::clone,
+            UsageSnapshot::clone_info,
         );
 
         assert!(stale_result.is_none());
@@ -6346,7 +6662,7 @@ mod tests {
         let successor = data_usage_info_for_test(BUCKET, 7, 294, SystemTime::now());
         let mut snapshot_cache = data_usage_snapshot_cache().write().await;
         *snapshot_cache = Some(CachedDataUsageSnapshot {
-            info: Some(successor),
+            snapshot: Some(UsageSnapshot::new(successor, false)),
             last_load_failed: false,
             loaded_at: tokio::time::Instant::now(),
             degraded_baseline: HashMap::new(),
@@ -6380,8 +6696,8 @@ mod tests {
         assert_eq!(
             snapshot_cache
                 .as_ref()
-                .and_then(|cached| cached.info.as_ref())
-                .and_then(|info| info.buckets_usage.get(BUCKET))
+                .and_then(|cached| cached.snapshot.as_ref())
+                .and_then(|snapshot| snapshot.info.buckets_usage.get(BUCKET))
                 .map(|usage| usage.objects_count),
             Some(7),
             "fresh successor snapshot cache must not be erased after namespace lock loss"
@@ -6418,7 +6734,7 @@ mod tests {
         let successor = data_usage_info_for_test(BUCKET, 7, 294, SystemTime::now());
         let mut snapshot_cache = data_usage_snapshot_cache().write().await;
         *snapshot_cache = Some(CachedDataUsageSnapshot {
-            info: Some(successor),
+            snapshot: Some(UsageSnapshot::new(successor, false)),
             last_load_failed: false,
             loaded_at: tokio::time::Instant::now(),
             degraded_baseline: HashMap::new(),
@@ -6449,8 +6765,8 @@ mod tests {
         assert_eq!(
             snapshot_cache
                 .as_ref()
-                .and_then(|cached| cached.info.as_ref())
-                .and_then(|info| info.buckets_usage.get(BUCKET))
+                .and_then(|cached| cached.snapshot.as_ref())
+                .and_then(|snapshot| snapshot.info.buckets_usage.get(BUCKET))
                 .map(|usage| usage.objects_count),
             Some(7),
             "fresh successor snapshot cache must not be erased by final invalidation after lock loss"
@@ -6471,7 +6787,7 @@ mod tests {
         };
         let stale = data_usage_info_for_test(BUCKET, 7, 294, SystemTime::now());
         *data_usage_snapshot_cache().write().await = Some(CachedDataUsageSnapshot {
-            info: Some(stale),
+            snapshot: Some(UsageSnapshot::new(stale, false)),
             last_load_failed: false,
             loaded_at: tokio::time::Instant::now(),
             degraded_baseline: HashMap::new(),
@@ -7921,7 +8237,7 @@ mod tests {
                     // memory. Selecting that newer view must not erase local mutations.
                     let (selected, current_format) = select_admin_data_usage_snapshot(baseline, true, Some(observed));
                     assert_eq!(selected.scanner_cycle, Some(11));
-                    let (selected, _) = normalize_loaded_data_usage(selected, current_format).await;
+                    let (selected, _, _) = normalize_loaded_data_usage(selected, current_format).await;
                     let mut distributed = selected.clone();
                     apply_bucket_usage_memory_overlay_if_authoritative(&mut distributed, false).await;
                     assert_eq!((distributed.objects_total_count, distributed.objects_total_size), (2, 20));

@@ -73,7 +73,7 @@ class ArtifactIdentityTests(unittest.TestCase):
         mutations = {"source": {"head": "e" * 40, "sha256": "f" * 64}, "tree": "e" * 40,
                      "workspace_root": "/different/checkout", "lock_sha256": "e" * 64,
                      "rustc": "rustc 1.93.0", "nextest": "cargo-nextest 0.9.140",
-                     "configuration": "e2e", "profile": "release", "features": ["rio-v2"],
+                     "configuration": "e2e", "profile": "release", "features": ["m-compatible"],
                      "build_environment": {**self.identity["build_environment"], "RUSTFLAGS": "-C opt-level=3"},
                      "system": "Darwin", "machine": "aarch64", "repository": "other/repo",
                      "run_id": "124"}
@@ -188,6 +188,22 @@ class ArtifactIdentityTests(unittest.TestCase):
                     patch.dict(os.environ, environment, clear=True), patch.object(artifact.subprocess, "run") as run:
                 self.assertEqual(artifact.main(), 0)
                 self.assertEqual(run.call_args.args[0], ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"])
+
+    def test_warm_builds_exactly_the_archive_selection_without_archiving(self):
+        # cache-warm.yml runs this so that ci-dev holds the archive build's own
+        # dependency artifacts; any other selection resolves features differently.
+        for configuration in artifact.CONFIGURATIONS:
+            for environment in ({}, {"CI_PACKAGES": '["rustfs"]'} if configuration == "workspace" else {}):
+                with self.subTest(configuration=configuration, environment=environment), \
+                        patch.object(sys, "argv", ["ci_test_artifact.py", "cargo", "warm", "--configuration", configuration]), \
+                        patch.dict(os.environ, environment, clear=True), patch.object(artifact.subprocess, "run") as run:
+                    self.assertEqual(artifact.main(), 0)
+                    self.assertEqual(run.call_args.args[0], ["cargo", "test", "--locked", "--no-run", *artifact.package_args(configuration)])
+                    self.assertTrue(run.call_args.kwargs["check"])
+        with patch.object(sys, "argv", ["ci_test_artifact.py", "cargo", "warm", "--configuration", "workspace"]), \
+                patch.dict(os.environ, {}, clear=True), patch.object(sys, "stderr", io.StringIO()), \
+                patch.object(artifact.subprocess, "run", side_effect=subprocess.CalledProcessError(101, "cargo")):
+            self.assertEqual(artifact.main(), 1)
 
     def test_doctests_are_an_independent_command(self):
         with patch.object(sys, "argv", ["ci_test_artifact.py", "cargo", "doc", "--configuration", "workspace"]), \
@@ -327,10 +343,20 @@ class NextestSetupScriptTests(unittest.TestCase):
 
         workflow = workflow_document((artifact.ROOT / ".github/workflows/ci.yml").read_text())
 
-        def commands(job):
+        def commands(job, environment):
             result = []
             for step in workflow["jobs"][job]["steps"]:
+                variables = {
+                    name: str(value).replace("${{ runner.temp }}", environment["RUNNER_TEMP"])
+                                    .replace("${{ github.workspace }}", environment["GITHUB_WORKSPACE"])
+                    for name, value in step.get("env", {}).items()
+                }
                 for line in step.get("run", "").replace("\\\n", " ").splitlines():
+                    name, separator, _ = line.strip().partition("=")
+                    if separator and name.isidentifier():
+                        words = shlex.split(line)
+                        if len(words) == 1:
+                            variables[name] = words[0].split("=", 1)[1]
                     if "cargo nextest " not in line:
                         continue
                     words = shlex.split(line)
@@ -338,7 +364,12 @@ class NextestSetupScriptTests(unittest.TestCase):
                         if words[start:start + 2] == ["cargo", "nextest"]:
                             end = next((index for index in range(start, len(words))
                                         if words[index] in ("|", ">", "2>&1")), len(words))
-                            result.append(words[start:end])
+                            command_variables = variables.copy()
+                            for word in words[:start]:
+                                name, separator, value = word.partition("=")
+                                if separator and name.isidentifier():
+                                    command_variables[name] = value
+                            result.append((words[start:end], command_variables))
                             break
             return result
 
@@ -352,8 +383,10 @@ class NextestSetupScriptTests(unittest.TestCase):
             )
             (root / "rust-toolchain.toml").write_text((artifact.ROOT / "rust-toolchain.toml").read_text())
             (root / "src/lib.rs").write_text(
+                'mod app { mod vector_usecase { mod tests { mod sdk_acceptance { mod encryption {\n'
                 '#[test]\nfn setup_is_applied() {\n'
                 '    assert_eq!(std::env::var("EVIDENCE_SETUP").unwrap(), "ready");\n}\n'
+                '} } } } }\n'
                 'mod lifecycle_transition_api_test {\n'
                 '    #[test]\n    #[ignore]\n    fn ignored_case() {}\n}\n'
             )
@@ -363,7 +396,7 @@ class NextestSetupScriptTests(unittest.TestCase):
                 '[scripts.setup.prepare]\ncommand = ["sh", "prepare.sh"]\n'
                 '[[profile.default.scripts]]\nfilter = "all()"\nsetup = "prepare"\n'
                 + ''.join(f'[profile.{profile}.junit]\npath = "junit.xml"\n'
-                          for profile in ("default", "ci", "e2e-smoke", "e2e-full", "core-contract"))
+                          for profile in ("default", "ci", "e2e-smoke", "e2e-full", "core-contract", "vector-kms"))
             )
             script = root / "prepare.sh"
             script.write_text('echo EVIDENCE_SETUP=ready >> "$NEXTEST_ENV"\n')
@@ -371,8 +404,9 @@ class NextestSetupScriptTests(unittest.TestCase):
                            "GITHUB_WORKSPACE": str(root), "RUNNER_TEMP": str(root),
                            "NEXTEST_ARCHIVE": str(root / "e2e-tests.tar.zst")}
 
-            def nextest(*arguments):
-                return subprocess.run(["cargo", "nextest", *arguments], cwd=root, env=environment,
+            def nextest(*arguments, variables=None):
+                return subprocess.run(["cargo", "nextest", *arguments], cwd=root,
+                                      env={**environment, **(variables or {})},
                                       capture_output=True, text=True, timeout=120)
 
             archive = root / "built-tests.tar.zst"
@@ -386,19 +420,27 @@ class NextestSetupScriptTests(unittest.TestCase):
                     shutil.rmtree(root / "target")
                     consumer_archive = root / ("workspace-tests.tar.zst" if job == "workspace-tests" else "e2e-tests.tar.zst")
                     shutil.copyfile(archive, consumer_archive)
-                    selected = [[Template(word).substitute(environment) for word in command] for command in commands(job)]
-                    self.assertEqual(len(selected), 3 if job == "workspace-tests" else 2)
-                    self.assertEqual(selected[0][:3], ["cargo", "nextest", "list"])
-                    listed = nextest(*selected[0][2:])
+                    selected = [([Template(word).substitute({**environment, **variables}) for word in command], variables)
+                                for command, variables in commands(job, environment)]
+                    self.assertEqual(len(selected), 5 if job == "workspace-tests" else 2)
+                    self.assertEqual(selected[0][0][:3], ["cargo", "nextest", "list"])
+                    listed = nextest(*selected[0][0][2:], variables=selected[0][1])
                     self.assertEqual(listed.returncode, 0, listed.stderr)
                     listing_file.write_text(listed.stdout)
                     self.assertTrue((root / "target/nextest/binaries-metadata.json").is_file())
                     # The remaining commands cannot extract again, even for ignored tests.
                     consumer_archive.unlink()
-                    for command in selected[1:]:
-                        executed = nextest(*command[2:])
+                    for command, variables in selected[1:]:
+                        executed = nextest(*command[2:], variables=variables)
                         self.assertEqual(executed.returncode, 0, executed.stderr)
                         profile = command[command.index("--profile") + 1]
+                        if profile == "vector-kms":
+                            self.assertEqual(variables["RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY"], "true")
+                            self.assertIn("-E", command)
+                        if command[2] == "list":
+                            self.assertEqual(profile, "vector-kms")
+                            listing_file.write_text(executed.stdout)
+                            continue
                         report = root / f"target/nextest/{profile}/junit.xml"
                         suites = ET.parse(report).getroot().findall("testsuite")
                         self.assertIn("@setup-script:prepare", [suite.get("name") for suite in suites])

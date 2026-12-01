@@ -31,11 +31,11 @@ use crate::{
     layout::endpoints::{EndpointServerPools, SetupType},
     runtime::global::{
         GLOBAL_BOOT_TIME, GLOBAL_LIFECYCLE_SYS, GLOBAL_LOCAL_NODE_NAME_FALLBACK, GLOBAL_ROOT_DISK_THRESHOLD,
-        TypeLocalDiskSetDrives, get_background_services_cancel_token, get_global_bucket_monitor, get_global_deployment_id,
-        get_global_endpoints, get_global_endpoints_opt, get_global_lock_client, get_global_lock_clients, get_global_region,
-        get_global_tier_config_mgr, global_rustfs_port, init_global_bucket_monitor, is_dist_erasure, is_erasure, is_erasure_sd,
-        is_first_cluster_node_local, resolve_object_store_handle, set_global_lock_client, set_global_lock_clients,
-        set_object_layer, update_erasure_type,
+        get_background_services_cancel_token, get_global_bucket_monitor, get_global_deployment_id, get_global_endpoints,
+        get_global_endpoints_opt, get_global_lock_client, get_global_lock_clients, get_global_region, get_global_tier_config_mgr,
+        global_rustfs_port, init_global_bucket_monitor, is_dist_erasure, is_erasure, is_erasure_sd, is_first_cluster_node_local,
+        replace_global_lock_clients, replace_object_layer, resolve_object_store_handle, set_global_lock_client,
+        set_global_lock_clients, set_object_layer, update_erasure_type,
     },
     services::batch_processor::{GlobalBatchProcessors, get_global_processors},
     services::notification_sys::{NotificationSys, get_global_notification_sys},
@@ -308,7 +308,7 @@ pub fn global_lock_client() -> Option<Arc<dyn LockClient>> {
     get_global_lock_client()
 }
 
-pub fn global_lock_clients() -> Option<&'static HashMap<String, Arc<dyn LockClient>>> {
+pub fn global_lock_clients() -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
     get_global_lock_clients()
 }
 
@@ -327,8 +327,18 @@ pub(crate) fn set_lock_clients(
     set_global_lock_clients(clients)
 }
 
+pub(crate) fn replace_lock_clients(
+    clients: HashMap<String, Arc<dyn LockClient>>,
+) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+    replace_global_lock_clients(clients)
+}
+
 pub(crate) async fn publish_object_store(store: Arc<ECStore>) {
     set_object_layer(store).await;
+}
+
+pub(crate) fn replace_object_store(store: Arc<ECStore>) -> Option<Arc<ECStore>> {
+    replace_object_layer(store)
 }
 
 pub(crate) fn notification_sys() -> Option<Arc<NotificationSys>> {
@@ -408,10 +418,6 @@ pub(crate) fn local_disk_map_handle() -> Arc<RwLock<HashMap<String, Option<DiskS
 
 pub(crate) fn local_disk_id_map_handle() -> Arc<RwLock<HashMap<Uuid, String>>> {
     crate::runtime::global::current_ctx().local_disk_id_map()
-}
-
-pub(crate) fn local_disk_set_drives_handle() -> Arc<RwLock<TypeLocalDiskSetDrives>> {
-    crate::runtime::global::current_ctx().local_disk_set_drives()
 }
 
 pub(crate) fn tier_config_mgr_handle() -> Arc<RwLock<TierConfigMgr>> {
@@ -525,8 +531,11 @@ pub(crate) async fn record_local_disks(instance_ctx: &Arc<InstanceContext>, disk
     let map = instance_ctx.local_disk_map();
     let mut global_local_disk_map = map.write().await;
     for disk in disks {
+        if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+            wrapper.get_disk().usage_watch_binding.bind(&instance_ctx.usage_watches);
+        }
         let path = disk.endpoint().to_string();
-        global_local_disk_map.insert(path, Some(disk.clone()));
+        global_local_disk_map.insert(path, Some(disk));
     }
 }
 
@@ -601,16 +610,17 @@ pub(crate) async fn initialize_local_disk_maps(
 
             let disk = match new_disk(ep, opt).await {
                 Ok(disk) => disk,
-                Err(crate::disk::error::DiskError::FileAccessDenied) => {
-                    // LocalDisk already logged the filesystem cause and repair
-                    // hint. Keep this slot unavailable so ECStore initialization
-                    // can apply its existing fatal-error and quorum rules.
+                Err(crate::disk::error::DiskError::FileAccessDenied | crate::disk::error::DiskError::VolumeNotFound) => {
+                    // Preserve the configured slot when a local volume is unavailable.
+                    // LocalDisk logs the cause; format loading retains authority
+                    // over fatal errors and quorum. Never create a missing root.
                     global_local_disk_map.insert(ep.to_string(), None);
                     continue;
                 }
                 Err(err) => return Err(err.into()),
             };
             if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+                wrapper.get_disk().usage_watch_binding.bind(&instance_ctx.usage_watches);
                 wrapper.get_disk().bind_multipart_proof_authority(&multipart_authority)?;
             }
             let path = disk.endpoint().to_string();
@@ -625,10 +635,232 @@ pub(crate) async fn initialize_local_disk_maps(
             })?;
 
             global_local_disk_map.insert(path, Some(disk.clone()));
-            global_set_drives[pool_idx][set_idx][disk_idx] = Some(disk.clone());
+            global_set_drives[pool_idx][set_idx][disk_idx] = Some(disk);
         }
     }
 
+    Ok(())
+}
+
+pub(crate) struct StagedLocalDiskTopology {
+    pub(crate) set_drives: crate::runtime::global::TypeLocalDiskSetDrives,
+    pub(crate) local_disk_map: HashMap<String, Option<DiskStore>>,
+    pub(crate) newly_opened: Vec<DiskStore>,
+    pub(crate) pool_index_updates: Vec<(DiskStore, i32)>,
+    pub(crate) removed_local_disks: Vec<DiskStore>,
+    pub(crate) endpoint_pools: EndpointServerPools,
+}
+
+fn canonical_local_disk_path(ep: &Endpoint) -> std::path::PathBuf {
+    let raw = std::path::PathBuf::from(ep.get_file_path());
+    std::fs::canonicalize(&raw).unwrap_or(raw)
+}
+
+/// Stage local disk handles for a candidate topology WITHOUT mutating any live
+/// registry (`local_disk_map`, `local_disk_set_drives`, `local_disk_id_map`)
+/// or live `LocalDisk` pool indices until atomic cutover.
+pub(crate) async fn prepare_staged_local_disks_for_reload(
+    instance_ctx: &Arc<InstanceContext>,
+    endpoint_pools: EndpointServerPools,
+) -> Result<StagedLocalDiskTopology> {
+    let reload_opt = DiskOption {
+        cleanup: false,
+        health_check: true,
+    };
+
+    let existing_by_endpoint = instance_ctx.local_disk_map().read().await.clone();
+    let mut existing_by_path: HashMap<std::path::PathBuf, DiskStore> = HashMap::new();
+    let mut all_existing_disks: Vec<DiskStore> = Vec::new();
+    for disk in existing_by_endpoint.values().flatten() {
+        existing_by_path.insert(canonical_local_disk_path(&disk.endpoint()), disk.clone());
+        all_existing_disks.push(disk.clone());
+    }
+
+    let mut next_set_drives = Vec::with_capacity(endpoint_pools.as_ref().len());
+    for pool_eps in endpoint_pools.as_ref().iter() {
+        let mut set_count_drives = Vec::with_capacity(pool_eps.set_count);
+        for _ in 0..pool_eps.set_count {
+            set_count_drives.push(vec![None; pool_eps.drives_per_set]);
+        }
+        next_set_drives.push(set_count_drives);
+    }
+
+    let mut next_local_disk_map = HashMap::new();
+    let mut newly_opened = Vec::new();
+    let mut pool_index_updates = Vec::new();
+    let mut retained_ptrs: HashSet<usize> = HashSet::new();
+
+    for pool_eps in endpoint_pools.as_ref().iter() {
+        for ep in pool_eps.endpoints.as_ref().iter() {
+            if !ep.is_local {
+                continue;
+            }
+            let ep_key = ep.to_string();
+            let existing = existing_by_endpoint
+                .get(&ep_key)
+                .cloned()
+                .flatten()
+                .or_else(|| existing_by_path.get(&canonical_local_disk_path(ep)).cloned());
+            let disk = if let Some(live_disk) = existing {
+                retained_ptrs.insert(Arc::as_ptr(&live_disk) as usize);
+                if live_disk.endpoint().pool_idx != ep.pool_idx {
+                    pool_index_updates.push((live_disk.clone(), ep.pool_idx));
+                }
+                live_disk
+            } else {
+                match new_disk(ep, &reload_opt).await {
+                    Ok(disk) => {
+                        newly_opened.push(disk.clone());
+                        disk
+                    }
+                    Err(crate::disk::error::DiskError::FileAccessDenied | crate::disk::error::DiskError::VolumeNotFound) => {
+                        next_local_disk_map.insert(ep_key, None);
+                        continue;
+                    }
+                    Err(err) => {
+                        for opened in newly_opened {
+                            if let crate::disk::Disk::Local(wrapper) = opened.as_ref() {
+                                wrapper.retire_handle();
+                            }
+                            let _ = opened.close().await;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            };
+            let pool_idx = usize::try_from(ep.pool_idx).map_err(|err| {
+                crate::error::Error::other_with_context(
+                    "topology reload failed to convert pool index",
+                    format!("pool_idx={}: {err}", ep.pool_idx),
+                )
+            })?;
+            let set_idx = usize::try_from(ep.set_idx).map_err(|err| {
+                crate::error::Error::other_with_context(
+                    "topology reload failed to convert set index",
+                    format!("set_idx={}: {err}", ep.set_idx),
+                )
+            })?;
+            let disk_idx = usize::try_from(ep.disk_idx).map_err(|err| {
+                crate::error::Error::other_with_context(
+                    "topology reload failed to convert disk index",
+                    format!("disk_idx={}: {err}", ep.disk_idx),
+                )
+            })?;
+            next_local_disk_map.insert(ep_key, Some(disk.clone()));
+            next_set_drives[pool_idx][set_idx][disk_idx] = Some(disk);
+        }
+    }
+
+    let removed_local_disks = all_existing_disks
+        .into_iter()
+        .filter(|d| !retained_ptrs.contains(&(Arc::as_ptr(d) as usize)))
+        .collect();
+
+    Ok(StagedLocalDiskTopology {
+        set_drives: next_set_drives,
+        local_disk_map: next_local_disk_map,
+        newly_opened,
+        pool_index_updates,
+        removed_local_disks,
+        endpoint_pools,
+    })
+}
+
+/// Synchronize post-quorum format quarantine decisions into the staged local
+/// disk structures before atomic cutover.
+pub(crate) fn sync_staged_local_disks_with_quorum(
+    staged: &mut StagedLocalDiskTopology,
+    pool_idx: usize,
+    pool_eps: &crate::layout::endpoints::PoolEndpoints,
+    quorum_disks: &[Option<DiskStore>],
+) {
+    if pool_eps.drives_per_set == 0 {
+        return;
+    }
+    for (flat_idx, ep) in pool_eps.endpoints.as_ref().iter().enumerate() {
+        if !ep.is_local {
+            continue;
+        }
+        let set_idx = flat_idx / pool_eps.drives_per_set;
+        let disk_idx = flat_idx % pool_eps.drives_per_set;
+        let selected = quorum_disks.get(flat_idx).cloned().flatten();
+        staged.local_disk_map.insert(ep.to_string(), selected.clone());
+        if let Some(slot) = staged
+            .set_drives
+            .get_mut(pool_idx)
+            .and_then(|sets| sets.get_mut(set_idx))
+            .and_then(|drives| drives.get_mut(disk_idx))
+        {
+            *slot = selected;
+        }
+    }
+}
+
+/// Discard newly opened candidate local disks when a staged reload aborts before cutover.
+pub(crate) async fn abort_staged_local_disks_for_reload(staged: StagedLocalDiskTopology) {
+    for disk in staged.newly_opened {
+        if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+            wrapper.retire_handle();
+        }
+        let _ = disk.close().await;
+    }
+}
+
+/// Commit staged local disk registries, updated `pool_idx` locations, multipart
+/// proof topology, and pruned `local_disk_id_map` atomically at cutover.
+pub(crate) async fn commit_staged_local_disks_for_reload(
+    instance_ctx: &Arc<InstanceContext>,
+    staged: StagedLocalDiskTopology,
+) -> Result<Vec<DiskStore>> {
+    let multipart_authority = instance_ctx.replace_multipart_proof_topology(&staged.endpoint_pools)?;
+    for (disk, new_pool_idx) in &staged.pool_index_updates {
+        if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+            wrapper.get_disk().set_pool_index(*new_pool_idx);
+        }
+    }
+
+    let mut active_disk_ids: HashMap<Uuid, String> = HashMap::new();
+    for (ep_key, maybe_disk) in &staged.local_disk_map {
+        let Some(disk) = maybe_disk else { continue };
+        if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+            wrapper.get_disk().usage_watch_binding.bind(&instance_ctx.usage_watches);
+            wrapper.get_disk().bind_multipart_proof_authority(&multipart_authority)?;
+        }
+        if let Ok(Some(disk_id)) = disk.get_disk_id().await {
+            active_disk_ids.insert(disk_id, ep_key.clone());
+        }
+    }
+
+    let set_drives = instance_ctx.local_disk_set_drives();
+    let map = instance_ctx.local_disk_map();
+    let id_map = instance_ctx.local_disk_id_map();
+    let mut global_set_drives = set_drives.write().await;
+    let mut global_local_disk_map = map.write().await;
+    let mut global_id_map = id_map.write().await;
+    *global_set_drives = staged.set_drives;
+    *global_local_disk_map = staged.local_disk_map;
+    *global_id_map = active_disk_ids;
+    Ok(staged.removed_local_disks)
+}
+
+/// Refresh local disk registries for a live topology hot-reload.
+///
+/// Retains existing live `DiskStore` handles for unchanged local paths without
+/// running destructive startup `cleanup`, opens only newly added local disks
+/// with `cleanup = false`, and re-indexes `(pool_idx, set_idx, disk_idx)` to
+/// match `endpoint_pools`.
+pub(crate) async fn refresh_local_disk_maps_for_reload(
+    instance_ctx: &Arc<InstanceContext>,
+    endpoint_pools: EndpointServerPools,
+) -> Result<()> {
+    let staged = prepare_staged_local_disks_for_reload(instance_ctx, endpoint_pools).await?;
+    let removed = commit_staged_local_disks_for_reload(instance_ctx, staged).await?;
+    for disk in removed {
+        if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+            wrapper.retire_handle();
+        }
+        let _ = disk.close().await;
+    }
     Ok(())
 }
 
@@ -884,6 +1116,95 @@ mod tests {
             disk_map.keys().collect::<Vec<_>>()
         );
     }
+    #[tokio::test]
+    async fn missing_local_volume_preserves_offline_slot_without_creating_root() {
+        use crate::disk::{DiskOption, error::DiskError};
+        use crate::layout::endpoints::{EndpointServerPools, PoolEndpoints};
+
+        for drive_count in [2, 3, 4] {
+            let directory = tempfile::tempdir().expect("create volume parent");
+            let mut endpoints = Vec::new();
+            for index in 0..drive_count {
+                let path = directory.path().join(format!("disk{index}"));
+                if index != 0 {
+                    std::fs::create_dir(&path).expect("create surviving volume");
+                }
+                let mut endpoint = Endpoint::try_from(path.to_str().expect("UTF-8 path")).expect("local endpoint");
+                endpoint.set_pool_index(0);
+                endpoint.set_set_index(0);
+                endpoint.set_disk_index(index);
+                endpoints.push(endpoint);
+            }
+            let missing = endpoints[0].to_string();
+            let pools = EndpointServerPools(vec![PoolEndpoints {
+                legacy: false,
+                set_count: 1,
+                drives_per_set: drive_count,
+                endpoints: endpoints.into(),
+                cmd_line: "missing-volume".into(),
+                platform: "test".into(),
+            }]);
+            let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+            let options = DiskOption {
+                cleanup: true,
+                health_check: false,
+            };
+            super::initialize_local_disk_maps(&ctx, pools.clone(), &options)
+                .await
+                .expect("missing volume should remain offline for quorum evaluation");
+            let map = ctx.local_disk_map();
+            let map = map.read().await;
+            assert_eq!(map.len(), drive_count);
+            assert!(matches!(map.get(&missing), Some(None)));
+            assert_eq!(map.values().flatten().count(), drive_count - 1);
+            drop(map);
+            let drives = ctx.local_disk_set_drives();
+            let drives = drives.read().await;
+            assert_eq!(drives[0][0].len(), drive_count);
+            assert!(drives[0][0][0].is_none());
+            assert!(drives[0][0][1..].iter().all(Option::is_some));
+            drop(drives);
+
+            let (disks, errors) = crate::store::init_format::init_disks(&ctx, &pools.0[0].endpoints, &options).await;
+            assert!(disks[0].is_none());
+            assert_eq!(errors[0], Some(DiskError::VolumeNotFound));
+            assert!(disks[1..].iter().all(Option::is_some));
+            assert!(errors[1..].iter().all(Option::is_none));
+            assert!(!directory.path().join("disk0").exists(), "startup must not create a missing mount root");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_local_volume_still_fails_registry_initialization() {
+        use crate::disk::DiskOption;
+        use crate::layout::endpoints::{EndpointServerPools, PoolEndpoints};
+
+        let directory = tempfile::tempdir().expect("create volume parent");
+        let path = directory.path().join("regular-file");
+        std::fs::write(&path, b"preserve existing file").expect("create invalid volume");
+        let mut endpoint = Endpoint::try_from(path.to_str().expect("UTF-8 path")).expect("local endpoint");
+        endpoint.set_pool_index(0);
+        endpoint.set_set_index(0);
+        endpoint.set_disk_index(0);
+        let pools = EndpointServerPools(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 1,
+            endpoints: vec![endpoint].into(),
+            cmd_line: "invalid-volume".into(),
+            platform: "test".into(),
+        }]);
+        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+        let options = DiskOption {
+            cleanup: true,
+            health_check: false,
+        };
+        super::initialize_local_disk_maps(&ctx, pools, &options)
+            .await
+            .expect_err("a non-directory volume must retain its initialization error");
+        assert_eq!(std::fs::read(&path).expect("read existing file"), b"preserve existing file");
+    }
+
     #[tokio::test]
     async fn multipart_invalid_registry_pool_index_has_no_authority_or_registry_effect() {
         use crate::disk::DiskOption;

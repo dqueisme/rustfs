@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod access_request_validation_test;
+
 #[cfg(test)]
 mod storage_metric_ownership_test;
 
@@ -31,11 +33,14 @@ pub mod chaos;
 #[cfg(test)]
 pub mod fake_s3_target;
 
-// Dual-stack differential (rustfs/backlog#2740): one binary, two processes on
-// different RUSTFS_S3_STACK values, the same SDK script for every S3 operation,
+// Differential (rustfs/backlog#2740): two processes, the binary under test against
+// itself or a released reference binary, the same SDK script for every S3 operation,
 // compared on status, error code, allowlisted headers and typed body fields.
 #[cfg(test)]
 mod dual_stack_differential;
+
+#[cfg(test)]
+mod persistence_parity;
 
 // On-demand migration (backlog#2147): shared two-server environment, admin
 // wrappers, and the harness self-test (backlog#2151). Behavior scenarios are
@@ -101,6 +106,9 @@ mod replication_target_matrix_test;
 // Data usage regression tests
 #[cfg(test)]
 mod data_usage_test;
+
+#[cfg(test)]
+mod scanner_wide_directory_test;
 
 // KMS-specific test modules
 #[cfg(test)]
@@ -200,6 +208,19 @@ mod delete_authorization_test;
 
 #[cfg(test)]
 mod table_location_authorization_test;
+
+// Table-bucket LIST isolation (ListObjectsV2, ListObjectVersions, ListMultipartUploads)
+// and opaque cursor-attack regression suite (rustfs/backlog#2675).
+#[cfg(test)]
+mod table_list_isolation_test;
+
+// OIDC AssumeRoleWithWebIdentity E2E matrix (rustfs/backlog#2724).
+#[cfg(test)]
+mod oidc_web_identity_e2e_test;
+
+// Authentication/authorization failure audit delivery E2E suite (rustfs/backlog#1151 sec-15).
+#[cfg(test)]
+mod auth_failure_audit_test;
 
 // Regression test for signed DELETE Object?versionId requests without Content-Length.
 #[cfg(test)]
@@ -315,6 +336,10 @@ mod presigned_negative_test;
 #[cfg(test)]
 mod negative_sigv4_test;
 
+// Dual-stack signature admission matrix and historical GHSA regressions (backlog#2781 T3.10).
+#[cfg(test)]
+mod sec_signature_matrix_test;
+
 #[cfg(test)]
 mod stale_multipart_cleanup_cluster_test;
 
@@ -423,5 +448,9 @@ mod distributed;
 // P1 regression: tier/ILM transition (rustfs#5218, #5130, #5011, #4826, #5024)
 #[cfg(test)]
 mod tier_transition_regression_test;
+
+// OTLP collector fault isolation and secret-redaction regressions (rustfs/backlog#2679).
+#[cfg(test)]
+mod observability_export_failure_test;
 
 pub mod tls_gen;
